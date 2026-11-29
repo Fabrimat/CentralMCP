@@ -95,11 +95,23 @@ func TestPublicRouteTable(t *testing.T) {
 			t.Errorf("%s %s: %d %q, want %d", tt.method, tt.path, rec.Code, rec.Body.String(), tt.code)
 		}
 	}
-	// Other methods on the public paths are refused (405 from the mux).
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/oauth/callback", nil))
-	if rec.Code == 200 {
-		t.Errorf("POST /oauth/callback: %d", rec.Code)
+	// Other methods on the public paths are refused: 405 from the mux for
+	// POST and the like; HEAD matches the GET pattern and reaches the
+	// handler, which answers 405 itself.
+	real := NewPublic(PublicDeps{
+		OAuthCallback: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			}
+		}),
+		ClientMetadata: ok("metadata"),
+	})
+	for method, want := range map[string]int{"POST": 405, "PUT": 405, "DELETE": 405, "HEAD": 405} {
+		rec := httptest.NewRecorder()
+		real.ServeHTTP(rec, httptest.NewRequest(method, "/oauth/callback", nil))
+		if rec.Code != want {
+			t.Errorf("%s /oauth/callback: %d, want %d", method, rec.Code, want)
+		}
 	}
 }
 

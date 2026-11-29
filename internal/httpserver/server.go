@@ -47,7 +47,9 @@ type PublicDeps struct {
 
 // NewPublic returns the handler for the listener reachable from the
 // internet: the OAuth callback and the client metadata document, nothing
-// else. Everything other than GET on those two paths is a 404.
+// else. Any other path is a 404. On those two paths the mux answers 405 to
+// methods other than GET and HEAD (a GET pattern also matches HEAD, which the
+// handlers then refuse with 405 themselves).
 func NewPublic(d PublicDeps) http.Handler {
 	mux := http.NewServeMux()
 	if d.OAuthCallback != nil {

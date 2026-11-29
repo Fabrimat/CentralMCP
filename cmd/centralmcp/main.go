@@ -94,7 +94,7 @@ func run() error {
 	// gateway first (it flushes API key use to the store), then the pool.
 	tokens := oauth.New(db, oauth.Options{
 		RedirectURI:       cfg.OAuthRedirectURI(),
-		ClientMetadataURL: oauth.ClientMetadataURL(cfg.PublicURL.String()),
+		ClientMetadataURL: cimdURL(cfg),
 		Version:           version,
 	})
 	pool := upstream.New(upstream.Options{Version: version, Tokens: tokens})
@@ -156,4 +156,13 @@ func run() error {
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)
 	}
+}
+
+// cimdURL is the client ID metadata document URL, set only when CIMD is
+// switched on and the public URL is https.
+func cimdURL(cfg *config.Config) string {
+	if !cfg.OAuthCIMD {
+		return ""
+	}
+	return oauth.ClientMetadataURL(cfg.PublicURL.String())
 }

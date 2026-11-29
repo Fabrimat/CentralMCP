@@ -25,6 +25,7 @@ docker compose -f compose.example.yml up --build
 | `CENTRALMCP_ADDR` | `:8080` | Listen address |
 | `CENTRALMCP_DATA_DIR` | `/data` | SQLite database directory |
 | `CENTRALMCP_PUBLIC_URL` | `http://localhost:8080` | External base URL; OAuth providers redirect to `<PUBLIC_URL>/oauth/callback` |
+| `CENTRALMCP_OAUTH_CIMD` | `false` | Use a client ID metadata document with providers that support it. Needs an https public URL and `<PUBLIC_URL>/oauth/client-metadata.json` reachable by the provider |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
 

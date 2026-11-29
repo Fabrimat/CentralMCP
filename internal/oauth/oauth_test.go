@@ -1205,3 +1205,106 @@ func TestPublicCallbackRejectsLoopbackAttempts(t *testing.T) {
 		t.Fatalf("connected through the public callback: %v", err)
 	}
 }
+
+func TestClientOrderWithCIMDAndDCRAdvertised(t *testing.T) {
+	// Opted in: the document wins over registration.
+	e := newEnvWith(t, envConfig{dcr: true, cimd: true, metadataURL: true})
+	e.connect()
+	if e.as.registrations.Load() != 0 || e.as.cimdFetches.Load() == 0 {
+		t.Fatalf("opted in: registrations %d, fetches %d", e.as.registrations.Load(), e.as.cimdFetches.Load())
+	}
+	// Not opted in: registration, and the document is never fetched.
+	e = newEnvWith(t, envConfig{dcr: true, cimd: true})
+	e.connect()
+	if e.as.registrations.Load() != 1 || e.as.cimdFetches.Load() != 0 {
+		t.Fatalf("opted out: registrations %d, fetches %d", e.as.registrations.Load(), e.as.cimdFetches.Load())
+	}
+	// A configured client beats both.
+	e = newEnvWith(t, envConfig{dcr: true, cimd: true, metadataURL: true})
+	e.as.preregister("manual-id", "manual-secret", e.cb.URL+"/oauth/callback")
+	e.setServer(func(sv *store.Server) { sv.OAuthClientID, sv.OAuthClientSecret = "manual-id", "manual-secret" })
+	e.connect()
+	if e.as.registrations.Load() != 0 || e.as.cimdFetches.Load() != 0 {
+		t.Fatalf("manual client: registrations %d, fetches %d", e.as.registrations.Load(), e.as.cimdFetches.Load())
+	}
+}
+
+// Credentials stored before the resource indicator existed sent the server
+// URL as resource; their refreshes must keep doing so.
+func TestLegacyContextKeepsSendingResourceOnRefresh(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	ctx := context.Background()
+	creds, err := e.st.GetOAuthCredentials(ctx, e.sv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(creds.ClientRegistrationJSON), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["v"] == nil {
+		t.Fatal("new contexts carry no version")
+	}
+	delete(raw, "v")
+	delete(raw, "resource_indicator")
+	b, _ := json.Marshal(raw)
+	creds.ClientRegistrationJSON = string(b)
+	if err := e.st.PutOAuthCredentials(ctx, creds); err != nil {
+		t.Fatal(err)
+	}
+	mgr, pool := e.newRuntime()
+	defer pool.Close()
+	if _, err := mgr.Token(ctx, e.sv, true); err != nil {
+		t.Fatalf("refresh of a legacy context: %v", err)
+	}
+}
+
+func TestInvalidTargetIsTerminal(t *testing.T) {
+	if !terminal(&oauth2.RetrieveError{ErrorCode: "invalid_target", Response: &http.Response{StatusCode: 400}}) {
+		t.Fatal("invalid_target not terminal")
+	}
+}
+
+func TestLoopbackRedirectNormalisation(t *testing.T) {
+	for _, c := range []struct {
+		redirect string
+		paste    func(q string) string
+	}{
+		{"http://127.0.0.1:8765", func(q string) string { return "http://127.0.0.1:8765/?" + q }},
+		{"http://localhost:80/cb", func(q string) string { return "http://localhost/cb?" + q }},
+		{"http://localhost:8765/cb", func(q string) string { return "http://LOCALHOST:8765/cb?" + q }},
+	} {
+		e := newEnvWith(t, envConfig{dcr: true, loopbackOnly: true, server: func(sv *store.Server) { sv.OAuthRedirectURI = c.redirect }})
+		ctx := context.Background()
+		loc, err := url.Parse(e.browse(e.startURL(ctx)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.mgr.CompleteManual(ctx, e.sv.ID, c.paste(loc.RawQuery)); err != nil {
+			t.Errorf("redirect %q: %v", c.redirect, err)
+			continue
+		}
+		if _, err := e.pool.Tools(ctx, e.sv.ID); err != nil {
+			t.Errorf("redirect %q: %v", c.redirect, err)
+		}
+	}
+}
+
+// A paste for the wrong server or address must not use up the attempt.
+func TestWrongPasteDoesNotBurnTheAttempt(t *testing.T) {
+	e := newLoopbackEnv(t)
+	ctx := context.Background()
+	pasted := e.browse(e.startURL(ctx))
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID+1, pasted); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("wrong server: %v", err)
+	}
+	u, _ := url.Parse(pasted)
+	u.Path = "/other"
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, u.String()); err == nil {
+		t.Fatal("path mismatch accepted")
+	}
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, pasted); err != nil {
+		t.Fatalf("the attempt was used up by wrong pastes: %v", err)
+	}
+}

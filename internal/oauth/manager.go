@@ -60,6 +60,7 @@ type Store interface {
 	UpdateOAuthTokens(ctx context.Context, serverID int64, access, refresh, tokenType string, expiresAt time.Time) error
 	DeleteOAuthState(ctx context.Context, serverID int64) error
 	CreateOAuthPending(ctx context.Context, p *store.OAuthPending) error
+	GetOAuthPending(ctx context.Context, state string, maxAge time.Duration) (*store.OAuthPending, error)
 	TakeOAuthPending(ctx context.Context, state string, maxAge time.Duration) (*store.OAuthPending, error)
 }
 
@@ -179,6 +180,9 @@ func (m *Manager) setIndex(serverID int64, resource string) {
 // attemptContext is everything the callback and later refreshes need. It is
 // stored sealed with the pending attempt and, on success, in the credentials.
 type attemptContext struct {
+	// V is the context version. Contexts written before version 2 sent the
+	// server URL as the resource parameter; see migrate.
+	V            int       `json:"v,omitempty"`
 	Discovery    discovery `json:"discovery"`
 	ClientID     string    `json:"client_id"`
 	ClientSecret string    `json:"client_secret,omitempty"`
@@ -193,6 +197,18 @@ type attemptContext struct {
 	// the protected resource metadata, empty when none was discovered.
 	ResourceIndicator string            `json:"resource_indicator,omitempty"`
 	AuthorizeParams   map[string]string `json:"authorize_params,omitempty"`
+}
+
+// contextVersion is written into every new attempt context.
+const contextVersion = 2
+
+// migrate upgrades a context read from storage: before version 2 the
+// resource parameter was the server URL, and refreshes of credentials
+// stored then must keep sending it.
+func (a *attemptContext) migrate() {
+	if a.V < contextVersion {
+		a.ResourceIndicator = a.Resource
+	}
 }
 
 // authStyle picks how the client authenticates at the token endpoint. It
@@ -250,7 +266,7 @@ func (m *Manager) Start(ctx context.Context, serverID int64) (*StartResult, erro
 	if err != nil {
 		return nil, fmt.Errorf("discovery: %w", err)
 	}
-	ac := attemptContext{Discovery: *d, RedirectURI: m.redirect, Resource: sv.URL, ResourceIndicator: d.ResourceIndicator}
+	ac := attemptContext{V: contextVersion, Discovery: *d, RedirectURI: m.redirect, Resource: sv.URL, ResourceIndicator: d.ResourceIndicator}
 	if sv.OAuthRedirectURI != "" {
 		ac.RedirectURI = sv.OAuthRedirectURI
 	}
@@ -378,20 +394,67 @@ func (m *Manager) CompleteManual(ctx context.Context, serverID int64, pastedURL 
 	if state == "" {
 		return ErrInvalidState
 	}
+	// Look before taking: a paste for the wrong server or address must not
+	// use up an attempt that belongs to someone else.
+	peek, err := m.store.GetOAuthPending(ctx, state, PendingMaxAge)
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrInvalidState
+	}
+	if err != nil {
+		return err
+	}
+	if peek.ServerID != serverID {
+		return ErrInvalidState
+	}
+	pac, err := decodeContext(peek.Context)
+	if err != nil {
+		return err
+	}
+	if !m.matchesRedirect(pac, u) {
+		return &CallbackError{Msg: "The pasted address does not match the redirect address of this authorization."}
+	}
 	p, ac, err := m.takePending(ctx, state)
 	if err != nil {
 		return err
 	}
-	if p.ServerID != serverID {
+	if p.ServerID != serverID || !m.matchesRedirect(ac, u) {
 		return ErrInvalidState
-	}
-	want, err := url.Parse(ac.RedirectURI)
-	if err != nil || ac.RedirectURI == m.redirect ||
-		!strings.EqualFold(u.Scheme, want.Scheme) || !strings.EqualFold(u.Host, want.Host) || u.Path != want.Path {
-		return &CallbackError{Msg: "The pasted address does not match the redirect address of this authorization."}
 	}
 	_, err = m.finish(ctx, p, ac, q.Get("code"), q.Get("iss"), q.Get("error"), q.Get("error_description"))
 	return err
+}
+
+func decodeContext(raw []byte) (*attemptContext, error) {
+	var ac attemptContext
+	if err := json.Unmarshal(raw, &ac); err != nil {
+		return nil, fmt.Errorf("pending attempt: %w", err)
+	}
+	ac.migrate()
+	return &ac, nil
+}
+
+// sameLoopback compares two loopback URLs ignoring query: scheme and host
+// case-insensitively, the default port as no port, an empty path as "/".
+func sameLoopback(a, b *url.URL) bool {
+	norm := func(u *url.URL) (string, string, string, string) {
+		port := u.Port()
+		if port == "80" && strings.EqualFold(u.Scheme, "http") {
+			port = ""
+		}
+		path := u.Path
+		if path == "" {
+			path = "/"
+		}
+		return strings.ToLower(u.Scheme), strings.ToLower(u.Hostname()), port, path
+	}
+	as, ah, ap, apath := norm(a)
+	bs, bh, bp, bpath := norm(b)
+	return as == bs && ah == bh && ap == bp && apath == bpath
+}
+
+func (m *Manager) matchesRedirect(ac *attemptContext, pasted *url.URL) bool {
+	want, err := url.Parse(ac.RedirectURI)
+	return err == nil && ac.RedirectURI != m.redirect && sameLoopback(pasted, want)
 }
 
 // takePending consumes a pending attempt (single use).
@@ -403,11 +466,11 @@ func (m *Manager) takePending(ctx context.Context, state string) (*store.OAuthPe
 	if err != nil {
 		return nil, nil, err
 	}
-	var ac attemptContext
-	if err := json.Unmarshal(p.Context, &ac); err != nil {
-		return nil, nil, fmt.Errorf("pending attempt: %w", err)
+	ac, err := decodeContext(p.Context)
+	if err != nil {
+		return nil, nil, err
 	}
-	return p, &ac, nil
+	return p, ac, nil
 }
 
 // finish is the part of the completion both entry points share.
@@ -562,12 +625,12 @@ func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (stri
 		if err != nil {
 			return "", err
 		}
-		var ac attemptContext
-		if err := json.Unmarshal([]byte(c.ClientRegistrationJSON), &ac); err != nil {
+		ac, err := decodeContext([]byte(c.ClientRegistrationJSON))
+		if err != nil {
 			return "", fmt.Errorf("%w: stored client is unreadable", upstream.ErrNeedsAuth)
 		}
 		ac.ClientSecret = c.ClientSecret
-		s = &session{creds: c, ctx: ac}
+		s = &session{creds: c, ctx: *ac}
 		m.mu.Lock()
 		m.cached[sv.ID] = s
 		m.mu.Unlock()
@@ -633,7 +696,7 @@ func terminal(err error) bool {
 		return false
 	}
 	switch re.ErrorCode {
-	case "invalid_grant", "invalid_client", "unauthorized_client":
+	case "invalid_grant", "invalid_client", "unauthorized_client", "invalid_target":
 		return true
 	case "":
 		// No usable error body (blank or not JSON): judge by the status.

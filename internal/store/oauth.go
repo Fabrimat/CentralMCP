@@ -159,6 +159,34 @@ func (s *Store) CreateOAuthPending(ctx context.Context, p *OAuthPending) error {
 	return nil
 }
 
+// GetOAuthPending returns the attempt with the given state without using it
+// up. Attempts older than maxAge are treated as missing.
+func (s *Store) GetOAuthPending(ctx context.Context, state string, maxAge time.Duration) (*OAuthPending, error) {
+	var (
+		p                 OAuthPending
+		verifier, sealCtx []byte
+		created           int64
+	)
+	err := s.db.QueryRowContext(ctx, `SELECT state, server_id, code_verifier_enc, context_enc, created_at
+		FROM oauth_pending WHERE state = ? AND created_at >= ?`, state, time.Now().Add(-maxAge).Unix()).
+		Scan(&p.State, &p.ServerID, &verifier, &sealCtx, &created)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	v, err := s.box.Open(verifier)
+	if err != nil {
+		return nil, err
+	}
+	p.CodeVerifier = string(v)
+	if sealCtx != nil {
+		if p.Context, err = s.box.Open(sealCtx); err != nil {
+			return nil, err
+		}
+	}
+	p.CreatedAt = fromUnix(created)
+	return &p, nil
+}
+
 // TakeOAuthPending removes and returns the attempt with the given state,
 // so a state can be used once. Attempts older than maxAge are treated as
 // missing; every expired attempt is purged on the way.
