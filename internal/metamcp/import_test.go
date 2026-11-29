@@ -30,7 +30,8 @@ const dbExport = `{
     {"namespace_uuid": "n1", "mcp_server_uuid": "s4", "status": "ACTIVE"}
   ],
   "oauth_sessions": [
-    {"mcp_server_uuid": "s3", "tokens": {"access_token": "OAUTH-TOKEN-MARK"}}
+    {"mcp_server_uuid": "s3", "has_tokens": true, "tokens": {"access_token": "OAUTH-TOKEN-MARK"}},
+    {"mcp_server_uuid": "s5", "has_tokens": false}
   ]
 }`
 
@@ -107,8 +108,12 @@ func TestImportDatabaseExport(t *testing.T) {
 	if _, err := st.GetOAuthCredentials(ctx, notion.ID); err == nil {
 		t.Fatal("oauth tokens were imported")
 	}
+	// An unfinished OAuth attempt does not make a server oauth.
 	if pub := get("public"); pub.AuthMode != store.AuthNone {
 		t.Fatalf("public = %+v", pub)
+	}
+	if !strings.Contains(report, "unfinished OAuth attempt") {
+		t.Errorf("report does not mention the unfinished attempt:\n%s", report)
 	}
 	for _, want := range []string{"STDIO servers are not supported", `skip server "broken"`, "connect it in the admin UI",
 		`keep namespace "existing"`, "inactive mapping", "dropped reserved headers Host"} {

@@ -8,7 +8,7 @@ it.
 
 MetaMCP has no export feature, so the file is built from its Postgres
 database. This query selects only the columns the import uses. OAuth tokens
-are deliberately left out (only which servers had an OAuth session), so the
+are deliberately left out (only whether a server's OAuth session completed), so the
 file still contains bearer tokens and header values: keep it private and
 delete it after the import.
 
@@ -24,7 +24,7 @@ select json_build_object(
       'namespace_uuid', m.namespace_uuid, 'mcp_server_uuid', m.mcp_server_uuid,
       'status', m.status)), '[]') from namespace_server_mappings m),
   'oauth_sessions', (select coalesce(json_agg(json_build_object(
-      'mcp_server_uuid', o.mcp_server_uuid)), '[]') from oauth_sessions o)
+      'mcp_server_uuid', o.mcp_server_uuid, 'has_tokens', o.tokens is not null)), '[]') from oauth_sessions o)
 )" > metamcp-export.json
 ```
 
@@ -58,7 +58,8 @@ Then restart CentralMCP so it loads the new configuration.
 | `SSE` / `STREAMABLE_HTTP` server | server with the same transport |
 | `STDIO` server | skipped (not supported) |
 | bearer token or headers | auth mode `static` (headers the gateway sets itself, such as `Host`, are dropped) |
-| server with an OAuth session | auth mode `oauth`, without tokens: press **Connect** in the admin UI |
+| server with a completed OAuth session | auth mode `oauth`, without tokens: press **Connect** in the admin UI |
+| server with an unfinished OAuth session only | auth mode `none`, flagged in the report |
 | anything else | auth mode `none` |
 | namespace | namespace; the slug is the lowercased name with `-` separators |
 | `ACTIVE` mapping | namespace member (`INACTIVE` mappings are skipped) |

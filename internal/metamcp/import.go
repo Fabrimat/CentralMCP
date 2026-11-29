@@ -10,8 +10,8 @@
 //     carries servers only.
 //
 // The auth mode of each server is decided here, once, and reported: a
-// bearer token or headers make it static, an OAuth session row (whose tokens
-// are never read) makes it oauth, otherwise none. OAuth servers arrive
+// bearer token or headers make it static, a completed OAuth session (whose
+// tokens are never read) makes it oauth, otherwise none. OAuth servers arrive
 // without tokens and must be connected from the admin UI. STDIO servers are
 // skipped.
 package metamcp
@@ -63,10 +63,14 @@ type Mapping struct {
 	Status        string `json:"status"`
 }
 
-// OAuthSession is a row of oauth_sessions. Only the server reference is
-// read; tokens and client data are ignored on purpose.
+// OAuthSession describes a row of oauth_sessions: which server it belongs
+// to and whether it holds tokens. Token values are never read.
 type OAuthSession struct {
 	ServerUUID string `json:"mcp_server_uuid"`
+	// HasTokens is true when the session completed. A session without
+	// tokens is an attempt that never finished and says nothing about how
+	// the server authenticates.
+	HasTokens bool `json:"has_tokens"`
 }
 
 // ListedServer is an entry of the {"mcpServers": {...}} shape.
@@ -200,8 +204,13 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 		takenSlugs[ns.Slug] = true
 	}
 	oauth := map[string]bool{}
+	unfinished := map[string]bool{}
 	for _, o := range e.OAuthSessions {
-		oauth[o.ServerUUID] = true
+		if o.HasTokens {
+			oauth[o.ServerUUID] = true
+		} else {
+			unfinished[o.ServerUUID] = true
+		}
 	}
 
 	servers := append([]Server(nil), e.Servers...)
@@ -294,6 +303,9 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 			rep.OAuth = append(rep.OAuth, name)
 		}
 		line += ")"
+		if sv.AuthMode == store.AuthNone && unfinished[s.UUID] {
+			line += "; it had an unfinished OAuth attempt in MetaMCP: switch it to oauth if it needs it"
+		}
 		if len(dropped) > 0 {
 			sort.Strings(dropped)
 			line += "; dropped reserved headers " + strings.Join(dropped, ", ")

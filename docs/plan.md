@@ -49,16 +49,14 @@ Each milestone is one pull request, green CI, tests included.
 - Release workflow building and pushing the image to GHCR on tags.
 - Import helper from a MetaMCP database export (servers, namespaces; OAuth reconnected by hand).
 
-## Proposals (not scheduled, waiting for a decision)
+## Proposals (approved, scheduled as M7 to M11)
 
-Collected from the MetaMCP production history (14 remote servers, 4 OAuth, several silently down). Nothing here is started.
-
-- **Built-in Tailscale (tsnet).** A private tailnet listener (MCP endpoints, admin UI, admin MCP, HTTPS through Tailscale certs) and an optional Funnel listener exposing only the public paths (`/oauth/callback`, the CIMD document). Keep the plain listener for local use. Replaces cloudflared and a separate public OAuth container.
-- **Client ID metadata documents (CIMD).** `client_id` as an HTTPS URL serving the client metadata, for providers without DCR that require it (ElevenLabs). Served from the public listener.
-- **Loopback-only redirect providers.** Register a `http://127.0.0.1:<port>/...` redirect and let the admin paste back the final redirect URL (code and state) in the UI or through the admin MCP (Reclaim).
-- **Per-server extra authorize parameters.** A generic map (for example `prompt=consent` for Railway).
-- **Last-known-good catalog.** Optionally keep listing the cached tools of a down or needs_auth server, answering calls with an explicit error ("server X down since T: reason"), so clients do not silently see fewer tools. Today calls to a down member's tool already return such an error, but the tools leave the list.
-- **Admin MCP endpoint.** Tailnet only, separate key or tailnet identity. Tools: list servers with health and down-since, recent events (in-memory ring buffer of errors and state changes), check or reconnect, enable or disable, create, update and delete servers (secrets write-only), start OAuth (returns the link), complete a pasted-back authorization, manage namespaces and keys, test a tool call.
-- **Outage notifications.** A webhook (generic POST, ntfy, n8n) when a server stays down or needs_auth longer than N minutes, and on recovery.
-- **One endpoint.** `/mcp` for every client, the API key (or the tailnet identity through tsnet WhoIs) selecting the namespace; `/n/{slug}/mcp` stays as an alias.
-- **Lazy tools mode.** Per namespace, expose `search_tools` and `call_tool` instead of hundreds of tools.
+- **Built-in Tailscale (tsnet), optional at runtime.** A private tailnet listener (MCP endpoints, admin UI, admin MCP, HTTPS through Tailscale certificates) and an optional Funnel listener exposing only the public paths (`/oauth/callback`, the client ID metadata document). The plain listener stays for local use.
+- **Client ID metadata documents (CIMD).** `client_id` as an HTTPS URL serving the client metadata, for providers that support it instead of dynamic registration.
+- **Loopback-only redirect providers.** Some providers only accept a loopback redirect URI: register `http://127.0.0.1:<port>/...` and let the admin paste back the final redirect URL (code and state).
+- **Per-server extra authorize parameters.** A generic map, for providers that need for example `prompt=consent` to issue a refresh token.
+- **Last-known-good catalog.** Optionally keep listing the tools of a server that is down or needs authorization, answering calls with an explicit error, so clients do not silently see fewer tools.
+- **Admin MCP endpoint.** An MCP endpoint for administering the gateway: health and recent events, checks and reconnects, server, namespace and key management (secrets write-only), starting and completing OAuth.
+- **Outage notifications.** A webhook when a server stays down or needs authorization longer than a threshold, and on recovery.
+- **One endpoint.** `/mcp` for every client, the API key selecting the namespace; `/n/{slug}/mcp` stays as an alias.
+- **Lazy tools mode.** Per namespace, expose `search_tools` and `call_tool` instead of every tool.
