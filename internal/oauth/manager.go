@@ -90,6 +90,10 @@ type Manager struct {
 
 	onChange func(serverID int64) // restarts the server's session
 
+	// persistBackoff are the pauses between attempts to store refreshed
+	// tokens; one more attempt follows each pause.
+	persistBackoff []time.Duration
+
 	mu     sync.Mutex
 	locks  map[int64]*sync.Mutex
 	cached map[int64]*session // guarded by the server's lock
@@ -100,6 +104,9 @@ type Manager struct {
 type session struct {
 	creds *store.OAuthCredentials
 	ctx   attemptContext
+	// persistPending: the tokens in creds are newer than the stored ones
+	// because writing them failed. The next Token call writes them first.
+	persistPending bool
 }
 
 // New returns a manager. Call LoadIndex before the pool's first Sync so
@@ -114,6 +121,7 @@ func New(st Store, opts Options) *Manager {
 	return &Manager{
 		store: st, redirect: opts.RedirectURI, metaURL: opts.ClientMetadataURL, http: opts.HTTPClient, log: opts.Logger, version: opts.Version,
 		locks: map[int64]*sync.Mutex{}, cached: map[int64]*session{}, hasCr: map[int64]string{},
+		persistBackoff: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond},
 	}
 }
 
@@ -641,6 +649,14 @@ func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (stri
 		return "", fmt.Errorf("%w: the credentials were issued for another URL", upstream.ErrNeedsAuth)
 	}
 
+	// Tokens a failed write left only in memory are stored before anything
+	// else; a failure here changes nothing for this call.
+	if s.persistPending {
+		if err := m.persist(ctx, sv, s); errors.Is(err, store.ErrNotFound) {
+			return "", fmt.Errorf("%w: disconnected", upstream.ErrNeedsAuth)
+		}
+	}
+
 	expired := !s.creds.ExpiresAt.IsZero() && time.Until(s.creds.ExpiresAt) < refreshMargin
 	if !force && !expired && s.creds.AccessToken != "" {
 		return s.creds.AccessToken, nil
@@ -671,21 +687,51 @@ func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (stri
 	if tokenType == "" {
 		tokenType = "Bearer"
 	}
-	// Persist before use: with rotation, the old refresh token is now dead.
-	if err := m.store.UpdateOAuthTokens(ctx, sv.ID, tok.AccessToken, refresh, tokenType, tok.Expiry); err != nil {
+	// The new tokens go into memory first: with rotation the old refresh
+	// token is dead now, so a failed write must never lose the new one.
+	updated := *s.creds
+	updated.AccessToken, updated.RefreshToken, updated.TokenType, updated.ExpiresAt = tok.AccessToken, refresh, tokenType, tok.Expiry
+	s.creds = &updated
+	s.persistPending = true
+	m.log.Info("oauth token refreshed", "server", sv.Name)
+	if err := m.persist(ctx, sv, s); errors.Is(err, store.ErrNotFound) {
+		return "", fmt.Errorf("%w: disconnected", upstream.ErrNeedsAuth)
+	}
+	return tok.AccessToken, nil
+}
+
+// persist writes the session's tokens, retrying a few times with a short
+// backoff. On success persistPending is cleared. On failure it stays set
+// and the failure is logged (the error text of the store holds no token).
+// ErrNotFound means the credentials were deleted meanwhile: the session is
+// dropped so a late refresh cannot bring them back. The caller holds the
+// server's lock.
+func (m *Manager) persist(ctx context.Context, sv *store.Server, s *session) error {
+	ctx = context.WithoutCancel(ctx)
+	c := s.creds
+	var err error
+	for attempt := 0; ; attempt++ {
+		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = m.store.UpdateOAuthTokens(wctx, sv.ID, c.AccessToken, c.RefreshToken, c.TokenType, c.ExpiresAt)
+		cancel()
+		if err == nil {
+			s.persistPending = false
+			return nil
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			m.mu.Lock()
 			delete(m.cached, sv.ID)
 			m.mu.Unlock()
-			return "", fmt.Errorf("%w: disconnected", upstream.ErrNeedsAuth)
+			return err
 		}
-		return "", err
+		if attempt >= len(m.persistBackoff) {
+			break
+		}
+		time.Sleep(m.persistBackoff[attempt])
 	}
-	updated := *s.creds
-	updated.AccessToken, updated.RefreshToken, updated.TokenType, updated.ExpiresAt = tok.AccessToken, refresh, tokenType, tok.Expiry
-	s.creds = &updated
-	m.log.Info("oauth token refreshed", "server", sv.Name)
-	return tok.AccessToken, nil
+	m.log.Error("oauth: could not store refreshed tokens; they are kept in memory and stored at the next use",
+		"server", sv.Name, "err", upstream.RedactURLs(err.Error()))
+	return err
 }
 
 // terminal reports whether a token endpoint error means the grant or client
