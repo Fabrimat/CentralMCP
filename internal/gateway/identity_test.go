@@ -104,7 +104,12 @@ func TestTailnetIdentityDenials(t *testing.T) {
 	srv := e.tailnetServer(who)
 	url := srv.URL + "/mcp"
 
-	for name, w := range map[string]fakeWhoIs{
+	type peer struct {
+		login string
+		tags  []string
+		err   error
+	}
+	for name, w := range map[string]peer{
 		"unmapped login":       {login: "bob@example.com"},
 		"unmapped tag":         {tags: []string{"tag:other"}},
 		"no identity":          {},

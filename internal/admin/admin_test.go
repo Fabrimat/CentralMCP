@@ -166,6 +166,8 @@ var allRoutes = []struct{ method, path string }{
 	{"POST", "/admin/namespaces/1/delete"},
 	{"POST", "/admin/namespaces/1/keys"},
 	{"POST", "/admin/namespaces/1/keys/1/delete"},
+	{"POST", "/admin/namespaces/1/identities"},
+	{"POST", "/admin/namespaces/1/identities/delete"},
 	{"GET", "/admin/settings"},
 	{"POST", "/admin/settings/keys"},
 	{"POST", "/admin/settings/keys/1/delete"},
@@ -532,6 +534,44 @@ func TestNamespacesAndKeys(t *testing.T) {
 	}
 	if e.reloads.n.Load() != before+1 {
 		t.Fatal("namespace delete did not reload once")
+	}
+}
+
+func TestNamespaceIdentities(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	e.post("/admin/namespaces", url.Values{"slug": {"dev"}, "name": {"Dev"}})
+	ns, _ := e.store().GetNamespaceBySlug(ctx, "dev")
+	path := "/admin/namespaces/" + itoa(ns.ID)
+
+	before := e.reloads.n.Load()
+	resp, _ := e.post(path+"/identities", url.Values{"identity": {"Alice@Example.com"}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("add: %d", resp.StatusCode)
+	}
+	e.post(path+"/identities", url.Values{"identity": {"tag:example"}})
+	ids, _ := e.store().ListNamespaceIdentities(ctx, ns.ID)
+	if strings.Join(ids, ",") != "alice@example.com,tag:example" {
+		t.Fatalf("stored = %v", ids)
+	}
+	if _, body := e.get(path); !strings.Contains(body, "<code>alice@example.com</code>") || !strings.Contains(body, "<code>tag:example</code>") {
+		t.Fatalf("page does not list the identities: %s", body)
+	}
+	if resp, _ := e.post(path+"/identities", url.Values{"identity": {"nobody"}}); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid identity: %d", resp.StatusCode)
+	}
+
+	e.post(path+"/identities/delete", url.Values{"identity": {"tag:example"}})
+	ids, _ = e.store().ListNamespaceIdentities(ctx, ns.ID)
+	if strings.Join(ids, ",") != "alice@example.com" {
+		t.Fatalf("after remove = %v", ids)
+	}
+	if resp, _ := e.post(path+"/identities/delete", url.Values{"identity": {"tag:example"}}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("second remove: %d", resp.StatusCode)
+	}
+	if e.reloads.n.Load() != before {
+		t.Fatal("identity changes reloaded the gateway")
 	}
 }
 

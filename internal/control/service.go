@@ -39,6 +39,10 @@ type Store interface {
 	GetAPIKey(ctx context.Context, id int64) (*store.APIKey, error)
 	ListAPIKeys(ctx context.Context, namespaceID int64) ([]*store.APIKey, error)
 	DeleteAPIKey(ctx context.Context, id int64) error
+
+	AddNamespaceIdentity(ctx context.Context, namespaceID int64, identity string) error
+	RemoveNamespaceIdentity(ctx context.Context, namespaceID int64, identity string) error
+	ListNamespaceIdentities(ctx context.Context, namespaceID int64) ([]string, error)
 }
 
 // Upstreams is the part of the upstream pool the control layer uses.

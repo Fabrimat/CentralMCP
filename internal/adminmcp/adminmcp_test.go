@@ -148,7 +148,7 @@ func TestToolsHaveDescriptionsAndWarnAboutUpstreamText(t *testing.T) {
 		t.Fatal(err)
 	}
 	withUpstreamText := map[string]bool{"list_servers": true, "get_server": true, "recent_events": true, "check_server": true, "test_tool": true, "start_oauth": true, "complete_oauth_manual": true}
-	if len(res.Tools) != 21 {
+	if len(res.Tools) != 23 {
 		t.Fatalf("%d tools", len(res.Tools))
 	}
 	for _, tl := range res.Tools {
@@ -534,6 +534,8 @@ func TestNoToolReturnsASecret(t *testing.T) {
 		{"list_api_keys", map[string]any{"slug": "dev"}},
 		{"create_api_key", map[string]any{"slug": "dev", "name": "k"}},
 		{"revoke_api_key", map[string]any{"slug": "dev", "key_id": 1}},
+		{"add_namespace_identity", map[string]any{"slug": "dev", "identity": "alice@example.com"}},
+		{"remove_namespace_identity", map[string]any{"slug": "dev", "identity": "alice@example.com"}},
 		{"delete_namespace", map[string]any{"slug": "dev", "confirm": true}},
 		{"delete_server", map[string]any{"name": "st2", "confirm": true}},
 		{"list_servers", nil},
@@ -565,5 +567,35 @@ func TestNoToolReturnsASecret(t *testing.T) {
 	// The markers were stored, so the test would notice a leak.
 	if sv, _ := e.st.GetServerByName(ctx, "st"); sv.StaticBearer != markerBearer {
 		t.Fatal("marker not stored")
+	}
+}
+
+func TestNamespaceIdentityTools(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	ok(t, cs, "create_namespace", map[string]any{"slug": "dev", "name": "Dev"}, nil)
+
+	before := e.reloads.n.Load()
+	var nso namespaceOut
+	ok(t, cs, "add_namespace_identity", map[string]any{"slug": "dev", "identity": "Alice@Example.com"}, &nso)
+	ok(t, cs, "add_namespace_identity", map[string]any{"slug": "dev", "identity": "tag:example"}, &nso)
+	if got := strings.Join(nso.Namespace.Identities, ","); got != "alice@example.com,tag:example" {
+		t.Fatalf("identities = %q", got)
+	}
+	var nss namespacesOut
+	ok(t, cs, "list_namespaces", nil, &nss)
+	if len(nss.Namespaces[0].Identities) != 2 {
+		t.Fatalf("list = %+v", nss)
+	}
+	fails(t, cs, "add_namespace_identity", map[string]any{"slug": "dev", "identity": "nobody"})
+	fails(t, cs, "add_namespace_identity", map[string]any{"slug": "ghost", "identity": "a@example.com"})
+
+	ok(t, cs, "remove_namespace_identity", map[string]any{"slug": "dev", "identity": "tag:example"}, &nso)
+	if len(nso.Namespace.Identities) != 1 {
+		t.Fatalf("after remove = %+v", nso.Namespace)
+	}
+	fails(t, cs, "remove_namespace_identity", map[string]any{"slug": "dev", "identity": "tag:example"})
+	if e.reloads.n.Load() != before {
+		t.Fatal("identity operations reloaded the gateway")
 	}
 }
