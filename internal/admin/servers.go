@@ -101,6 +101,8 @@ type serverView struct {
 	Enabled       bool
 	OAuthClientID string
 	OAuthScopes   string
+	// ToolTimeout is the per-call timeout in seconds, 0 for none.
+	ToolTimeout int
 	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
 	// provider-specific OAuth settings.
 	LoopbackRedirect string
@@ -129,6 +131,7 @@ func viewOf(sv *store.Server) serverView {
 		Enabled:          sv.Enabled,
 		OAuthClientID:    sv.OAuthClientID,
 		OAuthScopes:      sv.OAuthScopes,
+		ToolTimeout:      sv.ToolTimeout,
 		LoopbackRedirect: sv.OAuthRedirectURI,
 		AuthorizeParams:  control.FormatParams(sv.OAuthAuthorizeParams),
 		HasBearer:        sv.StaticBearer != "",
@@ -413,6 +416,17 @@ func serverInputFromForm(r *http.Request) (control.ServerInput, error) {
 		ClearHeaders:      r.PostFormValue("clear_headers") == "on",
 		OAuthClientSecret: r.PostFormValue("oauth_client_secret"),
 		ClearClientSecret: r.PostFormValue("clear_client_secret") == "on",
+	}
+	if _, present := r.PostForm["tool_timeout"]; present {
+		raw := strings.TrimSpace(r.PostFormValue("tool_timeout"))
+		n := 0
+		if raw != "" {
+			var perr error
+			if n, perr = strconv.Atoi(raw); perr != nil {
+				return in, &control.Error{Kind: control.KindInvalid, Msg: "The tool timeout must be a whole number of seconds, or 0 for none."}
+			}
+		}
+		in.ToolTimeout = &n
 	}
 	params, err := control.ParseParamLines(r.PostFormValue("oauth_authorize_params"))
 	if err != nil {

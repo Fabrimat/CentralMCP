@@ -1045,3 +1045,33 @@ func TestNamespaceDescriptionForm(t *testing.T) {
 		t.Fatal("an over-long description was stored")
 	}
 }
+
+func TestToolTimeoutForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	_, body := e.get("/admin/servers/new")
+	if !strings.Contains(body, `name="tool_timeout"`) {
+		t.Fatal("no tool timeout field")
+	}
+	e.post("/admin/servers", url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"none"}, "enabled": {"on"}, "tool_timeout": {"45"}})
+	sv, err := e.store().GetServerByName(ctx, "t")
+	if err != nil || sv.ToolTimeout != 45 {
+		t.Fatalf("stored %+v, %v", sv, err)
+	}
+	path := "/admin/servers/" + itoa(sv.ID)
+	// A form without the field keeps the stored value.
+	e.post(path, url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}})
+	if sv, _ = e.store().GetServerByName(ctx, "t"); sv.ToolTimeout != 45 {
+		t.Fatalf("timeout = %d after a form without the field", sv.ToolTimeout)
+	}
+	resp, body := e.post(path, url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}, "tool_timeout": {"soon"}})
+	if resp.StatusCode < 400 || !strings.Contains(body, "tool timeout") {
+		t.Fatalf("bad value: %d %s", resp.StatusCode, body)
+	}
+	e.post(path, url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}, "tool_timeout": {""}})
+	if sv, _ = e.store().GetServerByName(ctx, "t"); sv.ToolTimeout != 0 {
+		t.Fatalf("blank field gave %d", sv.ToolTimeout)
+	}
+}

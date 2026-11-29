@@ -30,6 +30,8 @@ type ServerInput struct {
 	OAuthClientID    *string
 	OAuthScopes      *string
 	OAuthRedirectURI *string
+	// ToolTimeout is the per-call timeout in seconds; 0 means none.
+	ToolTimeout *int
 	// OAuthAuthorizeParams replaces the stored parameters when non-nil; an
 	// empty map removes them.
 	OAuthAuthorizeParams map[string]string
@@ -182,6 +184,9 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 	}
 	if in.OAuthRedirectURI != nil {
 		sv.OAuthRedirectURI = strings.TrimSpace(*in.OAuthRedirectURI)
+	}
+	if in.ToolTimeout != nil {
+		sv.ToolTimeout = *in.ToolTimeout
 	}
 	if in.OAuthAuthorizeParams != nil {
 		if err := ValidateParams(in.OAuthAuthorizeParams); err != nil {

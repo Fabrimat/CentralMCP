@@ -265,3 +265,26 @@ func TestServerOAuthOptions(t *testing.T) {
 		isErr(t, s.UpdateServer(ctx, sv), ErrInvalid)
 	}
 }
+
+func TestServerToolTimeout(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	sv := staticServer("slow")
+	if err := s.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetServer(ctx, sv.ID); got.ToolTimeout != 0 {
+		t.Fatalf("default timeout = %d, want 0", got.ToolTimeout)
+	}
+	sv.ToolTimeout = 90
+	if err := s.UpdateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetServer(ctx, sv.ID); got.ToolTimeout != 90 {
+		t.Fatalf("timeout = %d", got.ToolTimeout)
+	}
+	for _, bad := range []int{-1, MaxToolTimeout + 1} {
+		sv.ToolTimeout = bad
+		isErr(t, s.UpdateServer(ctx, sv), ErrInvalid)
+	}
+}

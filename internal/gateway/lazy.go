@@ -189,7 +189,9 @@ func (ns *namespace) callToolHandler(ctx context.Context, req *mcp.CallToolReque
 		}
 		return toolError("tool %q is not in this namespace; use %s to list the tools available", in.Name, searchToolName), nil
 	}
-	params := &mcp.CallToolParamsRaw{Name: in.Name}
+	// The client's progress token (in the meta of the call_tool request)
+	// goes along, so the real call's progress reaches it.
+	params := &mcp.CallToolParamsRaw{Name: in.Name, Meta: req.Params.Meta}
 	if len(in.Arguments) > 0 && string(in.Arguments) != "null" {
 		params.Arguments = in.Arguments
 	}

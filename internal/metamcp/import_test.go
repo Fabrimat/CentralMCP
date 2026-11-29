@@ -198,7 +198,7 @@ func TestImportNamespaceDescriptions(t *testing.T) {
 		{"uuid": "a", "name": "With", "description": "  Notes tools.  "},
 		{"uuid": "b", "name": "Null", "description": null},
 		{"uuid": "c", "name": "Missing"},
-		{"uuid": "d", "name": "Long", "description": "`+long+`"}
+		{"uuid": "d", "name": "Long", "description": "` + long + `"}
 	], "namespace_server_mappings": []}`))
 	if err != nil {
 		t.Fatal(err)

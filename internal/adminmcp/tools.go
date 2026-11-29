@@ -128,6 +128,7 @@ type serverInfo struct {
 	HasClientSecret bool       `json:"has_client_secret"`
 	UntrustedErr    string     `json:"untrusted_upstream_text,omitempty" jsonschema:"the last error, written by the upstream and truncated"`
 	OAuth           *oauthInfo `json:"oauth,omitempty" jsonschema:"for oauth servers: the health of the tokens"`
+	ToolTimeout     int        `json:"tool_timeout_seconds" jsonschema:"per-call timeout in seconds, started again by each progress notification; 0 means none"`
 }
 
 // oauthInfo is the health of an oauth server's tokens. It is a nested
@@ -209,6 +210,7 @@ func (h *Handler) serverInfo(ctx context.Context, sv *store.Server, hl upstream.
 		Tools:        hl.Tools,
 		UntrustedErr: cut(hl.LastError, maxErrorText),
 		OAuth:        h.oauthInfo(ctx, sv),
+		ToolTimeout:  sv.ToolTimeout,
 	}
 }
 

@@ -697,3 +697,22 @@ func TestNamespaceDescriptionThroughMCP(t *testing.T) {
 		t.Fatalf("list = %+v", list)
 	}
 }
+
+func TestToolTimeoutThroughMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var out serverOut
+	ok(t, cs, "create_server", map[string]any{"name": "slow", "url": "https://s.test/mcp", "auth_mode": "none", "tool_timeout_seconds": 120}, &out)
+	if out.Server.ToolTimeout != 120 {
+		t.Fatalf("created = %+v", out.Server)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "slow", "enabled": false}, &out)
+	if out.Server.ToolTimeout != 120 {
+		t.Fatalf("a partial update changed the timeout: %+v", out.Server)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "slow", "tool_timeout_seconds": 0}, &out)
+	if out.Server.ToolTimeout != 0 {
+		t.Fatalf("timeout not removed: %+v", out.Server)
+	}
+	fails(t, cs, "update_server", map[string]any{"name": "slow", "tool_timeout_seconds": -5})
+}

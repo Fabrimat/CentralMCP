@@ -87,6 +87,10 @@
     <option value="sse"{{if eq $s.Transport "sse"}} selected{{end}}>SSE (legacy)</option>
   </select>
 
+  <label for="tool_timeout">Tool call timeout (seconds)</label>
+  <input id="tool_timeout" name="tool_timeout" type="number" min="0" max="86400" step="1" value="{{$s.ToolTimeout}}">
+  <p class="hint">0 means no timeout. A call that gets no answer and no progress notification for this long fails with a tool error and is not retried; every progress notification from the server starts the time again.</p>
+
   <label class="check"><input type="checkbox" name="enabled"{{if $s.Enabled}} checked{{end}}> Enabled</label>
 
   <fieldset>

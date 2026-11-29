@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -24,6 +25,8 @@ type member struct {
 	name    string
 	url     string
 	enabled bool
+	// toolTimeout is the per-call timeout, 0 for none.
+	toolTimeout time.Duration
 }
 
 // registered is a tool currently exposed on the namespace server.
@@ -490,9 +493,12 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 		if len(req.Params.Arguments) > 0 {
 			params.Arguments = json.RawMessage(req.Params.Arguments)
 		}
-		res, err := ns.g.pool.CallTool(ctx, serverID, params)
+		res, timedOut, err := ns.callUpstream(ctx, req, serverID, params)
 		if err == nil {
 			return res, nil
+		}
+		if timedOut != nil {
+			return timedOut, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -513,6 +519,99 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 		}, nil
 	}
 }
+
+// member returns the current configuration of a member server.
+func (ns *namespace) member(serverID int64) (member, bool) {
+	_, members, _, _ := ns.config()
+	for _, m := range members {
+		if m.id == serverID {
+			return m, true
+		}
+	}
+	return member{}, false
+}
+
+// callUpstream makes one tool call on the pool. It applies the server's
+// tool timeout, read now rather than when the tool was registered so an
+// edit takes effect at once: the time starts again at every progress
+// notification the upstream sends for this call. When the client asked for
+// progress (its request has a progress token), the notifications are
+// relayed to it under its own token. On a timeout it returns the tool error
+// to answer with; the call is not retried. A result that arrived always wins
+// over a timeout that fired at the same moment.
+func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest, serverID int64, params *mcp.CallToolParams) (res, timedOut *mcp.CallToolResult, err error) {
+	m, _ := ns.member(serverID)
+	timeout := m.toolTimeout
+	var clientToken any
+	if req.Params != nil {
+		clientToken = req.Params.GetProgressToken()
+	}
+	relay := clientToken != nil && req.Session != nil
+	if timeout <= 0 && !relay {
+		res, err = ns.g.pool.CallTool(ctx, serverID, params)
+		return res, nil, err
+	}
+
+	cctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var fired atomic.Bool
+	var timer *time.Timer
+	if timeout > 0 {
+		timer = time.AfterFunc(timeout, func() {
+			fired.Store(true)
+			cancel(errToolTimeout)
+		})
+		defer timer.Stop()
+	}
+
+	// Notifications are sent to the client in order from a goroutine of
+	// their own, so a slow client cannot stall the upstream connection.
+	// Progress is lossy by nature: when the queue is full one is dropped.
+	var queue chan *mcp.ProgressNotificationParams
+	var relayed sync.WaitGroup
+	if relay {
+		queue = make(chan *mcp.ProgressNotificationParams, 32)
+		relayed.Go(func() {
+			for p := range queue {
+				out := *p
+				out.ProgressToken = clientToken
+				out.Meta = nil
+				if err := req.Session.NotifyProgress(ctx, &out); err != nil {
+					ns.g.log.Debug("could not relay a progress notification", "err", err)
+				}
+			}
+		})
+	}
+	onProgress := func(p *mcp.ProgressNotificationParams) {
+		if timer != nil {
+			timer.Reset(timeout)
+		}
+		if queue != nil {
+			select {
+			case queue <- p:
+			default:
+			}
+		}
+	}
+	res, err = ns.g.pool.CallToolProgress(cctx, serverID, params, onProgress)
+	if queue != nil {
+		// Notifications for a call must not follow its result: send what
+		// is queued, then answer.
+		close(queue)
+		relayed.Wait()
+	}
+	if err == nil {
+		return res, nil, nil
+	}
+	if fired.Load() && ctx.Err() == nil {
+		secs := int(timeout / time.Second)
+		return nil, toolError("upstream server %s did not answer within %d s", m.name, secs), err
+	}
+	return nil, nil, err
+}
+
+// errToolTimeout is the cancellation cause of a call that timed out.
+var errToolTimeout = errors.New("tool call timed out")
 
 // unreachable reports whether a call failed because the upstream could not
 // be reached, as opposed to the upstream answering with an error.
