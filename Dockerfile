@@ -1,10 +1,15 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.27-alpine AS build
+# Build on the native platform and cross-compile (pure Go, no CGO), so
+# multi-platform release builds need no emulation.
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+ARG TARGETOS TARGETARCH
+ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/centralmcp ./cmd/centralmcp \
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION}" -o /out/centralmcp ./cmd/centralmcp \
  && mkdir -p /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot
