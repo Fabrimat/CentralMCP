@@ -753,8 +753,10 @@ func TestServerPagesShowDownSinceAndEvents(t *testing.T) {
 
 	// A healthy server shows no outage.
 	stub.health[sv.ID] = upstream.Health{ServerID: sv.ID, Name: "one", State: upstream.StateOK, Since: down}
-	if _, body = e.get("/admin/servers"); strings.Contains(body, "down since") {
-		t.Fatal("down-since shown for a healthy server")
+	for _, p := range []string{"/admin/servers", "/admin/servers/rows", "/admin/servers/" + itoa(sv.ID)} {
+		if _, body = e.get(p); strings.Contains(body, "down since") {
+			t.Fatalf("%s: down-since shown for a healthy server", p)
+		}
 	}
 }
 

@@ -71,8 +71,8 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 	}
 	ns.server = mcp.NewServer(&mcp.Implementation{Name: "centralmcp", Version: g.opts.Version},
 		&mcp.ServerOptions{
-			// Advertised explicitly: the tool set starts empty because
-			// upstream sessions are lazy, and clients only subscribe to
+			// Advertised explicitly: the tool set starts empty and fills
+			// as upstream sessions come up, and clients only subscribe to
 			// list changes when the capability is present.
 			Capabilities: &mcp.ServerCapabilities{
 				Tools:     &mcp.ToolCapabilities{ListChanged: true},
@@ -213,7 +213,8 @@ func (ns *namespace) warm(ctx context.Context) {
 }
 
 // reconcile makes the server's tools, prompts, resources and resource
-// templates match the cached lists of the healthy members. Only
+// templates match the cached lists of the healthy members (and, for a
+// namespace that keeps them, the last-known-good tools of unavailable ones). Only
 // differences are applied, so a steady state sends no list-changed
 // notifications. Tools and prompts are renamed "<server>__<name>";
 // resources and templates keep their URIs, and on a clash the member whose

@@ -276,7 +276,10 @@ func TestEndToEnd(t *testing.T) {
 				t.Fatalf("beta__echo = %q", got)
 			}
 
-			// An upstream adds a tool: it reaches the client.
+			// An upstream adds a tool: it reaches the client. Let the
+			// notifications of the recovery above arrive first, or they
+			// would be taken for this one.
+			time.Sleep(200 * time.Millisecond)
 			before = c.changes.Load()
 			alpha.server.AddTool(&mcp.Tool{Name: "added", InputSchema: map[string]any{"type": "object"}},
 				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

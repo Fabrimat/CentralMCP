@@ -230,7 +230,7 @@ func (p *Pool) CachedTools(serverID int64) (tools []*mcp.Tool, ok bool) {
 }
 
 // Sync makes the pool match servers. Unchanged servers keep their session;
-// changed ones are reconnected on next use; missing ones are closed.
+// changed ones are replaced and, unless LazyConnect is set, connected at once; missing ones are closed.
 func (p *Pool) Sync(servers []*store.Server) {
 	p.mu.Lock()
 	if p.closed {

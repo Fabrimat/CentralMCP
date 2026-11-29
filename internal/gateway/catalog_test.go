@@ -69,13 +69,14 @@ func TestKeepUnavailableToolsListsAndExplains(t *testing.T) {
 	if got := c.toolNames(t); !slices.Equal(got, []string{"alpha__echo", "beta__echo"}) {
 		t.Fatalf("tools during the outage = %v", got)
 	}
+	eventually(t, "beta down", func() bool { return e.state("beta") == upstream.StateDown })
 	res := c.call(t, "beta__echo", "x")
 	msg := text(res)
 	if !res.IsError || !strings.Contains(msg, "upstream server beta is ") || !strings.Contains(msg, " since ") {
 		t.Fatalf("call during the outage = %q", msg)
 	}
-	if st := string(e.state("beta")); !strings.Contains(msg, "is "+st+" since") {
-		t.Fatalf("message %q does not carry the state %q", msg, st)
+	if !strings.Contains(msg, "is down since") {
+		t.Fatalf("message %q does not carry the state", msg)
 	}
 	if strings.Contains(msg, beta.http.URL) {
 		t.Fatalf("message leaks the URL: %q", msg)
