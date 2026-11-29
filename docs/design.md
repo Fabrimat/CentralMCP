@@ -1,0 +1,111 @@
+# CentralMCP design
+
+## Problem
+
+A personal MCP gateway: several remote MCP servers (SaaS APIs, self-hosted
+tools) are configured once and exposed to MCP clients through a few
+endpoints ("namespaces"). The gateway owns upstream credentials, so clients
+only need one URL and one key per namespace.
+
+Existing gateways solve this with a full web stack (Node backend, Next.js
+frontend, PostgreSQL), which costs hundreds of MB of RAM and GBs of image for
+a single-user deployment. Their auth state is also inferred from several
+signals (stored tokens, sessions, flags), which breaks in non-obvious ways.
+
+## Goals
+
+1. Aggregate remote MCP servers (Streamable HTTP, legacy SSE) into one MCP endpoint per namespace.
+2. Upstream auth per server, chosen explicitly: `none`, `static` (bearer token and/or custom headers), `oauth` (authorization code + PKCE, dynamic client registration when the provider supports it, a manual client otherwise, automatic refresh).
+3. Health of each upstream visible at a glance, with the last error.
+4. Minimal admin UI to manage servers, namespaces, API keys and OAuth connections.
+5. Under ~50 MB RSS, one container, no external database.
+
+## Non-goals (v1)
+
+- STDIO upstream servers. They would run a child runtime (Node/Python) per server and break the memory budget. If needed later, run them as separate containers behind a stdio-to-HTTP bridge and register them as HTTP servers.
+- Multi-user, roles, SSO. One admin, API keys per namespace.
+- Acting as an OAuth authorization server for inbound clients. Clients authenticate with namespace API keys.
+- Horizontal scaling, cross-process coordination. One process owns the state.
+- Per-tool filtering and header forwarding (can be added later if needed).
+
+## Architecture
+
+```
+MCP clients ──Bearer <api key>──▶ /n/{namespace}/mcp  (Streamable HTTP server)
+                                        │
+                                  Aggregator (per namespace)
+                                        │ tools/list (cached), tools/call (routed)
+                                        ▼
+                                  Upstream pool ── one client session per server
+                                        │            auth: none | static | oauth
+                                        ▼
+                                  remote MCP servers
+
+Admin (browser) ──cookie──▶ /admin/*  (html/template + htmx)
+OAuth providers ──────────▶ /oauth/callback
+```
+
+Single Go binary:
+
+| Package | Role |
+| --- | --- |
+| `cmd/centralmcp` | entrypoint, signal handling, `healthcheck` subcommand |
+| `internal/config` | env configuration |
+| `internal/store` | SQLite (modernc.org/sqlite, WAL), embedded SQL migrations, repositories |
+| `internal/secrets` | AES-256-GCM sealing of secrets with `CENTRALMCP_SECRET_KEY` |
+| `internal/upstream` | client sessions to remote servers, auth injection, reconnect with backoff, health tracking, tool list cache |
+| `internal/oauth` | upstream OAuth: discovery, DCR, PKCE, callback, refresh (built on `go-sdk/auth` and `go-sdk/oauthex`) |
+| `internal/gateway` | per-namespace MCP server: aggregated `tools/list`, routed `tools/call`, list-changed notifications |
+| `internal/admin` | admin UI handlers, templates and static assets via `go:embed` |
+| `internal/httpserver` | route wiring, API key middleware |
+
+MCP protocol: official SDK `github.com/modelcontextprotocol/go-sdk` (v1.8+):
+`mcp.StreamableHTTPHandler` for the inbound side, `mcp.StreamableClientTransport`
+/ `mcp.SSEClientTransport` for upstreams.
+
+## Data model
+
+```
+servers(id, name UNIQUE, url, transport[streamable_http|sse],
+        auth_mode[none|static|oauth], static_bearer_enc, static_headers_enc,
+        oauth_client_id, oauth_client_secret_enc, oauth_scopes,
+        enabled, created_at, updated_at)
+
+oauth_credentials(server_id PK→servers, access_token_enc, refresh_token_enc,
+        token_type, expires_at, client_registration_json, discovery_json,
+        updated_at)
+
+oauth_pending(state PK, server_id, code_verifier_enc, created_at)   -- short-lived
+
+namespaces(id, slug UNIQUE, name)
+namespace_servers(namespace_id, server_id)
+api_keys(id, namespace_id, name, prefix, hash, created_at, last_used_at)
+```
+
+Rules:
+
+- `auth_mode` is the only source of truth for how a server authenticates. An `oauth` server without valid credentials is "needs authorization"; a `static` server never consults OAuth tables.
+- A failed or abandoned OAuth attempt only lives in `oauth_pending` and expires; it can never change how a server authenticates.
+- Secrets are sealed with AES-GCM; API keys are stored as SHA-256 hashes (keys are high entropy, so a fast hash is fine) and shown once.
+
+## Runtime behaviour
+
+- Upstream sessions are opened lazily on first use and kept alive; on failure they reconnect with capped exponential backoff.
+- Health per server: `ok`, `degraded` (last call failed, retrying), `down`, `needs_auth`, `disabled`, with last error and last success time. Kept in memory, shown in the admin UI and in `/healthz` summary.
+- Tool lists are cached per server, refreshed on connect, on `notifications/tools/list_changed`, and by a slow periodic refresh. A namespace `tools/list` is the union of its healthy servers' cached lists; unavailable servers are skipped and logged, not fatal.
+- Tool names are exposed as `<server>__<tool>` (compatible with existing clients). `tools/call` splits on the first `__`.
+- OAuth tokens are refreshed shortly before expiry with one in-flight refresh per server (a mutex is enough in a single process). A refresh rejected by the provider moves the server to `needs_auth`.
+
+## Memory budget
+
+- No CGO, pure Go SQLite, `GOMEMLIMIT=40MiB` in the image.
+- No per-request buffering of whole upstream responses beyond what the SDK needs.
+- Admin UI is server rendered; htmx (~15 KB) is the only JS, embedded.
+- Target is measured with ~15 upstream servers and a few hundred tools.
+
+## Deployment
+
+Distroless static image, `/data` volume, health check through the binary.
+Inbound access is expected over a private network (e.g. a VPN). OAuth
+providers need to reach `<CENTRALMCP_PUBLIC_URL>/oauth/callback`; when the
+gateway is private, expose only that path through a tunnel or reverse proxy.
