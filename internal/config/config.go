@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -43,7 +45,19 @@ type Config struct {
 	OAuthCIMD bool
 	// AdminMCP turns on the admin MCP endpoint at /admin/mcp. Default off.
 	AdminMCP bool
+	// TSEnable starts the built-in Tailscale node (tsnet). Default off.
+	TSEnable bool
+	// TSHostname is the node's name on the tailnet. Default "centralmcp".
+	TSHostname string
+	// TSAuthKey registers the node on first start. It is a secret: never log
+	// or show it. Optional once the state directory holds the node's state.
+	TSAuthKey string
+	// TSFunnel exposes the public routes (OAuth callback and client
+	// metadata document) through Tailscale Funnel. Needs TSEnable.
+	TSFunnel bool
 }
+
+var hostLabelRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 
 // Load reads the configuration from the environment.
 func Load() (*Config, error) {
@@ -74,6 +88,30 @@ func load(getenv func(string) string) (*Config, error) {
 		}
 		cfg.AdminMCP = b
 	}
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_TS_ENABLE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_TS_ENABLE must be true or false, got %q", v))
+		}
+		cfg.TSEnable = b
+	}
+	if v := strings.TrimSpace(getenv("CENTRALMCP_TS_FUNNEL")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_TS_FUNNEL must be true or false, got %q", v))
+		}
+		cfg.TSFunnel = b
+	}
+	if cfg.TSFunnel && !cfg.TSEnable {
+		errs = append(errs, errors.New("CENTRALMCP_TS_FUNNEL needs CENTRALMCP_TS_ENABLE=true"))
+	}
+	cfg.TSHostname = valueOr(strings.TrimSpace(getenv("CENTRALMCP_TS_HOSTNAME")), "centralmcp")
+	if !hostLabelRE.MatchString(cfg.TSHostname) {
+		errs = append(errs, fmt.Errorf("CENTRALMCP_TS_HOSTNAME must be a DNS label (letters, digits and '-', at most 63), got %q", cfg.TSHostname))
+	}
+	// A secret: kept out of every message.
+	cfg.TSAuthKey = strings.TrimSpace(getenv("CENTRALMCP_TS_AUTHKEY"))
 
 	rawURL := valueOr(getenv("CENTRALMCP_PUBLIC_URL"), "http://localhost:8080")
 	publicURL, err := url.Parse(strings.TrimRight(rawURL, "/"))
@@ -129,6 +167,12 @@ func load(getenv func(string) string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// TSStateDir is where the Tailscale node keeps its state. It is created only
+// when Tailscale is enabled.
+func (c *Config) TSStateDir() string {
+	return filepath.Join(c.DataDir, "tsnet")
 }
 
 // OAuthRedirectURI is the callback every upstream OAuth client registers.
