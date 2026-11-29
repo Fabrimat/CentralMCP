@@ -45,6 +45,18 @@ docker compose -f compose.example.yml up --build
 4. Point an MCP client at `<CENTRALMCP_PUBLIC_URL>/mcp` with the header `Authorization: Bearer <key>`. The key selects the namespace, so every client uses the same URL. Tools appear as `<server>__<tool>`. `<CENTRALMCP_PUBLIC_URL>/n/<slug>/mcp` works as an alias; it also requires a key of that namespace.
 5. Optional: tick "Lazy tools" on a namespace to expose only `search_tools` and `call_tool` instead of every tool. A model finds a tool with `search_tools` (by name, description or server name) and runs it with `call_tool`.
 
+## Tailscale
+
+With `CENTRALMCP_TS_ENABLE=true` the gateway joins your tailnet itself (tsnet), no sidecar needed. Give it `CENTRALMCP_TS_AUTHKEY` on first start; the node state is kept in `<CENTRALMCP_DATA_DIR>/tsnet`, so keep that on the data volume.
+
+- The tailnet listener serves everything over HTTPS on `:443` (plain HTTP on `:80` with a warning when the tailnet has no HTTPS certificates). Set `CENTRALMCP_PUBLIC_URL` to the node's `https://<hostname>.<tailnet>.ts.net`.
+- The admin MCP endpoint is served there only. Bind `CENTRALMCP_ADDR` to loopback (for example `127.0.0.1:8080`) so the plain listener stays local; the health check keeps working.
+- On a namespace page, "Tailnet access" lists logins (`user@example.com`) and tags (`tag:example`) that may use `/mcp` without a key from the tailnet. An identity must map to exactly one namespace; a key always wins. Cross-site browser requests and unexpected Host headers are refused on that path.
+- `CENTRALMCP_TS_FUNNEL=true` exposes only the OAuth callback and the client metadata document to the internet.
+- Memory with the node running is not covered by the default `GOMEMLIMIT=40MiB`: raise it and measure.
+
+See `docs/design.md`.
+
 ## Admin MCP endpoint
 
 With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them, and moving a server to another host requires re-entering or clearing its secrets. See `docs/design.md`.
