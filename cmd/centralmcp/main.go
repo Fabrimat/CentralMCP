@@ -92,7 +92,11 @@ func run() error {
 
 	// Deferred after the database close, so these run before it: the
 	// gateway first (it flushes API key use to the store), then the pool.
-	tokens := oauth.New(db, oauth.Options{RedirectURI: cfg.OAuthRedirectURI(), Version: version})
+	tokens := oauth.New(db, oauth.Options{
+		RedirectURI:       cfg.OAuthRedirectURI(),
+		ClientMetadataURL: oauth.ClientMetadataURL(cfg.PublicURL.String()),
+		Version:           version,
+	})
 	pool := upstream.New(upstream.Options{Version: version, Tokens: tokens})
 	defer pool.Close()
 	tokens.SetOnChange(pool.Restart)
@@ -127,6 +131,7 @@ func run() error {
 		Addr: cfg.Addr,
 		Handler: httpserver.New(httpserver.Deps{
 			DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, OAuthCallback: tokens.CallbackHandler(),
+			OAuthClientMetadata: tokens.ClientMetadataHandler(),
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}

@@ -36,7 +36,16 @@
   {{end}}
   {{if $s.OAuthURL}}
   <p><a class="button" href="{{$s.OAuthURL}}" rel="noreferrer">Continue to the provider</a></p>
-  <p class="hint">After you approve, the provider sends you to <code>{{$s.RedirectURI}}</code>, which confirms the connection.</p>
+  {{if not $s.ManualCompletion}}<p class="hint">After you approve, the provider sends you to <code>{{$s.RedirectURI}}</code>, which confirms the connection.</p>{{end}}
+  {{end}}
+  {{if $s.ManualCompletion}}
+  <p>After approving, your browser will fail to load a 127.0.0.1 page; copy the full address from the address bar and paste it here.</p>
+  <form method="post" action="/admin/servers/{{$s.ID}}/oauth/complete" class="form">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="redirect_url">Address from the browser</label>
+    <input id="redirect_url" name="redirect_url" autocomplete="off" required>
+    <div class="buttons"><button type="submit">Complete the connection</button></div>
+  </form>
   {{end}}
   <div class="actions">
     <form method="post" action="/admin/servers/{{$s.ID}}/oauth/connect">
@@ -106,6 +115,12 @@
       {{if $s.HasClientSecret}}<label class="check"><input type="checkbox" name="clear_client_secret"> Remove the stored secret</label>{{end}}
       <label for="oauth_scopes">Scopes</label>
       <input id="oauth_scopes" name="oauth_scopes" value="{{$s.OAuthScopes}}" placeholder="space separated, optional">
+      <label for="oauth_redirect_uri">Loopback redirect URI (only for providers that require it)</label>
+      <input id="oauth_redirect_uri" name="oauth_redirect_uri" value="{{$s.LoopbackRedirect}}" placeholder="http://127.0.0.1:8765/callback" autocomplete="off">
+      <p class="hint">Only for providers that accept nothing but a loopback redirect. After approving, you paste the address your browser ends up on back into this page.</p>
+      <label for="oauth_authorize_params">Extra authorize parameters</label>
+      <textarea id="oauth_authorize_params" name="oauth_authorize_params" rows="3" autocomplete="off" placeholder="prompt=consent">{{$s.AuthorizeParams}}</textarea>
+      <p class="hint">One <code>Name=value</code> per line, added to the authorization request.</p>
     </div>
   </fieldset>
 

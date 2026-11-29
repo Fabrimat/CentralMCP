@@ -155,6 +155,7 @@ var allRoutes = []struct{ method, path string }{
 	{"POST", "/admin/servers/1/delete"},
 	{"POST", "/admin/servers/1/check"},
 	{"POST", "/admin/servers/1/oauth/connect"},
+	{"POST", "/admin/servers/1/oauth/complete"},
 	{"POST", "/admin/servers/1/oauth/disconnect"},
 	{"GET", "/admin/namespaces"},
 	{"GET", "/admin/namespaces/new"},
@@ -626,12 +627,22 @@ func TestPartialNamespaceSaveStillReloads(t *testing.T) {
 
 type fakeOAuth struct {
 	started, disconnected atomic.Int32
+	completed             atomic.Int32
 	connected             atomic.Bool
+	manual                bool
+	completeErr           error
+	pasted                atomic.Value
 }
 
-func (f *fakeOAuth) Start(context.Context, int64) (string, error) {
+func (f *fakeOAuth) Start(context.Context, int64) (*oauth.StartResult, error) {
 	f.started.Add(1)
-	return "https://provider.example/authorize?state=abc", nil
+	return &oauth.StartResult{AuthURL: "https://provider.example/authorize?state=abc", ManualCompletion: f.manual}, nil
+}
+
+func (f *fakeOAuth) CompleteManual(_ context.Context, _ int64, pasted string) error {
+	f.completed.Add(1)
+	f.pasted.Store(pasted)
+	return f.completeErr
 }
 
 func (f *fakeOAuth) Disconnect(context.Context, int64) error {
@@ -693,5 +704,105 @@ func TestOAuthConnection(t *testing.T) {
 		"auth_mode": {"none"}, "enabled": {"on"}})
 	if fo.disconnected.Load() != 3 {
 		t.Fatal("leaving oauth kept the tokens")
+	}
+}
+
+func TestOAuthPasteBack(t *testing.T) {
+	e := newEnv(t)
+	fo := &fakeOAuth{manual: true}
+	e.adm.opts.OAuth = fo
+	e.login()
+	ctx := context.Background()
+	e.post("/admin/servers", url.Values{"name": {"o"}, "url": {"https://o.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}, "oauth_redirect_uri": {"http://127.0.0.1:8765/cb"},
+		"oauth_authorize_params": {"prompt=consent\naccess_type = offline"}})
+	sv, _ := e.store().GetServerByName(ctx, "o")
+	if sv.OAuthRedirectURI != "http://127.0.0.1:8765/cb" || sv.OAuthAuthorizeParams["prompt"] != "consent" || sv.OAuthAuthorizeParams["access_type"] != "offline" {
+		t.Fatalf("stored: %+v", sv)
+	}
+	path := "/admin/servers/" + itoa(sv.ID)
+	_, body := e.get(path)
+	for _, want := range []string{"Loopback redirect URI (only for providers that require it)", "Extra authorize parameters", "prompt=consent", "http://127.0.0.1:8765/cb"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("form lacks %q", want)
+		}
+	}
+	if strings.Contains(body, "oauth/complete") {
+		t.Fatal("paste-back form shown before connecting")
+	}
+
+	_, body = e.post(path+"/oauth/connect", nil)
+	if !strings.Contains(body, "copy the full address from the address bar") || !strings.Contains(body, path+"/oauth/complete") ||
+		!strings.Contains(body, `name="redirect_url"`) {
+		t.Fatalf("paste-back instructions missing: %s", body)
+	}
+
+	// Success redirects to the server page with a notice.
+	resp, _ := e.do(e.noFollow, "POST", path+"/oauth/complete", url.Values{"csrf": {e.csrf()}, "redirect_url": {"http://127.0.0.1:8765/cb?code=SECRETCODE&state=s"}}, nil)
+	if resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(resp.Header.Get("Location"), path) || fo.completed.Load() != 1 {
+		t.Fatalf("complete: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	_, body = e.get(resp.Header.Get("Location"))
+	if !strings.Contains(body, "Authorization completed") {
+		t.Fatal("no success notice")
+	}
+
+	// Errors are shown without echoing the pasted address.
+	fo.completeErr = &oauth.CallbackError{Msg: "The pasted address is not a loopback address."}
+	resp, body = e.post(path+"/oauth/complete", url.Values{"redirect_url": {"https://evil.example/?code=SECRETCODE"}})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "not a loopback address") {
+		t.Fatalf("error page: %d", resp.StatusCode)
+	}
+	if strings.Contains(body, "SECRETCODE") || strings.Contains(body, "evil.example") {
+		t.Fatal("the pasted address was echoed")
+	}
+
+	// A bad parameter line is reported.
+	resp, body = e.post(path, url.Values{"name": {"o"}, "url": {"https://o.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}, "oauth_authorize_params": {"nonsense"}})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "Name=value") {
+		t.Fatalf("bad params: %d", resp.StatusCode)
+	}
+	resp, _ = e.post(path, url.Values{"name": {"o"}, "url": {"https://o.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}, "oauth_authorize_params": {"state=x"}})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("reserved param: %d", resp.StatusCode)
+	}
+
+	// Editing the redirect or the parameters keeps the tokens.
+	e.post(path, url.Values{"name": {"o"}, "url": {"https://o.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}, "oauth_redirect_uri": {"http://localhost:9/cb"}, "oauth_authorize_params": {"prompt=login"}})
+	if fo.disconnected.Load() != 0 {
+		t.Fatal("editing the redirect or parameters dropped the tokens")
+	}
+	if sv, _ = e.store().GetServerByName(ctx, "o"); sv.OAuthRedirectURI != "http://localhost:9/cb" || sv.OAuthAuthorizeParams["prompt"] != "login" {
+		t.Fatalf("not saved: %+v", sv)
+	}
+}
+
+func TestOAuthConnectOnANonOAuthServerChangesNothing(t *testing.T) {
+	e := newEnv(t)
+	fo := &fakeOAuth{}
+	e.adm.opts.OAuth = fo
+	e.login()
+	ctx := context.Background()
+	e.post("/admin/servers", url.Values{"name": {"plain"}, "url": {"https://p.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"none"}, "enabled": {"on"}})
+	sv, _ := e.store().GetServerByName(ctx, "plain")
+	reloads := e.reloads.n.Load()
+	_, body := e.post("/admin/servers/"+itoa(sv.ID)+"/oauth/connect", nil)
+	if !strings.Contains(body, oauth.ErrNotOAuth.Error()) {
+		t.Fatalf("no ErrNotOAuth message: %s", body)
+	}
+	if fo.started.Load() != 0 || e.reloads.n.Load() != reloads {
+		t.Fatal("Connect on a non-oauth server did something")
+	}
+	after, _ := e.store().GetServerByName(ctx, "plain")
+	if after.AuthMode != sv.AuthMode || after.URL != sv.URL || !after.UpdatedAt.Equal(sv.UpdatedAt) {
+		t.Fatalf("server changed: %+v", after)
+	}
+	_, _ = e.post("/admin/servers/"+itoa(sv.ID)+"/oauth/complete", url.Values{"redirect_url": {"http://127.0.0.1/?state=x"}})
+	if fo.completed.Load() != 0 {
+		t.Fatal("complete called for a non-oauth server")
 	}
 }

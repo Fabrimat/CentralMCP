@@ -64,3 +64,53 @@ func TestHealthz(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicRouteTable(t *testing.T) {
+	ok := func(body string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) })
+	}
+	h := NewPublic(PublicDeps{OAuthCallback: ok("callback"), ClientMetadata: ok("metadata")})
+	tests := []struct {
+		method, path string
+		code         int
+		body         string
+	}{
+		{"GET", "/oauth/callback", 200, "callback"},
+		{"GET", "/oauth/client-metadata.json", 200, "metadata"},
+		{"GET", "/admin/", 404, ""},
+		{"GET", "/admin/login", 404, ""},
+		{"GET", "/admin/mcp", 404, ""},
+		{"GET", "/n/x/mcp", 404, ""},
+		{"POST", "/n/x/mcp", 404, ""},
+		{"GET", "/mcp", 404, ""},
+		{"GET", "/healthz", 404, ""},
+		{"GET", "/", 404, ""},
+		{"GET", "/oauth/", 404, ""},
+		{"GET", "/oauth/callback/x", 404, ""},
+	}
+	for _, tt := range tests {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, nil))
+		if rec.Code != tt.code || (tt.body != "" && rec.Body.String() != tt.body) {
+			t.Errorf("%s %s: %d %q, want %d", tt.method, tt.path, rec.Code, rec.Body.String(), tt.code)
+		}
+	}
+	// Other methods on the public paths are refused (405 from the mux).
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/oauth/callback", nil))
+	if rec.Code == 200 {
+		t.Errorf("POST /oauth/callback: %d", rec.Code)
+	}
+}
+
+func TestPrivateHandlerMountsPublicRoutes(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	h := New(Deps{DB: pingerFunc(func(context.Context) error { return nil }), OAuthCallback: ok, OAuthClientMetadata: ok})
+	for _, p := range []string{"/oauth/callback", "/oauth/client-metadata.json"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", p, nil))
+		if rec.Code != 204 {
+			t.Errorf("%s: %d", p, rec.Code)
+		}
+	}
+}
