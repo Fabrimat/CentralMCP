@@ -51,3 +51,31 @@ func TestAdminKeysPage(t *testing.T) {
 		t.Fatalf("admin key changes caused %d reloads", n)
 	}
 }
+
+func TestWebHostChangeAsksForTheSecretsAgain(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	e.post("/admin/servers", url.Values{"name": {"s"}, "url": {"https://a.test/mcp"}, "transport": {"sse"},
+		"auth_mode": {"static"}, "enabled": {"on"}, "static_bearer": {markerBearer}})
+	sv, _ := e.st.GetServerByName(context.Background(), "s")
+	path := "/admin/servers/" + itoa(sv.ID)
+	form := func(u string, extra url.Values) url.Values {
+		v := url.Values{"name": {"s"}, "url": {u}, "transport": {"sse"}, "auth_mode": {"static"}, "enabled": {"on"}}
+		for k, x := range extra {
+			v[k] = x
+		}
+		return v
+	}
+	resp, body := e.post(path, form("https://b.test/mcp", nil))
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "another host") {
+		t.Fatalf("host change: %d", resp.StatusCode)
+	}
+	if got, _ := e.st.GetServer(context.Background(), sv.ID); got.URL != "https://a.test/mcp" || got.StaticBearer != markerBearer {
+		t.Fatalf("refused move changed the row: %+v", got)
+	}
+	e.post(path, form("https://a.test/other", nil))
+	e.post(path, form("https://b.test/mcp", url.Values{"static_bearer": {"fresh"}}))
+	if got, _ := e.st.GetServer(context.Background(), sv.ID); got.URL != "https://b.test/mcp" || got.StaticBearer != "fresh" {
+		t.Fatalf("after retyping: %+v", got)
+	}
+}

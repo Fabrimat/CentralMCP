@@ -75,11 +75,11 @@ func TestServerMergeAndSecrets(t *testing.T) {
 	}
 
 	// Omitted secrets are kept, even when plain fields change.
-	if _, _, err := s.UpdateServer(ctx, sv.ID, ServerInput{URL: ptr("https://b.test/mcp")}); err != nil {
+	if _, _, err := s.UpdateServer(ctx, sv.ID, ServerInput{URL: ptr("https://a.test/other")}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := s.Store.GetServer(ctx, sv.ID)
-	if got.URL != "https://b.test/mcp" || got.StaticBearer != "B1" || got.StaticHeaders["X-Key"] != "H1" || got.Transport != store.TransportSSE {
+	if got.URL != "https://a.test/other" || got.StaticBearer != "B1" || got.StaticHeaders["X-Key"] != "H1" || got.Transport != store.TransportSSE {
 		t.Fatalf("merge lost data: %+v", got)
 	}
 	// Clear wins over a value and only touches its own secret.
@@ -121,6 +121,69 @@ func TestServerMergeAndSecrets(t *testing.T) {
 	}
 }
 
+func TestMovingToAnotherHostNeedsSecretsAgain(t *testing.T) {
+	s, _, _ := newService(t)
+	ctx := context.Background()
+	static := store.AuthStatic
+	mk := func(name string, in ServerInput) *store.Server {
+		in.Name, in.AuthMode, in.Transport, in.URL = &name, &static, ptr(store.TransportSSE), ptr("https://a.test:8443/mcp")
+		sv, err := s.CreateServer(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sv
+	}
+	both := mk("both", ServerInput{StaticBearer: "BEARER-1", StaticHeaders: map[string]string{"X-Key": "H1"}})
+	hdr := mk("hdr", ServerInput{StaticHeaders: map[string]string{"X-Key": "H1"}})
+	for _, other := range []string{"https://b.test:8443/mcp", "http://a.test:8443/mcp", "https://a.test:9443/mcp", "https://A.test:8443/x"} {
+		_, _, err := s.UpdateServer(ctx, both.ID, ServerInput{URL: &other})
+		if other == "https://A.test:8443/x" {
+			if err != nil { // same origin, different case and path
+				t.Fatalf("same origin refused: %v", err)
+			}
+			continue
+		}
+		if !Is(err, KindInvalid) || !strings.Contains(err.Error(), "another host") {
+			t.Fatalf("%s: %v", other, err)
+		}
+	}
+	got, _ := s.Store.GetServer(ctx, both.ID)
+	if got.StaticBearer != "BEARER-1" || got.StaticHeaders["X-Key"] != "H1" || got.URL != "https://A.test:8443/x" {
+		t.Fatalf("refused move changed the row: %+v", got)
+	}
+	// Both must be dealt with: re-sent bearer alone is not enough.
+	moved := "https://b.test:8443/mcp"
+	if _, _, err := s.UpdateServer(ctx, both.ID, ServerInput{URL: &moved, StaticBearer: "BEARER-2"}); !Is(err, KindInvalid) {
+		t.Fatalf("headers silently kept: %v", err)
+	}
+	if _, _, err := s.UpdateServer(ctx, both.ID, ServerInput{URL: &moved, StaticBearer: "BEARER-2", ClearHeaders: true}); err != nil {
+		t.Fatalf("re-sent and cleared: %v", err)
+	}
+	got, _ = s.Store.GetServer(ctx, both.ID)
+	if got.StaticBearer != "BEARER-2" || got.StaticHeaders != nil {
+		t.Fatalf("after move: %+v", got)
+	}
+	if _, _, err := s.UpdateServer(ctx, hdr.ID, ServerInput{URL: &moved, StaticHeaders: map[string]string{"X-Key": "H2"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Leaving static mode drops the secrets, so a move needs nothing more.
+	none := store.AuthNone
+	third := "https://c.test/mcp"
+	if _, _, err := s.UpdateServer(ctx, hdr.ID, ServerInput{URL: &third, AuthMode: &none}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The client secret follows the same rule.
+	oa := store.AuthOAuth
+	cs, _ := s.CreateServer(ctx, ServerInput{Name: ptr("o"), URL: ptr("https://o.test/mcp"), Transport: ptr(store.TransportSSE), AuthMode: &oa, OAuthClientSecret: "CLIENT-SECRET"})
+	if _, _, err := s.UpdateServer(ctx, cs.ID, ServerInput{URL: &third}); !Is(err, KindInvalid) {
+		t.Fatalf("client secret kept across hosts: %v", err)
+	}
+	if _, _, err := s.UpdateServer(ctx, cs.ID, ServerInput{URL: &third, ClearClientSecret: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOAuthDisconnectRules(t *testing.T) {
 	s, _, fo := newService(t)
 	ctx := context.Background()
@@ -138,7 +201,7 @@ func TestOAuthDisconnectRules(t *testing.T) {
 		{ServerInput{Enabled: ptr(false)}, 0},
 		{ServerInput{OAuthClientID: ptr("cid")}, 1},
 		{ServerInput{OAuthClientSecret: "S"}, 2},
-		{ServerInput{URL: ptr("https://other.test/mcp")}, 3},
+		{ServerInput{URL: ptr("https://other.test/mcp"), OAuthClientSecret: "S"}, 3},
 		{ServerInput{AuthMode: ptr(store.AuthNone)}, 4},
 	}
 	for i, st := range steps {
