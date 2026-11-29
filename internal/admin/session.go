@@ -150,15 +150,18 @@ func clearCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// loginThrottle limits failed logins per client address, plus a looser
-// global cap that bounds guessing from many addresses. A client over its
-// limit only locks itself out, and only until the window ends.
+// loginThrottle limits login attempts per client address. A client over
+// its limit only locks itself out, until the window ends. Failures from
+// other addresses never refuse a login: past a global count they only add
+// delay. When too many addresses are tracked, new ones share one overflow
+// bucket, which keeps memory bounded.
 type loginThrottle struct {
-	perClient int
-	global    int
-	window    time.Duration
-	maxTrack  int // bound on tracked addresses
-	now       func() time.Time
+	perClient  int
+	slowAfter  int // global attempts per window before extra delay
+	extraDelay time.Duration
+	window     time.Duration
+	maxTrack   int
+	now        func() time.Time
 
 	mu      sync.Mutex
 	start   time.Time
@@ -166,9 +169,11 @@ type loginThrottle struct {
 	clients map[string]int
 }
 
+const overflowBucket = "\x00overflow"
+
 func newLoginThrottle(now func() time.Time) *loginThrottle {
-	return &loginThrottle{perClient: 10, global: 100, window: time.Minute, maxTrack: 4096, now: now,
-		clients: map[string]int{}}
+	return &loginThrottle{perClient: 10, slowAfter: 50, extraDelay: 2 * time.Second, window: time.Minute,
+		maxTrack: 4096, now: now, clients: map[string]int{}}
 }
 
 func (t *loginThrottle) rollLocked() {
@@ -178,29 +183,41 @@ func (t *loginThrottle) rollLocked() {
 	}
 }
 
-// acquire counts an attempt for client and reports whether it may go
-// ahead. Check and count happen under one lock.
-func (t *loginThrottle) acquire(client string) bool {
+func (t *loginThrottle) bucketLocked(client string) string {
+	if _, tracked := t.clients[client]; !tracked && len(t.clients) >= t.maxTrack {
+		return overflowBucket
+	}
+	return client
+}
+
+// acquire counts an attempt for client, in the same step as the limit
+// check, and reports whether it may go ahead and how long to wait first.
+func (t *loginThrottle) acquire(client string) (ok bool, delay time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rollLocked()
-	if t.total >= t.global || t.clients[client] >= t.perClient {
-		return false
+	b := t.bucketLocked(client)
+	if t.clients[b] >= t.perClient {
+		return false, 0
 	}
-	if _, tracked := t.clients[client]; !tracked && len(t.clients) >= t.maxTrack {
-		return false
-	}
+	t.clients[b]++
 	t.total++
-	t.clients[client]++
-	return true
+	if t.total > t.slowAfter {
+		delay = t.extraDelay
+	}
+	return true, delay
 }
 
 // release gives back the attempt of a successful login.
 func (t *loginThrottle) release(client string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.clients[client] > 0 {
-		t.clients[client]--
+	b := client
+	if _, tracked := t.clients[client]; !tracked {
+		b = overflowBucket
+	}
+	if t.clients[b] > 0 {
+		t.clients[b]--
 		t.total--
 	}
 }

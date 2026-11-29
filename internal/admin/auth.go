@@ -24,11 +24,15 @@ func (a *Admin) login(w http.ResponseWriter, r *http.Request) {
 	client := clientAddr(r)
 	// The attempt is counted before the password is checked, in the same
 	// step as the limit, so concurrent guesses cannot slip past it.
-	if !a.throttle.acquire(client) {
+	ok, delay := a.throttle.acquire(client)
+	if !ok {
 		a.log.Warn("admin login throttled", "client", client)
 		a.render(w, r, http.StatusTooManyRequests, "login",
 			page{Title: "Sign in", Error: "Too many failed attempts. Wait a minute and try again."})
 		return
+	}
+	if delay > 0 {
+		time.Sleep(delay) // many failures overall: slow everyone down a little
 	}
 	if !passwordMatches(r.PostFormValue("password"), a.opts.Password) {
 		a.log.Warn("admin login failed", "client", client)

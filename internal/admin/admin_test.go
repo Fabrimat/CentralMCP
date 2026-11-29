@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -535,7 +536,7 @@ func TestThrottleIsPerClientAndAtomic(t *testing.T) {
 	var granted atomic.Int32
 	for range 50 {
 		wg.Go(func() {
-			if th.acquire("10.0.0.1") {
+			if ok, _ := th.acquire("10.0.0.1"); ok {
 				granted.Add(1)
 			}
 		})
@@ -544,8 +545,19 @@ func TestThrottleIsPerClientAndAtomic(t *testing.T) {
 	if n := granted.Load(); n != 10 {
 		t.Fatalf("granted %d concurrent attempts, want 10", n)
 	}
-	if !th.acquire("10.0.0.2") {
+	if ok, _ := th.acquire("10.0.0.2"); !ok {
 		t.Fatal("another client is locked out by the first one")
+	}
+	// Failures from many other addresses only add delay for a known one.
+	tracked := newLoginThrottle(time.Now)
+	tracked.acquire("192.0.2.9") // the admin's address is already known
+	tracked.maxTrack = 1
+	tracked.slowAfter = 5
+	for i := range 200 {
+		tracked.acquire(fmt.Sprintf("198.51.100.%d", i))
+	}
+	if ok, delay := tracked.acquire("192.0.2.9"); !ok || delay == 0 {
+		t.Fatalf("tracked client: ok=%v delay=%v, want allowed with delay", ok, delay)
 	}
 
 	e := newEnv(t)
