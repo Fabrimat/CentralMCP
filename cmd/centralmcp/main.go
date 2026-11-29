@@ -22,6 +22,7 @@ import (
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
 	"github.com/Fabrimat/CentralMCP/internal/notify"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
+	"github.com/Fabrimat/CentralMCP/internal/status"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/tailnet"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
@@ -38,6 +39,9 @@ func main() {
 	// calls the binary itself.
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck())
+	}
+	if len(os.Args) > 1 && os.Args[1] == "health" {
+		os.Exit(runHealth(os.Args[2:], os.Stdout, os.Stderr, os.Getenv, time.Now()))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "import-metamcp" {
 		if err := importMetaMCP(os.Args[2:]); err != nil {
@@ -177,6 +181,18 @@ func run() error {
 		ts.WhoIs, ts.Hosts = node.WhoIs, node.Hosts
 	}
 	set := httpserver.NewSet(deps, ts)
+
+	// A local, read-only status socket for `centralmcp health`. Not served on
+	// any TCP listener. Failing to create it does not stop the gateway.
+	ctl, err := status.Listen(status.SocketPath(cfg.DataDir), status.Sources{
+		DB: db, Pool: pool, OAuth: tokens, Version: version, StartedAt: time.Now(),
+	})
+	if err != nil {
+		slog.Error("control socket disabled", "err", err)
+	} else {
+		defer ctl.Close()
+		slog.Info("control socket ready", "path", status.SocketPath(cfg.DataDir))
+	}
 
 	group := &serverGroup{}
 	srv := newServer(cfg.Addr, set.Plain)

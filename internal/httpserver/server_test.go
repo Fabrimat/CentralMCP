@@ -256,3 +256,25 @@ func TestSetWithoutFunnel(t *testing.T) {
 		t.Fatalf("set = %+v", set)
 	}
 }
+
+// The control socket has its own handler: no route of any listener serves
+// the status endpoint or anything like it.
+func TestNoControlPathOnAnyHandler(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	db := pingerFunc(func(context.Context) error { return nil })
+	d := Deps{DB: db, Gateway: ok, Admin: ok, AdminMCP: ok, OAuthCallback: ok, OAuthClientMetadata: ok}
+	set := NewSet(d, Tailscale{Enabled: true, Funnel: true})
+	handlers := map[string]http.Handler{
+		"plain": NewSet(Deps{DB: db}, Tailscale{}).Plain, "plain with ts": set.Plain,
+		"private": New(Deps{DB: db}), "public": NewPublic(PublicDeps{OAuthCallback: ok, ClientMetadata: ok}), "funnel": set.Funnel,
+	}
+	for name, h := range handlers {
+		for _, p := range []string{"/status", "/control", "/control/status", "/control.sock", "/status/"} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("%s GET %s: %d, want 404", name, p, rec.Code)
+			}
+		}
+	}
+}
