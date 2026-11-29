@@ -239,6 +239,7 @@ func (p *Pool) Sync(servers []*store.Server) {
 	}
 	var stale, fresh []*upstream
 	var removed []*upstream
+	var replaced []Event // announced once the old upstreams have stopped
 	seen := make(map[int64]bool, len(servers))
 	for _, sv := range servers {
 		seen[sv.ID] = true
@@ -257,7 +258,7 @@ func (p *Pool) Sync(servers []*store.Server) {
 		if old != nil {
 			from, msg = old.health().State, "configuration changed"
 		}
-		p.emit(Event{ServerID: u.cfg.ID, Name: u.cfg.Name, Kind: EventState, From: from, To: u.state, Message: msg})
+		replaced = append(replaced, Event{ServerID: u.cfg.ID, Name: u.cfg.Name, Kind: EventState, From: from, To: u.state, Message: msg})
 	}
 	for id, u := range p.ups {
 		if !seen[id] {
@@ -271,6 +272,11 @@ func (p *Pool) Sync(servers []*store.Server) {
 	for _, u := range stale {
 		u.stop()
 		p.changed(u.cfg.ID)
+	}
+	// Only now: a late event of an old supervisor must not come after the
+	// replacement's, or it would look like the new upstream's state.
+	for _, e := range replaced {
+		p.emit(e)
 	}
 	for _, u := range removed {
 		p.emit(Event{ServerID: u.cfg.ID, Name: u.cfg.Name, Kind: EventState, From: u.health().State, To: StateDisabled, Message: "removed"})
@@ -306,9 +312,9 @@ func (p *Pool) Restart(serverID int64) {
 	fresh := newUpstream(p, old.cfg)
 	p.ups[serverID] = fresh
 	from := old.health().State
-	p.emit(Event{ServerID: serverID, Name: fresh.cfg.Name, Kind: EventState, From: from, To: fresh.state, Message: "restarted"})
 	p.mu.Unlock()
 	old.stop()
+	p.emit(Event{ServerID: serverID, Name: fresh.cfg.Name, Kind: EventState, From: from, To: fresh.state, Message: "restarted"})
 	p.changed(serverID)
 	p.preconnect(fresh)
 }
