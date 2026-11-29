@@ -33,6 +33,7 @@ docker compose -f compose.example.yml up --build
 | `CENTRALMCP_TS_ENABLE` | `false` | `true` starts a built-in Tailscale node (tsnet) next to the plain listener. See "Tailscale" below |
 | `CENTRALMCP_TS_HOSTNAME` | `centralmcp` | Name of the node on the tailnet |
 | `CENTRALMCP_TS_AUTHKEY` | unset | Auth key that registers the node on first start. Optional once `<DATA_DIR>/tsnet` holds the node state. Treated as a secret: never logged or shown |
+| `CENTRALMCP_TS_LOG_UPLOAD` | `false` | `true` lets the Tailscale node upload its logs to Tailscale's log service. Off by default |
 | `CENTRALMCP_TS_FUNNEL` | `false` | `true` exposes only `/oauth/callback` and `/oauth/client-metadata.json` to the internet through Tailscale Funnel. Needs `CENTRALMCP_TS_ENABLE=true` |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
@@ -47,7 +48,7 @@ docker compose -f compose.example.yml up --build
 
 ## Tailscale
 
-With `CENTRALMCP_TS_ENABLE=true` the gateway joins your tailnet itself (tsnet), no sidecar needed. Give it `CENTRALMCP_TS_AUTHKEY` on first start; the node state is kept in `<CENTRALMCP_DATA_DIR>/tsnet`, so keep that on the data volume.
+With `CENTRALMCP_TS_ENABLE=true` the gateway joins your tailnet itself (tsnet), no sidecar needed. Give it `CENTRALMCP_TS_AUTHKEY` on first start (the only auth key source: `TS_AUTHKEY` and the other `TS_*` credential variables are ignored); the node state is kept in `<CENTRALMCP_DATA_DIR>/tsnet`, so keep that on the data volume.
 
 - The tailnet listener serves everything over HTTPS on `:443` (plain HTTP on `:80` with a warning when the tailnet has no HTTPS certificates). Set `CENTRALMCP_PUBLIC_URL` to the node's `https://<hostname>.<tailnet>.ts.net`.
 - The admin MCP endpoint is served there only. Bind `CENTRALMCP_ADDR` to loopback (for example `127.0.0.1:8080`) so the plain listener stays local; the health check keeps working.

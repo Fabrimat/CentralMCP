@@ -55,6 +55,9 @@ type Config struct {
 	// TSFunnel exposes the public routes (OAuth callback and client
 	// metadata document) through Tailscale Funnel. Needs TSEnable.
 	TSFunnel bool
+	// TSLogUpload lets the Tailscale node upload its logs to Tailscale's log
+	// service. Default off.
+	TSLogUpload bool
 }
 
 var hostLabelRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -102,6 +105,13 @@ func load(getenv func(string) string) (*Config, error) {
 			errs = append(errs, fmt.Errorf("CENTRALMCP_TS_FUNNEL must be true or false, got %q", v))
 		}
 		cfg.TSFunnel = b
+	}
+	if v := strings.TrimSpace(getenv("CENTRALMCP_TS_LOG_UPLOAD")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_TS_LOG_UPLOAD must be true or false, got %q", v))
+		}
+		cfg.TSLogUpload = b
 	}
 	if cfg.TSFunnel && !cfg.TSEnable {
 		errs = append(errs, errors.New("CENTRALMCP_TS_FUNNEL needs CENTRALMCP_TS_ENABLE=true"))

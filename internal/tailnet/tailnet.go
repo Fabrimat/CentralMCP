@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"tailscale.com/envknob"
 	"tailscale.com/tsnet"
 )
 
@@ -27,7 +28,28 @@ type Options struct {
 	Hostname string
 	// AuthKey registers the node on first start. A secret: never logged.
 	AuthKey string
-	Logger  *slog.Logger
+	// LogUpload lets the node upload its logs to Tailscale's log service.
+	// Off unless the operator opts in.
+	LogUpload bool
+	Logger    *slog.Logger
+}
+
+// credentialEnv are the variables tsnet falls back to for credentials. They
+// are cleared so that Options.AuthKey is the only source: a stray variable
+// in the container environment must not register or change the node.
+var credentialEnv = []string{
+	"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE",
+}
+
+// prepareEnv sets the process-wide knobs tsnet reads from the environment.
+// It runs before the node starts.
+func prepareEnv(logUpload bool) {
+	if !logUpload {
+		envknob.SetNoLogsNoSupport()
+	}
+	for _, k := range credentialEnv {
+		_ = os.Unsetenv(k)
+	}
 }
 
 // Node is a Tailscale node of this process.
@@ -48,6 +70,7 @@ func New(o Options) (*Node, error) {
 	if err := os.MkdirAll(o.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("tailnet: state directory: %w", err)
 	}
+	prepareEnv(o.LogUpload)
 	log := o.Logger
 	return &Node{
 		log: log,

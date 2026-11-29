@@ -167,7 +167,7 @@ func run() error {
 	ts := httpserver.Tailscale{Enabled: cfg.TSEnable, Funnel: cfg.TSFunnel}
 	if cfg.TSEnable {
 		node, err = tailnet.New(tailnet.Options{
-			StateDir: cfg.TSStateDir(), Hostname: cfg.TSHostname, AuthKey: cfg.TSAuthKey, Logger: slog.Default(),
+			StateDir: cfg.TSStateDir(), Hostname: cfg.TSHostname, AuthKey: cfg.TSAuthKey, LogUpload: cfg.TSLogUpload, Logger: slog.Default(),
 		})
 		if err != nil {
 			return err

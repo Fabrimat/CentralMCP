@@ -158,6 +158,9 @@ func TestLoadTailscaleDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.TSLogUpload {
+		t.Fatal("log upload must default to off")
+	}
 	if cfg.TSEnable || cfg.TSFunnel || cfg.TSAuthKey != "" || cfg.TSHostname != "centralmcp" {
 		t.Fatalf("tailscale defaults: %+v", cfg)
 	}
@@ -202,5 +205,17 @@ func TestLoadTailscaleErrorsNeverShowTheAuthKey(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("%s: the error shows the auth key: %v", name, err)
 		}
+	}
+}
+
+func TestLoadTailscaleLogUpload(t *testing.T) {
+	for v, want := range map[string]bool{"": false, "false": false, "true": true} {
+		cfg, err := load(tsEnv(map[string]string{"CENTRALMCP_TS_LOG_UPLOAD": v}))
+		if err != nil || cfg.TSLogUpload != want {
+			t.Errorf("CENTRALMCP_TS_LOG_UPLOAD=%q: %v, %v", v, cfg, err)
+		}
+	}
+	if _, err := load(tsEnv(map[string]string{"CENTRALMCP_TS_LOG_UPLOAD": "maybe"})); err == nil || !strings.Contains(err.Error(), "CENTRALMCP_TS_LOG_UPLOAD") {
+		t.Errorf("invalid value: %v", err)
 	}
 }
