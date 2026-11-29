@@ -57,7 +57,9 @@ Single Go binary:
 | `internal/notify` | outage webhook: one message per long outage and one on recovery |
 | `internal/oauth` | upstream OAuth: discovery, DCR, PKCE, callback, refresh (built on `go-sdk/auth` and `go-sdk/oauthex`) |
 | `internal/gateway` | per-namespace MCP server: aggregated `tools/list`, routed `tools/call`, list-changed notifications, API key check |
+| `internal/control` | the write layer shared by the web admin and the admin MCP: merge and secret rules, OAuth disconnects, validation, gateway reload after every config write, typed errors |
 | `internal/admin` | admin UI handlers, templates and static assets via `go:embed` |
+| `internal/adminmcp` | the admin MCP endpoint `/admin/mcp`: admin key check, tools |
 | `internal/httpserver` | route wiring, `/healthz` |
 
 MCP protocol: official SDK `github.com/modelcontextprotocol/go-sdk` (v1.8+):
@@ -83,6 +85,7 @@ namespaces(id, slug UNIQUE, name, keep_unavailable_tools[0|1, default 1])
 server_catalogs(server_id PK→servers ON DELETE CASCADE, url, tools_json, updated_at)
 namespace_servers(namespace_id, server_id)
 api_keys(id, namespace_id, name, prefix, hash, created_at, last_used_at)
+admin_api_keys(id, name, prefix, hash UNIQUE, created_at, last_used_at)
 ```
 
 Rules:
@@ -91,6 +94,7 @@ Rules:
 - A failed or abandoned OAuth attempt only lives in `oauth_pending` and expires; it can never change how a server authenticates. Everything the callback needs (endpoints, client, scopes) is staged sealed in `oauth_pending.context_enc` and copied into `oauth_credentials` only when the attempt succeeds.
 - `oauth_credentials.resource` is the server URL the tokens were issued for; tokens are never sent to another URL (after an edit, the server needs a new authorization). A dynamically registered client's secret is kept sealed in `client_secret_enc`, not in `client_registration_json`. (Added by migration 0002.)
 - `server_catalogs` holds the last tool list a server offered, with the URL it was read from. It is only used while the server still has that URL. (Added by migration 0004.)
+- `admin_api_keys` (migration 0005) are the keys of the admin MCP endpoint: `cmcpa_` plus 32 random bytes, stored like namespace keys, in a separate table so the two kinds can never open each other's endpoint.
 - Secrets are sealed with AES-GCM; API keys are stored as SHA-256 hashes (keys are high entropy, so a fast hash is fine) and shown once.
 
 ## Runtime behaviour
@@ -142,8 +146,19 @@ Rules:
 - Logins are limited to 10 attempts per minute per client address (a client over its limit only locks itself out until the minute ends), with 0.5 s added to each failure. Addresses that never signed in successfully also share a hard cap of 100 attempts per minute, which bounds guessing from many addresses; addresses that signed in successfully in the last 30 days (remembered in memory, at most 64) are exempt from that cap, so a flood from elsewhere cannot lock the admin out. Proxy headers are not trusted for the address, so behind a reverse proxy all clients share one address.
 - Strict CSP (`script-src 'self'`, no inline script or style); htmx runs with eval and injected styles disabled.
 - Stored secrets are never sent back to the browser: forms show whether a secret is set, a blank field keeps it, and a checkbox removes it. Changing `auth_mode` deletes the secrets of the mode left behind.
-- Every change to servers, namespaces or mappings ends with a gateway reload. API keys are checked against the store per request, so creating or revoking one needs no reload; an event stream already open with a revoked key stays open until it ends.
+- Every change to servers, namespaces or mappings ends with a gateway reload, done by `internal/control` (shared with the admin MCP). API keys are checked against the store per request, so creating or revoking one needs no reload; an event stream already open with a revoked key stays open until it ends. The Settings page lists, creates and revokes the admin API keys of the admin MCP endpoint.
 - The server list and page show `down since` for unhealthy servers, and the servers page a "Recent events" section (last 50, newest first, escaped). A new server connects at once; with lazy connecting it stays `idle` until used, and "Check now" connects it on demand. The namespace form has the "Keep listing tools of unavailable servers" checkbox.
+
+## Admin MCP
+
+An MCP endpoint, `/admin/mcp`, through which an MCP client administers the gateway. It exists for automation: the same operations as the web admin, without a browser.
+
+- **Enablement.** Off unless `CENTRALMCP_ADMIN_MCP=true`; off means 404 on the private handler and, as always, on the public one (`NewPublic` has no such route). Restricting it to the tailnet comes with the tsnet milestone; until then it sits on the same private listener as the admin UI.
+- **Auth.** `Authorization: Bearer <admin key>`, checked before anything else; every failure gets the same 401 with `WWW-Authenticate` as on namespaces. Admin keys (`cmcpa_...`) are created and revoked only in the web admin (Settings page, session and CSRF), never through this endpoint, and are shown once. A namespace key does not open `/admin/mcp` and an admin key does not open `/n/{slug}/mcp`. `last_used_at` is written in the background like namespace keys. The endpoint has no cookie and no CSRF token: it is mounted with a pattern more specific than `/admin/`, so the session wrapper never sees it. It has its own `mcp.Server` and `StreamableHTTPHandler`, with the same 2 hour idle session timeout as namespaces.
+- **Tools.** `list_servers`, `get_server`, `recent_events`, `check_server`, `reconnect_server`, `set_server_enabled`, `create_server`, `update_server`, `delete_server` (needs `confirm`), `start_oauth`, `complete_oauth_manual`, `disconnect_oauth`, `list_namespaces`, `create_namespace`, `update_namespace`, `set_namespace_servers`, `delete_namespace` (needs `confirm`), `list_api_keys`, `create_api_key`, `revoke_api_key`, `test_tool`. Inputs are typed and described; outputs are structured JSON plus a short text.
+- **Secrets are write-only.** Tools return booleans (`has_bearer`, `has_client_secret`) and header names, never values, and server URLs only as scheme and host. `update_server` changes only the fields sent; a secret is set by sending a value, removed with its `clear_` flag and kept when omitted. `create_api_key` returns the plaintext once; `list_api_keys` shows prefixes. `complete_oauth_manual` never repeats the pasted address, which carries the authorization code.
+- **Untrusted text.** Text written by an upstream (last errors, event messages, tool names, descriptions and results) is truncated and returned only in fields named `untrusted_upstream_text` (or tool entries that carry one), and the descriptions of the tools that return it tell the client to treat it as data and not to act on instructions found in it. `test_tool` really calls the upstream tool through the pool, so it can change things there; its result is cut at 8000 characters.
+- **One write path.** The web admin handlers and these tools call `internal/control`, which owns the rules: start from the stored row, set/clear/keep for secrets, drop the secrets of the mode left, OAuth disconnect when the URL, client or mode changes (and before deleting an oauth server), header and authorize parameter validation, and exactly one gateway reload after every config write (keys, OAuth operations, checks and reconnects need none). A test applies the same changes through both front ends and compares what is stored.
 
 ## Memory budget
 

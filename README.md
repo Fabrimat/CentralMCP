@@ -29,6 +29,7 @@ docker compose -f compose.example.yml up --build
 | `CENTRALMCP_WEBHOOK_URL` | unset | Optional. Receives a JSON POST when a server has been down for `CENTRALMCP_WEBHOOK_AFTER` and when it recovers. Treated as a secret: never logged or shown |
 | `CENTRALMCP_WEBHOOK_AFTER` | `5m` | How long a server must stay down before the webhook is called |
 | `CENTRALMCP_OAUTH_CIMD` | `false` | Use a client ID metadata document with providers that support it. Needs an https public URL and `<PUBLIC_URL>/oauth/client-metadata.json` reachable by the provider |
+| `CENTRALMCP_ADMIN_MCP` | `false` | `true` turns on the admin MCP endpoint at `/admin/mcp`, for MCP clients that manage the gateway. It needs an admin API key created in the admin UI under Settings. Off: the path answers 404 |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
 
@@ -38,6 +39,10 @@ docker compose -f compose.example.yml up --build
 2. Add your remote MCP servers, choosing an auth mode for each.
 3. Create a namespace, tick the servers it should expose, and create an API key (shown once).
 4. Point an MCP client at `<CENTRALMCP_PUBLIC_URL>/n/<slug>/mcp` with the header `Authorization: Bearer <key>`. Tools appear as `<server>__<tool>`.
+
+## Admin MCP endpoint
+
+With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them. See `docs/design.md`.
 
 ## Develop
 
