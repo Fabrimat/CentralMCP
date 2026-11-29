@@ -207,3 +207,38 @@ func TestNamespaceKeepUnavailableTools(t *testing.T) {
 		t.Fatal("GetNamespaceBySlug lost the flag")
 	}
 }
+
+func TestNamespaceLazyTools(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	lazy := &Namespace{Slug: "lazy", Name: "Lazy", LazyTools: true}
+	plain := &Namespace{Slug: "plain", Name: "Plain"}
+	for _, ns := range []*Namespace{lazy, plain} {
+		if err := s.CreateNamespace(ctx, ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []*Namespace{lazy, plain} {
+		got, err := s.GetNamespace(ctx, want.ID)
+		if err != nil || got.LazyTools != want.LazyTools {
+			t.Fatalf("GetNamespace(%s) = %+v, %v", want.Slug, got, err)
+		}
+	}
+	plain.LazyTools = true
+	lazy.LazyTools = false
+	for _, ns := range []*Namespace{lazy, plain} {
+		if err := s.UpdateNamespace(ctx, ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := s.GetNamespaceBySlug(ctx, "plain")
+	if !got.LazyTools {
+		t.Fatal("update lost the flag")
+	}
+	list, _ := s.ListNamespaces(ctx)
+	for _, ns := range list {
+		if ns.LazyTools != (ns.Slug == "plain") {
+			t.Fatalf("%s: lazy = %v", ns.Slug, ns.LazyTools)
+		}
+	}
+}
