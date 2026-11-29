@@ -75,7 +75,7 @@ key=$(curl -s -b "$jar" --data-urlencode "csrf=$token" -d key_name=memcheck "$BA
   | grep -o 'cmcp_[A-Za-z0-9_-]*' | head -1)
 
 mcp() { # method, params, [session]
-  curl -s -D "$WORK/headers" "$BASE/n/bench/mcp" -H "Authorization: Bearer $key" \
+  curl -s -D "$WORK/headers" "$BASE/mcp" -H "Authorization: Bearer $key" \
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
     -H 'Mcp-Protocol-Version: 2025-11-25' ${3:+-H "Mcp-Session-Id: $3"} \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}"

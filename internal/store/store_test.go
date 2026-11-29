@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -169,14 +172,19 @@ func TestMigrateConcurrent(t *testing.T) {
 func TestMigrateAppliesInOrderAndRollsBackFailures(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
+	setApplied(t, s, 1, 2, 3, 4, 6) // the fake tree below has no 0005
 	base := len(appliedVersions(t, s))
 
-	fsys := fstest.MapFS{
-		"migrations/0001_init.sql":   {Data: []byte("SELECT 1;")},
-		"migrations/0100_extra.sql":  {Data: []byte("CREATE TABLE extra (id INTEGER PRIMARY KEY);")},
-		"migrations/0101_broken.sql": {Data: []byte("CREATE TABLE half (id INTEGER); THIS IS NOT SQL;")},
-		"migrations/README.txt":      {Data: []byte("ignored")},
+	// The versions already applied must all be known to the binary.
+	fsys := numberedFS(6, nil)
+	delete(fsys, "migrations/0005_m.sql") // this tree has no 0005
+	for name, sql := range map[string]string{
+		"0100_extra.sql":  "CREATE TABLE extra (id INTEGER PRIMARY KEY);",
+		"0101_broken.sql": "CREATE TABLE half (id INTEGER); THIS IS NOT SQL;",
+	} {
+		fsys["migrations/"+name] = &fstest.MapFile{Data: []byte(sql)}
 	}
+	fsys["migrations/README.txt"] = &fstest.MapFile{Data: []byte("ignored")}
 	if err := s.migrate(ctx, fsys); err == nil {
 		t.Fatal("expected the broken migration to fail")
 	}
@@ -239,5 +247,121 @@ func isErr(t *testing.T, err, want error) {
 	t.Helper()
 	if !errors.Is(err, want) {
 		t.Fatalf("err = %v, want %v", err, want)
+	}
+}
+
+func TestMigrateAppliesMissingOlderVersions(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.db.Exec("DELETE FROM schema_migrations"); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []int{1, 2, 3, 4, 6} {
+		if _, err := s.db.Exec("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'x', 0)", v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fsys := fstest.MapFS{
+		"migrations/0001_a.sql":   {Data: []byte("SELECT 1;")},
+		"migrations/0002_a.sql":   {Data: []byte("SELECT 1;")},
+		"migrations/0003_a.sql":   {Data: []byte("SELECT 1;")},
+		"migrations/0004_a.sql":   {Data: []byte("SELECT 1;")},
+		"migrations/0005_gap.sql": {Data: []byte("CREATE TABLE gap (id INTEGER PRIMARY KEY);")},
+		"migrations/0006_a.sql":   {Data: []byte("SELECT 1;")},
+	}
+	if err := s.migrate(ctx, fsys); err != nil {
+		t.Fatal(err)
+	}
+	if got := appliedVersions(t, s); !slices.Equal(got, []int{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("versions = %v", got)
+	}
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = 'gap'").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("gap table: %d %v", n, err)
+	}
+	if err := s.migrate(ctx, fsys); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setApplied(t *testing.T, s *Store, versions ...int) {
+	t.Helper()
+	if _, err := s.db.Exec("DELETE FROM schema_migrations"); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range versions {
+		if _, err := s.db.Exec("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'x', 0)", v); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func numberedFS(n int, override map[string]string) fstest.MapFS {
+	fsys := fstest.MapFS{}
+	for i := 1; i <= n; i++ {
+		fsys[fmt.Sprintf("migrations/%04d_m.sql", i)] = &fstest.MapFile{Data: []byte("SELECT 1;")}
+	}
+	for name, sql := range override {
+		fsys["migrations/"+name] = &fstest.MapFile{Data: []byte(sql)}
+	}
+	return fsys
+}
+
+func TestMigrateRefusesAnUnknownAppliedVersion(t *testing.T) {
+	s := newTestStore(t)
+	// Applied {1-5}, embedded {1-4, 6}: version 5 is unknown to this build.
+	setApplied(t, s, 1, 2, 3, 4, 5)
+	fsys := numberedFS(6, nil)
+	delete(fsys, "migrations/0005_m.sql") // this tree has no 0005
+	delete(fsys, "migrations/0005_m.sql")
+	err := s.migrate(context.Background(), fsys)
+	if err == nil || !strings.Contains(err.Error(), "version 5") {
+		t.Fatalf("err = %v, want a refusal naming version 5", err)
+	}
+	if got := appliedVersions(t, s); !slices.Equal(got, []int{1, 2, 3, 4, 5}) {
+		t.Fatalf("versions changed to %v", got)
+	}
+}
+
+func TestMigrateLateMigrationFailureRollsBackAndRetries(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	setApplied(t, s, 1, 2, 3, 4, 6) // a database that has 0006 but not 0005
+	// 0005 conflicts with the column 0006 already added: all of it rolls back.
+	bad := numberedFS(6, map[string]string{
+		"0005_m.sql": "CREATE TABLE half (id INTEGER); ALTER TABLE namespaces ADD COLUMN lazy_tools INTEGER;",
+	})
+	if err := s.migrate(ctx, bad); err == nil {
+		t.Fatal("expected the conflicting migration to fail")
+	}
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = 'half'").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("partial table left behind: %d %v", n, err)
+	}
+	if got := appliedVersions(t, s); slices.Contains(got, 5) {
+		t.Fatalf("failed migration recorded: %v", got)
+	}
+	// A fixed 0005 applies on the next start.
+	good := numberedFS(6, map[string]string{"0005_m.sql": "CREATE TABLE five (id INTEGER);"})
+	if err := s.migrate(ctx, good); err != nil {
+		t.Fatal(err)
+	}
+	if got := appliedVersions(t, s); !slices.Contains(got, 5) {
+		t.Fatalf("versions = %v", got)
+	}
+}
+
+func TestMigrateAppliesSeveralMissingVersionsInOrder(t *testing.T) {
+	s := newTestStore(t)
+	setApplied(t, s, 1, 2, 4, 6)
+	fsys := numberedFS(6, map[string]string{
+		"0003_m.sql": "CREATE TABLE three (id INTEGER);",
+		"0005_m.sql": "CREATE TABLE five (id INTEGER, three_id INTEGER REFERENCES three(id));",
+	})
+	if err := s.migrate(context.Background(), fsys); err != nil {
+		t.Fatal(err)
+	}
+	if got := appliedVersions(t, s); !slices.Equal(got, []int{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("versions = %v", got)
 	}
 }

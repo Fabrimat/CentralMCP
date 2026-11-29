@@ -104,6 +104,12 @@ func TestAuthentication(t *testing.T) {
 	if resp := rawPost(t, nsURL, nsKey); resp.StatusCode == http.StatusUnauthorized {
 		t.Fatal("namespace key refused on its namespace")
 	}
+	if resp := rawPost(t, e.srv.URL+"/mcp", e.key); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("admin key on /mcp: %d", resp.StatusCode)
+	}
+	if resp := rawPost(t, e.srv.URL+"/mcp", nsKey); resp.StatusCode == http.StatusUnauthorized {
+		t.Fatal("namespace key refused on /mcp")
+	}
 	// A real client with a wrong key cannot even connect.
 	if _, err := e.tryConnect(adminURL, nsKey); err == nil {
 		t.Fatal("a namespace key opened the admin MCP session")
@@ -276,7 +282,7 @@ func TestNamespacesAndKeysThroughMCP(t *testing.T) {
 	before := e.reloads.n.Load()
 	var nso namespaceOut
 	ok(t, cs, "create_namespace", map[string]any{"slug": "dev", "name": "Dev"}, &nso)
-	if nso.Namespace.Endpoint != "https://mcp.example.test/n/dev/mcp" || !nso.Namespace.KeepUnavailableTools || len(nso.Namespace.Servers) != 0 {
+	if nso.Namespace.Endpoint != "https://mcp.example.test/mcp" || !nso.Namespace.KeepUnavailableTools || len(nso.Namespace.Servers) != 0 {
 		t.Fatalf("created = %+v", nso)
 	}
 	ok(t, cs, "set_namespace_servers", map[string]any{"slug": "dev", "servers": []string{"one", "two"}}, &nso)
@@ -293,6 +299,14 @@ func TestNamespacesAndKeysThroughMCP(t *testing.T) {
 	fails(t, cs, "set_namespace_servers", map[string]any{"slug": "dev", "servers": []string{"nope"}})
 	fails(t, cs, "create_namespace", map[string]any{"slug": "dev", "name": "again"})
 	fails(t, cs, "update_namespace", map[string]any{"slug": "ghost"})
+
+	// lazy_tools is settable and survives other updates.
+	ok(t, cs, "update_namespace", map[string]any{"slug": "dev", "lazy_tools": true}, &nso)
+	ok(t, cs, "update_namespace", map[string]any{"slug": "dev", "name": "Dev"}, &nso)
+	if !nso.Namespace.LazyTools || nso.Namespace.KeepUnavailableTools {
+		t.Fatalf("flags after updates = %+v", nso.Namespace)
+	}
+	before += 2
 
 	var nss namespacesOut
 	ok(t, cs, "list_namespaces", nil, &nss)

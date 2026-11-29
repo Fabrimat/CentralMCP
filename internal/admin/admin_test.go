@@ -465,7 +465,8 @@ func TestNamespacesAndKeys(t *testing.T) {
 
 	before := e.reloads.n.Load()
 	resp, body := e.post("/admin/namespaces", url.Values{"slug": {"dev"}, "name": {"Dev"}})
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "https://mcp.example.test/n/dev/mcp") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "https://mcp.example.test/n/dev/mcp") ||
+		!strings.Contains(body, "<code>https://mcp.example.test/mcp</code>") {
 		t.Fatalf("create namespace: %d", resp.StatusCode)
 	}
 	ns, err := e.store().GetNamespaceBySlug(ctx, "dev")
@@ -807,6 +808,40 @@ func TestNamespaceKeepToolsCheckbox(t *testing.T) {
 	off, _ = e.store().GetNamespace(ctx, off.ID)
 	if on.KeepUnavailableTools || !off.KeepUnavailableTools {
 		t.Fatalf("edited: on=%v off=%v", on.KeepUnavailableTools, off.KeepUnavailableTools)
+	}
+}
+
+func TestNamespaceLazyToolsCheckbox(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+
+	_, body := e.get("/admin/namespaces/new")
+	if !strings.Contains(body, `name="lazy_tools"`) || strings.Contains(body, `name="lazy_tools" value="on" checked`) {
+		t.Fatal("create form: lazy tools missing or checked by default")
+	}
+	e.post("/admin/namespaces", url.Values{"slug": {"lazy"}, "name": {"Lazy"}, "lazy_tools": {"on"}})
+	e.post("/admin/namespaces", url.Values{"slug": {"full"}, "name": {"Full"}})
+	lazy, _ := e.store().GetNamespaceBySlug(ctx, "lazy")
+	full, _ := e.store().GetNamespaceBySlug(ctx, "full")
+	if !lazy.LazyTools || full.LazyTools {
+		t.Fatalf("created: lazy=%v full=%v", lazy.LazyTools, full.LazyTools)
+	}
+	_, body = e.get("/admin/namespaces/" + itoa(lazy.ID))
+	if !strings.Contains(body, `name="lazy_tools" value="on" checked`) {
+		t.Fatal("edit form does not show the stored flag")
+	}
+	_, body = e.get("/admin/namespaces/" + itoa(full.ID))
+	if strings.Contains(body, `name="lazy_tools" value="on" checked`) || !strings.Contains(body, "Lazy tools: expose search_tools and call_tool") {
+		t.Fatal("edit form of a full namespace")
+	}
+
+	e.post("/admin/namespaces/"+itoa(full.ID), url.Values{"slug": {"full"}, "name": {"Full"}, "lazy_tools": {"on"}})
+	e.post("/admin/namespaces/"+itoa(lazy.ID), url.Values{"slug": {"lazy"}, "name": {"Lazy"}})
+	lazy, _ = e.store().GetNamespace(ctx, lazy.ID)
+	full, _ = e.store().GetNamespace(ctx, full.ID)
+	if lazy.LazyTools || !full.LazyTools {
+		t.Fatalf("edited: lazy=%v full=%v", lazy.LazyTools, full.LazyTools)
 	}
 }
 

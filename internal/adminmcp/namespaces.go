@@ -12,9 +12,10 @@ import (
 type namespaceInfo struct {
 	Slug                 string   `json:"slug"`
 	Name                 string   `json:"name"`
-	Endpoint             string   `json:"endpoint" jsonschema:"the MCP endpoint of the namespace; clients authenticate with a namespace API key"`
+	Endpoint             string   `json:"endpoint" jsonschema:"the MCP endpoint (<public URL>/mcp); the namespace API key selects the namespace, /n/<slug>/mcp is an alias"`
 	Servers              []string `json:"servers" jsonschema:"names of the member servers"`
 	KeepUnavailableTools bool     `json:"keep_unavailable_tools" jsonschema:"keep listing the last known tools of unavailable servers"`
+	LazyTools            bool     `json:"lazy_tools" jsonschema:"expose search_tools and call_tool instead of every tool"`
 	Keys                 int      `json:"keys" jsonschema:"number of API keys"`
 }
 
@@ -30,6 +31,7 @@ type createNamespaceIn struct {
 	Slug                 string `json:"slug" jsonschema:"URL slug: lowercase letters, digits and single '-'"`
 	Name                 string `json:"name" jsonschema:"display name"`
 	KeepUnavailableTools *bool  `json:"keep_unavailable_tools,omitempty" jsonschema:"default true"`
+	LazyTools            *bool  `json:"lazy_tools,omitempty" jsonschema:"default false"`
 }
 
 type updateNamespaceIn struct {
@@ -37,6 +39,7 @@ type updateNamespaceIn struct {
 	NewSlug              *string `json:"new_slug,omitempty" jsonschema:"change the slug (this changes the endpoint URL)"`
 	Name                 *string `json:"name,omitempty"`
 	KeepUnavailableTools *bool   `json:"keep_unavailable_tools,omitempty"`
+	LazyTools            *bool   `json:"lazy_tools,omitempty"`
 }
 
 type setNamespaceServersIn struct {
@@ -92,8 +95,8 @@ func (h *Handler) namespaceInfo(ctx context.Context, ns *store.Namespace) (names
 		return namespaceInfo{}, err
 	}
 	info := namespaceInfo{
-		Slug: ns.Slug, Name: ns.Name, KeepUnavailableTools: ns.KeepUnavailableTools, Keys: len(keys),
-		Endpoint: strings.TrimRight(h.opts.PublicURL, "/") + "/n/" + ns.Slug + "/mcp",
+		Slug: ns.Slug, Name: ns.Name, KeepUnavailableTools: ns.KeepUnavailableTools, LazyTools: ns.LazyTools, Keys: len(keys),
+		Endpoint: strings.TrimRight(h.opts.PublicURL, "/") + "/mcp",
 		Servers:  []string{},
 	}
 	for _, sv := range members {
@@ -128,7 +131,7 @@ func (h *Handler) registerNamespaceTools() {
 	tool(h, "create_namespace",
 		"Create a namespace, an MCP endpoint that offers the tools of its member servers. Add members with set_namespace_servers and keys with create_api_key.",
 		false, func(ctx context.Context, in createNamespaceIn) (namespaceOut, string, error) {
-			ns, err := h.svc.CreateNamespace(ctx, control.NamespaceInput{Slug: &in.Slug, Name: &in.Name, Keep: in.KeepUnavailableTools})
+			ns, err := h.svc.CreateNamespace(ctx, control.NamespaceInput{Slug: &in.Slug, Name: &in.Name, Keep: in.KeepUnavailableTools, Lazy: in.LazyTools})
 			if err != nil {
 				return namespaceOut{}, "", err
 			}
@@ -143,7 +146,7 @@ func (h *Handler) registerNamespaceTools() {
 			if err != nil {
 				return namespaceOut{}, "", err
 			}
-			updated, err := h.svc.UpdateNamespace(ctx, ns.ID, control.NamespaceInput{Slug: in.NewSlug, Name: in.Name, Keep: in.KeepUnavailableTools})
+			updated, err := h.svc.UpdateNamespace(ctx, ns.ID, control.NamespaceInput{Slug: in.NewSlug, Name: in.Name, Keep: in.KeepUnavailableTools, Lazy: in.LazyTools})
 			if err != nil {
 				return namespaceOut{}, "", err
 			}

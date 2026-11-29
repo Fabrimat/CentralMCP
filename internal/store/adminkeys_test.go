@@ -68,3 +68,36 @@ func TestAdminKeys(t *testing.T) {
 		t.Fatalf("second delete: %v", err)
 	}
 }
+
+// A database that already applied 0006 (and not 0005) gets 0005 on the next start.
+func TestAdminKeysMigrationAppliesOutOfOrder(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for _, q := range []string{"DROP TABLE admin_api_keys", "DELETE FROM schema_migrations WHERE version = 5"} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := appliedVersions(t, s)
+	if len(got) < 2 || got[len(got)-1] != 6 {
+		t.Fatalf("setup: versions %v", got)
+	}
+	for _, v := range got {
+		if v == 5 {
+			t.Fatalf("setup: 5 still applied: %v", got)
+		}
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	has5 := false
+	for _, v := range appliedVersions(t, s) {
+		has5 = has5 || v == 5
+	}
+	if !has5 {
+		t.Fatal("0005 not applied")
+	}
+	if _, _, err := s.CreateAdminKey(ctx, "k"); err != nil {
+		t.Fatalf("admin_api_keys missing after migrating: %v", err)
+	}
+}

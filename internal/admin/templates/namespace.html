@@ -8,6 +8,7 @@
   </form>
 </div>
 <p>Endpoint: <code>{{$v.Endpoint}}</code></p>
+<p class="hint">The API key selects the namespace. Alias: <code>{{$v.Alias}}</code>, which also needs a key of this namespace.</p>
 
 {{if $v.NewKey}}
 <section class="card newkey">
@@ -27,6 +28,9 @@
   <label class="check"><input type="checkbox" name="keep_unavailable_tools" value="on"{{if $v.NS.KeepUnavailableTools}} checked{{end}}>
     Keep listing tools of unavailable servers</label>
   <p class="hint">Clients keep seeing a server's last known tools while it is down; calling one returns an error that says why.</p>
+  <label class="check"><input type="checkbox" name="lazy_tools" value="on"{{if $v.NS.LazyTools}} checked{{end}}>
+    Lazy tools: expose search_tools and call_tool instead of every tool</label>
+  <p class="hint">Keeps the tool list small for clients with many tools: the model searches for a tool, then calls it by name. Prompts and resources are not affected.</p>
   <fieldset>
     <legend>Servers</legend>
     {{range $v.Servers}}

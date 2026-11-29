@@ -15,6 +15,8 @@ type NamespaceInput struct {
 	Name *string
 	// Keep is the "keep listing tools of unavailable servers" flag.
 	Keep *bool
+	// Lazy is the lazy tools mode flag.
+	Lazy *bool
 	// Servers replaces the member list when non-nil (an empty list removes
 	// every member).
 	Servers *[]int64
@@ -47,6 +49,9 @@ func applyNamespace(ns *store.Namespace, in NamespaceInput) {
 	}
 	if in.Keep != nil {
 		ns.KeepUnavailableTools = *in.Keep
+	}
+	if in.Lazy != nil {
+		ns.LazyTools = *in.Lazy
 	}
 }
 

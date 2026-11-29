@@ -163,6 +163,9 @@ func (w *Watcher) watch() {
 			return
 		case e := <-w.events:
 			o := outages[e.ServerID]
+			if o != nil {
+				o.name = e.Name // a server renamed while down is reported as it is now
+			}
 			switch {
 			case e.Kind == upstream.EventError:
 				if o != nil {

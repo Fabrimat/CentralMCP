@@ -158,3 +158,15 @@ func TestAdminMCPMounting(t *testing.T) {
 		t.Fatalf("admin UI shadowed: %q", rec.Body.String())
 	}
 }
+
+func TestPrivateHandlerMountsTheGatewayOnBothPaths(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	h := New(Deps{DB: pingerFunc(func(context.Context) error { return nil }), Gateway: ok})
+	for _, p := range []string{"/mcp", "/n/x/mcp"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", p, nil))
+		if rec.Code != 204 {
+			t.Errorf("%s: %d", p, rec.Code)
+		}
+	}
+}

@@ -1,4 +1,5 @@
-// Package gateway serves one MCP endpoint per namespace, /n/{slug}/mcp.
+// Package gateway serves the MCP endpoint: /mcp, where the API key selects
+// the namespace, and the alias /n/{slug}/mcp.
 //
 // Each namespace has its own mcp.Server and StreamableHTTPHandler, so a
 // session opened in one namespace can never be used through another. The
@@ -52,7 +53,8 @@ type Store interface {
 	ListServerCatalogs(ctx context.Context) ([]*store.ServerCatalog, error)
 }
 
-// Gateway routes /n/{slug}/mcp to the namespace's MCP server.
+// Gateway routes /mcp (by API key) and /n/{slug}/mcp to the namespace's MCP
+// server.
 type Gateway struct {
 	store Store
 	pool  *upstream.Pool
@@ -158,7 +160,7 @@ func (g *Gateway) Reload(ctx context.Context) error {
 			ns = g.newNamespace(row.ID)
 			g.byID[row.ID] = ns
 		}
-		ns.setConfig(row.Slug, members[row.ID], row.KeepUnavailableTools)
+		ns.setConfig(row.Slug, members[row.ID], row.KeepUnavailableTools, row.LazyTools)
 	}
 	for id, ns := range g.byID {
 		if !seen[id] {
@@ -186,7 +188,7 @@ func (g *Gateway) reindexLocked() {
 	g.bySlug = make(map[string]*namespace, len(g.byID))
 	g.byServer = map[int64][]*namespace{}
 	for _, ns := range g.byID {
-		slug, ms, _ := ns.config()
+		slug, ms, _, _ := ns.config()
 		g.bySlug[slug] = ns
 		for _, m := range ms {
 			g.byServer[m.id] = append(g.byServer[m.id], ns)
@@ -218,8 +220,9 @@ func (g *Gateway) Close() {
 	g.cats.close()
 }
 
-// ServeHTTP serves /n/{slug}/mcp. It must be mounted on a pattern that
-// defines the {slug} wildcard.
+// ServeHTTP serves /mcp and its alias /n/{slug}/mcp. On /mcp the API key
+// selects the namespace; the alias pattern must define the {slug} wildcard
+// and requires the key to belong to that slug.
 //
 // The API key is checked before the slug is looked at, and every failure
 // gets the same 401, so a caller without a valid key for the namespace
@@ -250,7 +253,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	g.mu.RLock()
-	ns := g.bySlug[r.PathValue("slug")]
+	var ns *namespace
+	if slug := r.PathValue("slug"); slug != "" {
+		ns = g.bySlug[slug]
+	} else {
+		// The single endpoint: the key picks the namespace.
+		ns = g.byID[k.NamespaceID]
+	}
 	g.mu.RUnlock()
 	if ns == nil || ns.id != k.NamespaceID {
 		g.log.Info("api key used outside its namespace", "key_prefix", k.Prefix, "path", r.URL.Path)
