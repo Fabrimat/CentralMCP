@@ -45,6 +45,9 @@ type fakeAS struct {
 	firstTTL      int    // expires_in of the first access token of a grant
 	ttl           int    // expires_in of later tokens
 	rejectRefresh atomic.Bool
+	failRefresh   atomic.Int32 // answer 503 to this many refreshes
+	refreshDelay  time.Duration
+	lastScope     atomic.Value
 	refreshCalls  atomic.Int32
 	registrations atomic.Int32
 
@@ -82,6 +85,7 @@ func (a *fakeAS) metadata(w http.ResponseWriter, r *http.Request) {
 		"response_types_supported":                       []string{"code"},
 		"code_challenge_methods_supported":               []string{"S256"},
 		"authorization_response_iss_parameter_supported": true,
+		"scopes_supported":                               []string{"read", "offline_access"},
 	}
 	if a.dcr {
 		m["registration_endpoint"] = a.srv.URL + "/register"
@@ -135,6 +139,7 @@ func (a *fakeAS) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "wrong resource", 400)
 		return
 	}
+	a.lastScope.Store(q.Get("scope"))
 	code := rnd()
 	a.mu.Lock()
 	a.codes[code] = fakeCode{client: q.Get("client_id"), redirect: c.redirect, challenge: q.Get("code_challenge"), resource: q.Get("resource")}
@@ -196,6 +201,16 @@ func (a *fakeAS) token(w http.ResponseWriter, r *http.Request) {
 		a.issue(w, client, a.firstTTL)
 	case "refresh_token":
 		a.refreshCalls.Add(1)
+		time.Sleep(a.refreshDelay)
+		if a.failRefresh.Load() > 0 {
+			a.failRefresh.Add(-1)
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if r.PostFormValue("resource") != a.resource {
+			a.tokenError(w, "invalid_target")
+			return
+		}
 		if a.rejectRefresh.Load() {
 			a.tokenError(w, "invalid_grant")
 			return
@@ -237,9 +252,12 @@ type fakeMCP struct {
 	requests atomic.Int32
 }
 
+// upstreamVersions, when set, pins the protocol versions of fake upstreams.
+var upstreamVersions []string
+
 func newFakeMCP(t *testing.T, as *fakeAS, protected bool) *fakeMCP {
 	f := &fakeMCP{}
-	s := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "1"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "1"}, &mcp.ServerOptions{SupportedProtocolVersions: upstreamVersions})
 	mcp.AddTool(s, &mcp.Tool{Name: "echo"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{}, nil, nil
 	})
@@ -673,4 +691,83 @@ func mustQuery(t *testing.T, raw, key string) string {
 		t.Fatal(err)
 	}
 	return u.Query().Get(key)
+}
+
+func TestOfflineAccessIsRequested(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	if scope, _ := e.as.lastScope.Load().(string); !strings.Contains(scope, "offline_access") {
+		t.Fatalf("scope = %q", scope)
+	}
+}
+
+// Reconnecting a server whose session is open must not deadlock: closing
+// the old stateful session sends a DELETE, which needs a token, while the
+// callback restarts the session.
+func TestReconnectWithAnOpenSession(t *testing.T) {
+	upstreamVersions = []string{"2025-11-25"}
+	defer func() { upstreamVersions = nil }()
+	e := newEnv(t, true)
+	e.connect()
+	ctx := context.Background()
+	if _, err := e.pool.Tools(ctx, e.sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.connect()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("reconnect deadlocked")
+	}
+	if _, err := e.pool.Tools(ctx, e.sv.ID); err != nil {
+		t.Fatalf("after reconnect: %v", err)
+	}
+}
+
+// A refresh that fails for a transient reason is retried, never parked.
+func TestTransientRefreshFailureRecovers(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	ctx := context.Background()
+	if _, err := e.pool.Tools(ctx, e.sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.as.failRefresh.Store(1)
+	e.as.revokeAccess()
+	e.up.srv.CloseClientConnections()
+	_, _ = e.pool.CallTool(ctx, e.sv.ID, &mcp.CallToolParams{Name: "echo"})
+	deadline := time.Now().Add(10 * time.Second)
+	for e.health().State != upstream.StateOK || e.as.failRefresh.Load() != 0 {
+		if e.health().State == upstream.StateNeedsAuth {
+			t.Fatalf("parked after a transient failure: %+v", e.health())
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("health = %+v", e.health())
+		}
+		_, _ = e.pool.Tools(ctx, e.sv.ID)
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A caller giving up during a refresh must not lose the rotated token.
+func TestRefreshSurvivesCallerCancel(t *testing.T) {
+	e := newEnv(t, true)
+	e.as.firstTTL = 30
+	e.connect()
+	e.as.refreshDelay = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _ = e.mgr.Token(ctx, e.sv, false)
+	e.as.refreshDelay = 0
+	if _, err := e.mgr.Token(context.Background(), e.sv, true); err != nil {
+		t.Fatalf("refresh after a cancelled one: %v", err)
+	}
+	fresh := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
+	if _, err := fresh.Token(context.Background(), e.sv, true); err != nil {
+		t.Fatalf("stored token after a cancelled refresh: %v", err)
+	}
 }
