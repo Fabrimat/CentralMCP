@@ -29,6 +29,26 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadOAuthCIMD(t *testing.T) {
+	base := map[string]string{"CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw"}
+	with := func(v string) map[string]string {
+		m := map[string]string{"CENTRALMCP_OAUTH_CIMD": v}
+		for k, x := range base {
+			m[k] = x
+		}
+		return m
+	}
+	for v, want := range map[string]bool{"": false, "false": false, "true": true, "1": true} {
+		cfg, err := load(env(with(v)))
+		if err != nil || cfg.OAuthCIMD != want {
+			t.Errorf("CENTRALMCP_OAUTH_CIMD=%q: %v, %v", v, cfg, err)
+		}
+	}
+	if _, err := load(env(with("maybe"))); err == nil || !strings.Contains(err.Error(), "CENTRALMCP_OAUTH_CIMD") {
+		t.Errorf("invalid value: %v", err)
+	}
+}
+
 func TestLoadTrimsPublicURL(t *testing.T) {
 	cfg, err := load(env(map[string]string{
 		"CENTRALMCP_PUBLIC_URL":     "https://mcp.example.test/",

@@ -28,6 +28,7 @@ docker compose -f compose.example.yml up --build
 | `CENTRALMCP_LAZY_CONNECT` | `false` | `true` opens upstream sessions on first use instead of when a server is added or changed |
 | `CENTRALMCP_WEBHOOK_URL` | unset | Optional. Receives a JSON POST when a server has been down for `CENTRALMCP_WEBHOOK_AFTER` and when it recovers. Treated as a secret: never logged or shown |
 | `CENTRALMCP_WEBHOOK_AFTER` | `5m` | How long a server must stay down before the webhook is called |
+| `CENTRALMCP_OAUTH_CIMD` | `false` | Use a client ID metadata document with providers that support it. Needs an https public URL and `<PUBLIC_URL>/oauth/client-metadata.json` reachable by the provider |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
 

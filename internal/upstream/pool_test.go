@@ -743,3 +743,39 @@ func TestBackoff(t *testing.T) {
 		t.Fatalf("not capped: %s", d)
 	}
 }
+
+// countingTokens is a TokenProvider that records every use.
+type countingTokens struct{ calls atomic.Int32 }
+
+func (c *countingTokens) HasCredentials(int64, string) bool { c.calls.Add(1); return true }
+func (c *countingTokens) Token(context.Context, *store.Server, bool) (string, error) {
+	c.calls.Add(1)
+	return "", errors.New("must not be called")
+}
+
+// A static-auth server whose upstream answers 401 with an OAuth challenge
+// stays a static server: it is down with a rejected-credentials error, and
+// the OAuth machinery is never involved.
+func TestStaticServerWithOAuthChallengeStaysStatic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+"http://"+r.Host+`/.well-known/oauth-protected-resource"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+	tokens := &countingTokens{}
+	p := newTestPool(t, Options{Tokens: tokens})
+	sv := &store.Server{ID: 1, Name: "static", URL: srv.URL + "/mcp", Transport: store.TransportStreamableHTTP,
+		AuthMode: store.AuthStatic, StaticBearer: "wrong", Enabled: true}
+	p.Sync([]*store.Server{sv})
+
+	if _, err := p.Tools(context.Background(), 1); err == nil {
+		t.Fatal("expected an error")
+	}
+	h, _ := p.Health(1)
+	if h.State != StateDown || !strings.Contains(h.LastError, "rejected the credentials") {
+		t.Fatalf("health = %+v", h)
+	}
+	if n := tokens.calls.Load(); n != 0 {
+		t.Fatalf("the token provider was used %d times", n)
+	}
+}

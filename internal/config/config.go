@@ -37,6 +37,10 @@ type Config struct {
 	// WebhookAfter is how long a server must stay down before the webhook
 	// is called. Default 5 minutes.
 	WebhookAfter time.Duration
+	// OAuthCIMD turns on the client ID metadata document client type. The
+	// provider fetches <PublicURL>/oauth/client-metadata.json itself, so
+	// that path must be reachable by it.
+	OAuthCIMD bool
 }
 
 // Load reads the configuration from the environment.
@@ -52,6 +56,14 @@ func load(getenv func(string) string) (*Config, error) {
 	}
 
 	var errs []error
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_OAUTH_CIMD")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_OAUTH_CIMD must be true or false, got %q", v))
+		}
+		cfg.OAuthCIMD = b
+	}
 
 	rawURL := valueOr(getenv("CENTRALMCP_PUBLIC_URL"), "http://localhost:8080")
 	publicURL, err := url.Parse(strings.TrimRight(rawURL, "/"))

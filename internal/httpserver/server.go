@@ -35,6 +35,30 @@ type Deps struct {
 	Admin http.Handler
 	// OAuthCallback serves /oauth/callback. Optional.
 	OAuthCallback http.Handler
+	// OAuthClientMetadata serves /oauth/client-metadata.json. Optional.
+	OAuthClientMetadata http.Handler
+}
+
+// PublicDeps are the handlers of the public listener.
+type PublicDeps struct {
+	OAuthCallback  http.Handler
+	ClientMetadata http.Handler
+}
+
+// NewPublic returns the handler for the listener reachable from the
+// internet: the OAuth callback and the client metadata document, nothing
+// else. Any other path is a 404. On those two paths the mux answers 405 to
+// methods other than GET and HEAD (a GET pattern also matches HEAD, which the
+// handlers then refuse with 405 themselves).
+func NewPublic(d PublicDeps) http.Handler {
+	mux := http.NewServeMux()
+	if d.OAuthCallback != nil {
+		mux.Handle("GET /oauth/callback", d.OAuthCallback)
+	}
+	if d.ClientMetadata != nil {
+		mux.Handle("GET /oauth/client-metadata.json", d.ClientMetadata)
+	}
+	return mux
 }
 
 // New returns the root handler. Later milestones mount the MCP namespace
@@ -47,6 +71,9 @@ func New(d Deps) http.Handler {
 	}
 	if d.OAuthCallback != nil {
 		mux.Handle("/oauth/callback", d.OAuthCallback)
+	}
+	if d.OAuthClientMetadata != nil {
+		mux.Handle("/oauth/client-metadata.json", d.OAuthClientMetadata)
 	}
 	if d.Admin != nil {
 		mux.Handle("/admin/", d.Admin)

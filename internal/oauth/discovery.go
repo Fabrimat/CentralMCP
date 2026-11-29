@@ -24,6 +24,12 @@ type discovery struct {
 	ScopesSupported         []string `json:"scopes_supported,omitempty"`
 	ResourceScopesSupported []string `json:"resource_scopes_supported,omitempty"`
 	TokenAuthMethods        []string `json:"token_auth_methods,omitempty"`
+	// ResourceIndicator is the resource of the protected resource metadata,
+	// empty when none was found. It is never derived from the server URL.
+	ResourceIndicator string `json:"resource_indicator,omitempty"`
+	// ClientIDMetadataSupported: the provider accepts a client ID that is
+	// the URL of a client metadata document.
+	ClientIDMetadataSupported bool `json:"client_id_metadata_document_supported,omitempty"`
 }
 
 // discover finds the authorization server of an MCP server: from the
@@ -52,6 +58,7 @@ func (m *Manager) discover(ctx context.Context, serverURL string) (*discovery, e
 	if prm != nil {
 		issuer = prm.AuthorizationServers[0]
 		d.ResourceScopesSupported = prm.ScopesSupported
+		d.ResourceIndicator = prm.Resource
 	}
 	asm, err := auth.GetAuthServerMetadata(ctx, issuer, m.http)
 	if err != nil {
@@ -67,6 +74,7 @@ func (m *Manager) discover(ctx context.Context, serverURL string) (*discovery, e
 	d.IssParameterSupported = asm.AuthorizationResponseIssParameterSupported
 	d.ScopesSupported = asm.ScopesSupported
 	d.TokenAuthMethods = asm.TokenEndpointAuthMethodsSupported
+	d.ClientIDMetadataSupported = asm.ClientIDMetadataDocumentSupported
 
 	if len(asm.CodeChallengeMethodsSupported) > 0 && !contains(asm.CodeChallengeMethodsSupported, "S256") {
 		return nil, errors.New("the authorization server does not support PKCE with S256")

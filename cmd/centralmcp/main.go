@@ -93,7 +93,11 @@ func run() error {
 
 	// Deferred after the database close, so these run before it: the
 	// gateway first (it flushes API key use to the store), then the pool.
-	tokens := oauth.New(db, oauth.Options{RedirectURI: cfg.OAuthRedirectURI(), Version: version})
+	tokens := oauth.New(db, oauth.Options{
+		RedirectURI:       cfg.OAuthRedirectURI(),
+		ClientMetadataURL: cimdURL(cfg),
+		Version:           version,
+	})
 	pool := upstream.New(upstream.Options{Version: version, Tokens: tokens, LazyConnect: cfg.LazyConnect})
 	defer pool.Close()
 	// Before the first sync, so the first connection attempts are seen.
@@ -141,6 +145,7 @@ func run() error {
 		Addr: cfg.Addr,
 		Handler: httpserver.New(httpserver.Deps{
 			DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, OAuthCallback: tokens.CallbackHandler(),
+			OAuthClientMetadata: tokens.ClientMetadataHandler(),
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -165,4 +170,13 @@ func run() error {
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)
 	}
+}
+
+// cimdURL is the client ID metadata document URL, set only when CIMD is
+// switched on and the public URL is https.
+func cimdURL(cfg *config.Config) string {
+	if !cfg.OAuthCIMD {
+		return ""
+	}
+	return oauth.ClientMetadataURL(cfg.PublicURL.String())
 }
