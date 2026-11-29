@@ -3,10 +3,12 @@ package oauth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"time"
 
 	"github.com/Fabrimat/CentralMCP/internal/store"
+	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
 // Keep-alive defaults. Some providers expire a refresh token that was not
@@ -52,6 +54,16 @@ func (s *session) dead() bool {
 		return true
 	}
 	return isSoftCode(st.LastErrorCode) && st.ConsecutiveFailures >= strikes
+}
+
+// deadError is the error for a grant known to be gone, from its stored
+// status.
+func (s *session) deadError() error {
+	st := s.creds.Status
+	if terminalCodes[st.LastErrorCode] {
+		return fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, st.LastRefreshResult)
+	}
+	return fmt.Errorf("%w: the provider refused the refresh %d times: reconnect", upstream.ErrNeedsAuth, st.ConsecutiveFailures)
 }
 
 // keepAliveDue reports whether the background refresher should refresh the

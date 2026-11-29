@@ -55,6 +55,7 @@ type fakeAS struct {
 	blankRefresh401 atomic.Bool  // answer refreshes with an empty 401
 	failRefresh     atomic.Int32 // answer 503 to this many refreshes
 	noRefreshToken  atomic.Bool  // issue no refresh token with the code exchange
+	scope           atomic.Value // string: scope of issued tokens, default "read"
 	refreshBody400  atomic.Value // string: answer refreshes with 400 and this JSON body
 	refreshDelay    time.Duration
 	lastScope       atomic.Value
@@ -252,6 +253,9 @@ func (a *fakeAS) issue(w http.ResponseWriter, client string, ttl int) {
 	w.Header().Set("Content-Type", "application/json")
 	resp := map[string]any{"access_token": access, "refresh_token": refresh,
 		"token_type": "Bearer", "expires_in": ttl, "scope": "read"}
+	if sc, _ := a.scope.Load().(string); sc != "" {
+		resp["scope"] = sc
+	}
 	if ttl == 0 {
 		delete(resp, "expires_in")
 	}

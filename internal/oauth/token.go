@@ -134,7 +134,7 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq tokenRequest) 
 	// Tokens a failed write left only in memory are stored before anything
 	// else; a failure here changes nothing for this call.
 	if s.persistPending {
-		if err := m.persist(ctx, sv, s); errors.Is(err, store.ErrNotFound) {
+		if err := m.persist(ctx, sv, s, false); errors.Is(err, store.ErrNotFound) {
 			return "", fmt.Errorf("%w: disconnected", upstream.ErrNeedsAuth)
 		}
 	}
@@ -163,6 +163,11 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq tokenRequest) 
 	}
 	if s.creds.RefreshToken == "" {
 		return "", fmt.Errorf("%w: the access token expired and there is no refresh token", upstream.ErrNeedsAuth)
+	}
+	// A grant known to be gone (rejected earlier, by this process or one
+	// before it) is never sent again: only a new authorization helps.
+	if s.dead() {
+		return "", s.deadError()
 	}
 
 	// Refresh and persist even if this caller gives up: once the provider
@@ -206,7 +211,7 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq tokenRequest) 
 	m.log.Info("oauth token refreshed", "server", sv.Name, "expires_in", expiresIn,
 		"refresh_token_present", tok.RefreshToken != "", "rotated", tok.RefreshToken != "" && tok.RefreshToken != oldRefresh,
 		"scope", scope)
-	if err := m.persist(ctx, sv, s); errors.Is(err, store.ErrNotFound) {
+	if err := m.persist(ctx, sv, s, true); errors.Is(err, store.ErrNotFound) {
 		return "", fmt.Errorf("%w: disconnected", upstream.ErrNeedsAuth)
 	}
 	m.writeStatus(ctx, sv, st)
@@ -219,6 +224,11 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq tokenRequest) 
 // one.
 func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *session, err error) error {
 	f := classify(err)
+	var de *detailError
+	if errors.As(err, &de) && len(de.fields) > 0 {
+		m.log.Warn("oauth token endpoint answered without an error code", "server", sv.Name,
+			"status", de.Response.StatusCode, "fields", de.fields, "detail", de.detail)
+	}
 	st := s.creds.Status
 	n := 1
 	if f.soft && st.LastErrorCode == f.code && st.ConsecutiveFailures > 0 {
@@ -335,21 +345,50 @@ func (e *detailError) Unwrap() error { return e.RetrieveError }
 func (e *detailError) Error() string { return e.RetrieveError.Error() }
 
 var (
-	longTokenLike = regexp.MustCompile(`[A-Za-z0-9_\-.~+/=]{24,}`)
-	codeLike      = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,60}$`)
+	longRun  = regexp.MustCompile(`[A-Za-z0-9_\-.~+/=]{24,}`)
+	codeLike = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,60}$`)
 )
 
 // sanitizeText makes provider text fit to log and store: control characters
 // become spaces, anything that looks like a token is replaced, and the
-// result is cut to n runes.
+// result is cut to n runes. A scope is not run through the token filter
+// (it is data the admin wants to see, and URL-shaped scopes exist).
 func sanitizeText(s string, n int) string {
+	s = cleanText(s, n)
+	return longRun.ReplaceAllStringFunc(s, func(run string) string {
+		if looksLikeToken(run) {
+			return "[redacted]"
+		}
+		return run
+	})
+}
+
+// looksLikeToken: a long unbroken run that mixes letters and digits, or
+// upper and lower case. Words, snake_case codes and URLs (lower case,
+// digits only by chance) survive; opaque tokens, JWTs and digests do not.
+func looksLikeToken(run string) bool {
+	var lower, upper, digit bool
+	for _, r := range run {
+		switch {
+		case r >= 'a' && r <= 'z':
+			lower = true
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= '0' && r <= '9':
+			digit = true
+		}
+	}
+	return (digit && (lower || upper)) || (upper && lower)
+}
+
+// cleanText turns control characters into spaces and cuts to n runes.
+func cleanText(s string, n int) string {
 	s = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
 		return r
 	}, s)
-	s = longTokenLike.ReplaceAllString(s, "[redacted]")
 	s = strings.TrimSpace(s)
 	if r := []rune(s); len(r) > n {
 		s = string(r[:n]) + "..."
@@ -432,7 +471,7 @@ func tokenFacts(tok *oauth2.Token) (expiresIn int64, scope string) {
 		expiresIn = int64(time.Until(tok.Expiry).Round(time.Second) / time.Second)
 	}
 	if v, ok := tok.Extra("scope").(string); ok {
-		scope = sanitizeText(v, 500)
+		scope = cleanText(v, 500)
 	}
 	return expiresIn, scope
 }
@@ -500,10 +539,6 @@ func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken 
 			return nil, re
 		}
 		fields, detail, code := describeBody(body)
-		if len(fields) > 0 {
-			m.log.Warn("oauth token endpoint answered without an error code",
-				"status", resp.StatusCode, "fields", fields, "detail", detail)
-		}
 		return nil, &detailError{RetrieveError: re, fields: fields, detail: detail, code: code}
 	}
 	tok := &oauth2.Token{AccessToken: out.AccessToken, TokenType: out.TokenType, RefreshToken: out.RefreshToken}
@@ -513,13 +548,14 @@ func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken 
 	return tok.WithExtra(map[string]any{"expires_in": float64(out.ExpiresIn), "scope": out.Scope}), nil
 }
 
-// persist writes the session's tokens, retrying a few times with a short
-// backoff. On success persistPending is cleared. On failure it stays set
+// persist writes the session's tokens, with retry set retrying a few times
+// with a short backoff (a single attempt otherwise, for the path every call
+// takes while the store is down). On success persistPending is cleared. On failure it stays set
 // and the failure is logged (the error text of the store holds no token).
 // ErrNotFound means the credentials were deleted meanwhile: the session is
 // dropped so a late refresh cannot bring them back. The caller holds the
 // server's lock.
-func (m *Manager) persist(ctx context.Context, sv *store.Server, s *session) error {
+func (m *Manager) persist(ctx context.Context, sv *store.Server, s *session, retry bool) error {
 	ctx = context.WithoutCancel(ctx)
 	c := s.creds
 	var err error
@@ -539,7 +575,7 @@ func (m *Manager) persist(ctx context.Context, sv *store.Server, s *session) err
 			m.mu.Unlock()
 			return err
 		}
-		if attempt >= len(m.persistBackoff) {
+		if !retry || attempt >= len(m.persistBackoff) {
 			break
 		}
 		time.Sleep(m.persistBackoff[attempt])

@@ -2,11 +2,14 @@ package oauth
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
-// keepAliveEnv is a connected server whose tokens live one second, with a
+// keepAliveEnv is a connected server whose tokens live two seconds, with a
 // refresher that scans often.
 func keepAliveEnv(t *testing.T, ttl int) *env {
 	e := newEnv(t, true)
@@ -28,22 +31,22 @@ func waitFor(t *testing.T, what string, d time.Duration, cond func() bool) {
 }
 
 func TestKeepAliveRefreshesWithoutCalls(t *testing.T) {
-	e := keepAliveEnv(t, 1)
+	e := keepAliveEnv(t, 2)
 	e.mgr.StartKeepAlive()
 	defer e.mgr.Close()
 
-	// The first window is 80% of a second, +-10%: nothing before it ends.
+	// The first window is 80% of two seconds, +-10%: nothing before it ends.
 	time.Sleep(500 * time.Millisecond)
 	if n := e.as.refreshCalls.Load(); n != 0 {
 		t.Fatalf("%d refreshes before the window ended", n)
 	}
-	waitFor(t, "the first refresh", 3*time.Second, func() bool { return e.as.refreshCalls.Load() >= 1 })
+	waitFor(t, "the first refresh", 5*time.Second, func() bool { return e.as.refreshCalls.Load() >= 1 })
 	// Exactly once per window: no second refresh right after the first.
 	time.Sleep(300 * time.Millisecond)
 	if n := e.as.refreshCalls.Load(); n != 1 {
 		t.Fatalf("%d refreshes in the first two windows' gap, want 1", n)
 	}
-	waitFor(t, "the second refresh", 3*time.Second, func() bool { return e.as.refreshCalls.Load() >= 2 })
+	waitFor(t, "the second refresh", 5*time.Second, func() bool { return e.as.refreshCalls.Load() >= 2 })
 
 	// The rotation was stored: a fresh manager can refresh from the
 	// database (the fake rejects reuse of a rotated token).
@@ -53,16 +56,16 @@ func TestKeepAliveRefreshesWithoutCalls(t *testing.T) {
 		t.Fatalf("refresh from the stored token: %v", err)
 	}
 	st := e.status()
-	if st.LastRefreshResult != "ok" || st.LastExpiresIn != 1 {
+	if st.LastRefreshResult != "ok" || st.LastExpiresIn != 2 {
 		t.Fatalf("status %+v", st)
 	}
 }
 
 func TestKeepAliveStopsAfterDisconnect(t *testing.T) {
-	e := keepAliveEnv(t, 1)
+	e := keepAliveEnv(t, 2)
 	e.mgr.StartKeepAlive()
 	defer e.mgr.Close()
-	waitFor(t, "a refresh", 3*time.Second, func() bool { return e.as.refreshCalls.Load() >= 1 })
+	waitFor(t, "a refresh", 5*time.Second, func() bool { return e.as.refreshCalls.Load() >= 1 })
 	if err := e.mgr.Disconnect(context.Background(), e.sv.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -74,9 +77,9 @@ func TestKeepAliveStopsAfterDisconnect(t *testing.T) {
 }
 
 func TestKeepAliveStopsOnClose(t *testing.T) {
-	e := keepAliveEnv(t, 1)
+	e := keepAliveEnv(t, 2)
 	e.mgr.StartKeepAlive()
-	waitFor(t, "a refresh", 3*time.Second, func() bool { return e.as.refreshCalls.Load() >= 1 })
+	waitFor(t, "a refresh", 5*time.Second, func() bool { return e.as.refreshCalls.Load() >= 1 })
 	done := make(chan struct{})
 	go func() { e.mgr.Close(); close(done) }()
 	select {
@@ -104,16 +107,23 @@ func TestKeepAliveSkipsUnknownExpiry(t *testing.T) {
 
 // A rejected grant is tried once, then left alone until a reconnect.
 func TestKeepAliveLeavesARejectedGrantAlone(t *testing.T) {
-	e := keepAliveEnv(t, 1)
+	e := keepAliveEnv(t, 2)
 	e.as.rejectRefresh.Store(true)
 	e.mgr.StartKeepAlive()
 	defer e.mgr.Close()
-	waitFor(t, "the rejected refresh", 3*time.Second, func() bool { return e.as.refreshCalls.Load() >= 1 })
+	waitFor(t, "the rejected refresh", 5*time.Second, func() bool { return e.as.refreshCalls.Load() >= 1 })
 	time.Sleep(1500 * time.Millisecond)
 	if n := e.as.refreshCalls.Load(); n != 1 {
 		t.Fatalf("%d refreshes of a rejected grant, want 1", n)
 	}
 	if st := e.status(); st.LastErrorCode != "invalid_grant" {
 		t.Fatalf("status %+v", st)
+	}
+	// Nor do calls send the dead token again.
+	if _, err := e.mgr.Token(context.Background(), e.sv, true); !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatalf("Token after the rejection: %v", err)
+	}
+	if n := e.as.refreshCalls.Load(); n != 1 {
+		t.Fatalf("%d refreshes after Token on a rejected grant, want 1", n)
 	}
 }

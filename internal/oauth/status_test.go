@@ -101,11 +101,18 @@ func TestBlankRefreshRejectionParksAfterThreeFailures(t *testing.T) {
 	if !errors.Is(err, upstream.ErrNeedsAuth) || !strings.Contains(err.Error(), "refused the refresh 3 times: reconnect") {
 		t.Fatalf("third failure: %v", err)
 	}
-	// The count is persisted: a fresh manager parks at once on the next
-	// failure of the same kind.
+	// The grant is dead: no further request goes out, from this manager
+	// or from a fresh one that only has the stored count.
+	calls := e.as.refreshCalls.Load()
+	if _, err := e.mgr.Token(ctx, e.sv, true); !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatalf("fourth call: %v", err)
+	}
 	fresh := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
 	if _, err := fresh.Token(ctx, e.sv, true); !errors.Is(err, upstream.ErrNeedsAuth) {
 		t.Fatalf("fresh manager: %v", err)
+	}
+	if n := e.as.refreshCalls.Load(); n != calls {
+		t.Fatalf("%d more refresh requests for a parked grant", n-calls)
 	}
 }
 
@@ -246,6 +253,49 @@ func TestZeroExpiryIsUnknown(t *testing.T) {
 	e.connect()
 	st := e.mgr.Status(context.Background(), e.sv)
 	if !st.Connected || !st.ExpiryUnknown || !st.ExpiresAt.IsZero() {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+// invalid_grant is never retried: not by a later call, not after a restart.
+func TestInvalidGrantIsNeverRetried(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	ctx := context.Background()
+	e.as.rejectRefresh.Store(true)
+	if _, err := e.mgr.Token(ctx, e.sv, true); !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatal(err)
+	}
+	calls := e.as.refreshCalls.Load()
+	fresh := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
+	for _, m := range []*Manager{e.mgr, fresh} {
+		if _, err := m.Token(ctx, e.sv, true); !errors.Is(err, upstream.ErrNeedsAuth) || !strings.Contains(err.Error(), "invalid_grant") {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if n := e.as.refreshCalls.Load(); n != calls {
+		t.Fatalf("%d more refresh requests after invalid_grant", n-calls)
+	}
+}
+
+// A URL-shaped scope and a long snake_case detail code are data, not
+// tokens: they are shown as they are.
+func TestSanitizerKeepsScopesAndDetailCodes(t *testing.T) {
+	e, logs := loggedEnv(t)
+	const scope = "https://api.example.test/auth/read_the_whole_account_data"
+	e.as.scope.Store(scope)
+	e.connect()
+	if st := e.mgr.Status(context.Background(), e.sv); st.GrantedScope != scope {
+		t.Fatalf("granted scope = %q", st.GrantedScope)
+	}
+	if !strings.Contains(logs.String(), scope) {
+		t.Fatalf("scope missing from the log:\n%s", logs.String())
+	}
+	e.as.refreshBody400.Store(`{"detail":"refresh_token_expired_for_this_grant"}`)
+	if _, err := e.mgr.Token(context.Background(), e.sv, true); err == nil {
+		t.Fatal("no error")
+	}
+	if st := e.status(); st.LastErrorCode != "detail:refresh_token_expired_for_this_grant" {
 		t.Fatalf("status %+v", st)
 	}
 }
