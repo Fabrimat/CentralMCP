@@ -45,8 +45,12 @@ type namespace struct {
 	slug    string
 	members []member
 
-	recMu sync.Mutex            // serialises reconcile; guards items
+	recMu sync.Mutex            // serialises reconcile; guards items and owners
 	items map[string]registered // "kind:name" -> registered
+	// owners maps each exposed resource URI to its server, so reads of a
+	// listed resource go to its owner and never to another member's
+	// template that happens to match.
+	owners map[string]int64
 }
 
 func (g *Gateway) newNamespace(id int64) *namespace {
@@ -59,6 +63,7 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 		dirty:  make(chan struct{}, 1),
 		done:   make(chan struct{}),
 		items:  map[string]registered{},
+		owners: map[string]int64{},
 	}
 	ns.server = mcp.NewServer(&mcp.Implementation{Name: "centralmcp", Version: g.opts.Version},
 		&mcp.ServerOptions{
@@ -130,6 +135,15 @@ func (ns *namespace) warmBeforeList(next mcp.MethodHandler) mcp.MethodHandler {
 		case "tools/call":
 			if res := ns.unavailableTool(req); res != nil {
 				return res, nil
+			}
+		case "resources/read":
+			if r, ok := req.(*mcp.ReadResourceRequest); ok && r.Params != nil {
+				ns.recMu.Lock()
+				owner, listed := ns.owners[r.Params.URI]
+				ns.recMu.Unlock()
+				if listed {
+					return ns.resourceHandler(owner)(ctx, r)
+				}
 			}
 		}
 		return next(ctx, method, req)
@@ -256,6 +270,25 @@ func (ns *namespace) reconcile() {
 				add: func() error { return safely(func() { ns.server.AddResource(&exposed, h) }) }}, &exposed)
 		}
 		for _, tpl := range cat.Templates {
+			// Two members' templates whose literal prefixes (the text
+			// before the first expression) overlap could both match one
+			// URI: the first member keeps it.
+			prefix, _, _ := strings.Cut(tpl.URITemplate, "{")
+			clash := ""
+			for _, w := range desired {
+				if w.kind != "template" || w.serverID == m.id {
+					continue
+				}
+				other, _, _ := strings.Cut(w.name, "{")
+				if strings.HasPrefix(prefix, other) || strings.HasPrefix(other, prefix) {
+					clash = w.name
+					break
+				}
+			}
+			if clash != "" {
+				ns.g.log.Info("skipping upstream template that overlaps another member's", "template", tpl.URITemplate, "other", clash)
+				continue
+			}
 			exposed := *tpl
 			h := ns.resourceHandler(m.id)
 			put(want{kind: "template", name: exposed.URITemplate, serverID: m.id,
@@ -282,7 +315,11 @@ func (ns *namespace) reconcile() {
 			remove(key)
 		}
 	}
+	clear(ns.owners)
 	for key, w := range desired {
+		if w.kind == "resource" {
+			ns.owners[w.name] = w.serverID
+		}
 		if cur, ok := ns.items[key]; ok && cur.fingerprint == w.fingerprint && cur.serverID == w.serverID {
 			continue
 		}

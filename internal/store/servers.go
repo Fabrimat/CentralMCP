@@ -70,6 +70,9 @@ type Server struct {
 // unambiguous.
 var serverNameRE = regexp.MustCompile(`^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$`)
 
+// Validate reports whether sv would be accepted by CreateServer.
+func (sv *Server) Validate() error { return sv.validate() }
+
 func (sv *Server) validate() error {
 	if len(sv.Name) > 64 || !serverNameRE.MatchString(sv.Name) {
 		return invalid("server name %q must be 1-64 letters, digits, single '-' or '_'", sv.Name)
