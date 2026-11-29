@@ -374,8 +374,8 @@ func (h *Handler) registerReadTools() {
 			if err != nil {
 				return testToolOut{Text: cut(scrub(sv, err.Error()), maxErrorText)}, sv.Name + ": the call failed.", nil
 			}
-			text, truncated := resultText(res)
-			text = scrub(sv, text)
+			// Scrub before cutting, so a secret straddling the cut leaves no prefix.
+			text, truncated := trunc(scrub(sv, resultFull(res)), maxResultText)
 			out := testToolOut{Called: true, IsError: res.IsError, Text: text, Truncated: truncated}
 			if res.IsError {
 				return out, sv.Name + ": the tool answered with an error.", nil
@@ -384,8 +384,8 @@ func (h *Handler) registerReadTools() {
 		})
 }
 
-// resultText flattens a tool result to text, cut to maxResultText runes.
-func resultText(res *mcp.CallToolResult) (string, bool) {
+// resultFull flattens a tool result to text.
+func resultFull(res *mcp.CallToolResult) string {
 	var parts []string
 	for _, c := range res.Content {
 		switch c := c.(type) {
@@ -400,5 +400,5 @@ func resultText(res *mcp.CallToolResult) (string, bool) {
 			parts = append(parts, "structured: "+string(b))
 		}
 	}
-	return trunc(strings.Join(parts, "\n"), maxResultText)
+	return strings.Join(parts, "\n")
 }
