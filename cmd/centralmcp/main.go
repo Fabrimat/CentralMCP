@@ -35,6 +35,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck())
 	}
+	if len(os.Args) > 1 && os.Args[1] == "import-metamcp" {
+		if err := importMetaMCP(os.Args[2:]); err != nil {
+			logger.Error("import failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if err := run(); err != nil {
 		logger.Error("centralmcp stopped", "err", err)

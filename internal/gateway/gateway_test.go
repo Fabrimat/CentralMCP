@@ -638,3 +638,35 @@ func TestPromptsAndResources(t *testing.T) {
 		t.Fatal("beta template still readable")
 	}
 }
+
+// A member's catch-all template must not capture reads of a resource that
+// another member listed.
+func TestTemplatesDoNotShadowListedResources(t *testing.T) {
+	alpha := newFakeUpstream(t, "")
+	beta := newFakeUpstream(t, "")
+	addCatalog(alpha, "alpha")
+	beta.server.AddResourceTemplate(&mcp.ResourceTemplate{Name: "all", URITemplate: "file:///{+path}"},
+		func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "beta captured it"}}}, nil
+		})
+	e := newEnv(t)
+	e.addServer("alpha", alpha)
+	e.addServer("beta", beta)
+	e.addNamespace("dev", "alpha", "beta")
+	e.reload()
+	c, err := e.connect("dev", e.keys["dev"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := c.cs.ListResources(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "file:///alpha.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Contents[0].Text; got != "alpha:file:///alpha.txt" {
+		t.Fatalf("listed resource read by %q", got)
+	}
+}
