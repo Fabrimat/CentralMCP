@@ -28,6 +28,13 @@ docker compose -f compose.example.yml up --build
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
 
+## Use
+
+1. Open `http://<host>:8080/admin/` and sign in with the admin password.
+2. Add your remote MCP servers, choosing an auth mode for each.
+3. Create a namespace, tick the servers it should expose, and create an API key (shown once).
+4. Point an MCP client at `<CENTRALMCP_PUBLIC_URL>/n/<slug>/mcp` with the header `Authorization: Bearer <key>`. Tools appear as `<server>__<tool>`.
+
 ## Develop
 
 Toolchain via [mise](https://mise.jdx.dev): `mise install`.

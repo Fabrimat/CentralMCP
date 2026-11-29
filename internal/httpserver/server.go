@@ -31,6 +31,8 @@ type Deps struct {
 	// Gateway serves /n/{slug}/mcp. Optional; it reads the {slug} path
 	// value.
 	Gateway http.Handler
+	// Admin serves /admin/. Optional.
+	Admin http.Handler
 }
 
 // New returns the root handler. Later milestones mount the MCP namespace
@@ -40,6 +42,12 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("GET /healthz", healthz(d))
 	if d.Gateway != nil {
 		mux.Handle("/n/{slug}/mcp", d.Gateway)
+	}
+	if d.Admin != nil {
+		mux.Handle("/admin/", d.Admin)
+		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/admin/", http.StatusSeeOther)
+		})
 	}
 	return mux
 }

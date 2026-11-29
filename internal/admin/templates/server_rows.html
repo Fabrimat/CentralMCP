@@ -1,0 +1,16 @@
+{{define "fragment"}}{{template "rows" .}}{{end}}
+{{define "rows"}}
+<tbody id="server-rows" hx-get="/admin/servers/rows" hx-trigger="every 10s" hx-swap="outerHTML">
+  {{range .Data}}
+  <tr>
+    <td><a href="/admin/servers/{{.ID}}">{{.Name}}</a><div class="sub">{{.Host}}</div></td>
+    <td><span class="badge state-{{.State}}">{{stateText .State}}</span>
+      {{if not .LastSuccess.IsZero}}<div class="sub">last ok {{ago .LastSuccess}}</div>{{end}}</td>
+    <td>{{if eq .State "ok"}}{{.Tools}}{{else}}-{{end}}</td>
+    <td>{{.AuthMode}}</td>
+    <td>{{.Transport}}</td>
+    <td class="error-cell">{{if .LastError}}<span title="{{.LastError}}">{{.LastError}}</span><div class="sub">{{ago .LastErrorAt}}</div>{{else}}-{{end}}</td>
+  </tr>
+  {{end}}
+</tbody>
+{{end}}

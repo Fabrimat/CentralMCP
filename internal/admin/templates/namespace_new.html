@@ -1,0 +1,15 @@
+{{define "content"}}
+<h1>New namespace</h1>
+<form method="post" action="/admin/namespaces" class="card form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label for="name">Name</label>
+  <input id="name" name="name" value="{{.Data.Name}}" required>
+  <label for="slug">Slug</label>
+  <input id="slug" name="slug" value="{{.Data.Slug}}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*">
+  <p class="hint">Used in the endpoint URL <code>/n/slug/mcp</code>. Lowercase letters, digits and single <code>-</code>.</p>
+  <div class="buttons">
+    <button type="submit">Add namespace</button>
+    <a href="/admin/namespaces" class="link">Cancel</a>
+  </div>
+</form>
+{{end}}

@@ -1,0 +1,17 @@
+{{define "content"}}
+<div class="heading">
+  <h1>Servers</h1>
+  <a class="button" href="/admin/servers/new">Add server</a>
+</div>
+{{if .Data}}
+<table class="list">
+  <thead>
+    <tr><th>Name</th><th>Health</th><th>Tools</th><th>Auth</th><th>Transport</th><th>Last error</th></tr>
+  </thead>
+  {{template "rows" .}}
+</table>
+<p class="hint">Health refreshes every 10 seconds. Servers connect on first use, so a new server stays idle until a client lists its tools or you press Check on its page.</p>
+{{else}}
+<p class="empty">No servers yet. Add the first remote MCP server to get started.</p>
+{{end}}
+{{end}}
