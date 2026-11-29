@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
@@ -64,6 +65,48 @@ func NewPublic(d PublicDeps) http.Handler {
 		mux.Handle("GET /oauth/client-metadata.json", d.ClientMetadata)
 	}
 	return mux
+}
+
+// Tailscale selects the handlers built by NewSet.
+type Tailscale struct {
+	// Enabled adds the tailnet handler and takes /admin/mcp off the plain one.
+	Enabled bool
+	// Funnel adds the Funnel handler. Needs Enabled.
+	Funnel bool
+	// WhoIs identifies keyless callers of the tailnet handler.
+	WhoIs gateway.WhoIs
+	// Hosts lists the names and addresses the tailnet handler is reached by.
+	Hosts func() []string
+}
+
+// Set is the handler of each listener. A nil handler means the listener
+// does not exist.
+type Set struct {
+	// Plain is the local listener (CENTRALMCP_ADDR).
+	Plain http.Handler
+	// Tailnet is the tailnet listener: everything, with tailnet identity.
+	Tailnet http.Handler
+	// Funnel is the internet-facing listener: the public routes only.
+	Funnel http.Handler
+}
+
+// NewSet builds the handler of every listener. With Tailscale off it is
+// exactly New(d). With it on, the plain listener loses /admin/mcp (the admin
+// MCP is then reachable on the tailnet only), the tailnet listener serves
+// everything and may identify callers, and the Funnel listener, if enabled,
+// serves the public routes and nothing else.
+func NewSet(d Deps, ts Tailscale) Set {
+	if !ts.Enabled {
+		return Set{Plain: New(d)}
+	}
+	set := Set{Tailnet: gateway.TailnetOnly(New(d), ts.WhoIs, ts.Hosts)}
+	plain := d
+	plain.AdminMCP = nil
+	set.Plain = New(plain)
+	if ts.Funnel {
+		set.Funnel = NewPublic(PublicDeps{OAuthCallback: d.OAuthCallback, ClientMetadata: d.OAuthClientMetadata})
+	}
+	return set
 }
 
 // New returns the root handler. Later milestones mount the MCP namespace
