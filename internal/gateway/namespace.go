@@ -45,8 +45,8 @@ type namespace struct {
 	slug    string
 	members []member
 
-	recMu sync.Mutex // serialises reconcile; guards tools
-	tools map[string]registered
+	recMu sync.Mutex            // serialises reconcile; guards items
+	items map[string]registered // "kind:name" -> registered
 }
 
 func (g *Gateway) newNamespace(id int64) *namespace {
@@ -58,14 +58,18 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 		cancel: cancel,
 		dirty:  make(chan struct{}, 1),
 		done:   make(chan struct{}),
-		tools:  map[string]registered{},
+		items:  map[string]registered{},
 	}
 	ns.server = mcp.NewServer(&mcp.Implementation{Name: "centralmcp", Version: g.opts.Version},
 		&mcp.ServerOptions{
 			// Advertised explicitly: the tool set starts empty because
 			// upstream sessions are lazy, and clients only subscribe to
 			// list changes when the capability is present.
-			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: true}},
+			Capabilities: &mcp.ServerCapabilities{
+				Tools:     &mcp.ToolCapabilities{ListChanged: true},
+				Prompts:   &mcp.PromptCapabilities{ListChanged: true},
+				Resources: &mcp.ResourceCapabilities{ListChanged: true},
+			},
 		})
 	ns.server.AddReceivingMiddleware(ns.warmBeforeList)
 	ns.handler = mcp.NewStreamableHTTPHandler(
@@ -121,7 +125,7 @@ func (ns *namespace) close() {
 func (ns *namespace) warmBeforeList(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		switch method {
-		case "tools/list":
+		case "tools/list", "prompts/list", "resources/list", "resources/templates/list":
 			ns.warm(ctx)
 		case "tools/call":
 			if res := ns.unavailableTool(req); res != nil {
@@ -143,7 +147,7 @@ func (ns *namespace) unavailableTool(req mcp.Request) *mcp.CallToolResult {
 	}
 	name := call.Params.Name
 	ns.recMu.Lock()
-	_, registeredNow := ns.tools[name]
+	_, registeredNow := ns.items["tool:"+name]
 	ns.recMu.Unlock()
 	if registeredNow {
 		return nil
@@ -190,9 +194,12 @@ func (ns *namespace) warm(ctx context.Context) {
 	ns.reconcile()
 }
 
-// reconcile makes the server's tools match the cached tools of the healthy
-// members. Only differences are applied, so a steady state sends no
-// list-changed notifications.
+// reconcile makes the server's tools, prompts, resources and resource
+// templates match the cached lists of the healthy members. Only
+// differences are applied, so a steady state sends no list-changed
+// notifications. Tools and prompts are renamed "<server>__<name>";
+// resources and templates keep their URIs, and on a clash the member whose
+// name sorts first wins.
 func (ns *namespace) reconcile() {
 	ns.recMu.Lock()
 	defer ns.recMu.Unlock()
@@ -202,55 +209,137 @@ func (ns *namespace) reconcile() {
 
 	_, members := ns.config()
 	type want struct {
-		tool        *mcp.Tool
+		kind, name  string
 		serverID    int64
-		origName    string
 		fingerprint string
+		add         func() error
 	}
 	desired := map[string]want{}
+	put := func(w want, v any) {
+		k := w.kind + ":" + w.name
+		if _, taken := desired[k]; taken {
+			ns.g.log.Info("skipping duplicate upstream "+w.kind, "name", w.name)
+			return
+		}
+		fp, err := json.Marshal(v)
+		if err != nil {
+			ns.g.log.Warn("skipping upstream "+w.kind, "name", w.name, "err", err)
+			return
+		}
+		w.fingerprint = string(fp)
+		desired[k] = w
+	}
 	for _, m := range members {
 		tools, ok := ns.g.pool.CachedTools(m.id)
 		if !ok {
 			continue
 		}
 		for _, t := range tools {
-			exposed := *t // copy: the pool's tools are shared
+			exposed := *t // copy: the pool's values are shared
 			exposed.Name = m.name + ToolSeparator + t.Name
-			fp, err := json.Marshal(&exposed)
-			if err != nil {
-				ns.g.log.Warn("skipping tool", "tool", exposed.Name, "err", err)
-				continue
-			}
-			desired[exposed.Name] = want{&exposed, m.id, t.Name, string(fp)}
+			h := ns.callHandler(m.id, t.Name)
+			put(want{kind: "tool", name: exposed.Name, serverID: m.id,
+				add: func() error { return addTool(ns.server, &exposed, h) }}, &exposed)
+		}
+		cat, _ := ns.g.pool.CachedCatalog(m.id)
+		for _, pr := range cat.Prompts {
+			exposed := *pr
+			exposed.Name = m.name + ToolSeparator + pr.Name
+			h := ns.promptHandler(m.id, pr.Name)
+			put(want{kind: "prompt", name: exposed.Name, serverID: m.id,
+				add: func() error { return safely(func() { ns.server.AddPrompt(&exposed, h) }) }}, &exposed)
+		}
+		for _, r := range cat.Resources {
+			exposed := *r
+			h := ns.resourceHandler(m.id)
+			put(want{kind: "resource", name: exposed.URI, serverID: m.id,
+				add: func() error { return safely(func() { ns.server.AddResource(&exposed, h) }) }}, &exposed)
+		}
+		for _, tpl := range cat.Templates {
+			exposed := *tpl
+			h := ns.resourceHandler(m.id)
+			put(want{kind: "template", name: exposed.URITemplate, serverID: m.id,
+				add: func() error { return safely(func() { ns.server.AddResourceTemplate(&exposed, h) }) }}, &exposed)
 		}
 	}
 
-	var stale []string
-	for name := range ns.tools {
-		if _, ok := desired[name]; !ok {
-			stale = append(stale, name)
+	remove := func(key string) {
+		kind, name, _ := strings.Cut(key, ":")
+		switch kind {
+		case "tool":
+			ns.server.RemoveTools(name)
+		case "prompt":
+			ns.server.RemovePrompts(name)
+		case "resource":
+			ns.server.RemoveResources(name)
+		case "template":
+			ns.server.RemoveResourceTemplates(name)
+		}
+		delete(ns.items, key)
+	}
+	for key := range ns.items {
+		if _, ok := desired[key]; !ok {
+			remove(key)
 		}
 	}
-	if len(stale) > 0 {
-		ns.server.RemoveTools(stale...)
-		for _, name := range stale {
-			delete(ns.tools, name)
-		}
-	}
-	for name, w := range desired {
-		if cur, ok := ns.tools[name]; ok && cur.fingerprint == w.fingerprint && cur.serverID == w.serverID {
+	for key, w := range desired {
+		if cur, ok := ns.items[key]; ok && cur.fingerprint == w.fingerprint && cur.serverID == w.serverID {
 			continue
 		}
-		if err := addTool(ns.server, w.tool, ns.callHandler(w.serverID, w.origName)); err != nil {
-			ns.g.log.Warn("skipping invalid upstream tool", "tool", name, "err", err)
-			if _, ok := ns.tools[name]; ok {
-				ns.server.RemoveTools(name)
-				delete(ns.tools, name)
+		if err := w.add(); err != nil {
+			ns.g.log.Warn("skipping invalid upstream "+w.kind, "name", w.name, "err", err)
+			if _, ok := ns.items[key]; ok {
+				remove(key)
 			}
 			continue
 		}
-		ns.tools[name] = registered{serverID: w.serverID, fingerprint: w.fingerprint}
+		ns.items[key] = registered{serverID: w.serverID, fingerprint: w.fingerprint}
 	}
+}
+
+// safely turns an SDK panic on malformed upstream data into an error.
+func safely(f func()) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%v", r)
+		}
+	}()
+	f()
+	return nil
+}
+
+// promptHandler forwards prompts/get to the upstream prompt.
+func (ns *namespace) promptHandler(serverID int64, name string) mcp.PromptHandler {
+	return func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		res, err := ns.g.pool.GetPrompt(ctx, serverID, &mcp.GetPromptParams{Name: name, Arguments: req.Params.Arguments})
+		return res, upstreamError(ctx, err)
+	}
+}
+
+// resourceHandler forwards resources/read, for a resource or a template,
+// to the server that listed it.
+func (ns *namespace) resourceHandler(serverID int64) mcp.ResourceHandler {
+	return func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		res, err := ns.g.pool.ReadResource(ctx, serverID, &mcp.ReadResourceParams{URI: req.Params.URI})
+		return res, upstreamError(ctx, err)
+	}
+}
+
+// upstreamError turns a forwarding error into what the client gets: the
+// upstream's own JSON-RPC error (code and redacted message), or an internal
+// error saying the upstream is unavailable.
+func upstreamError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var rpcErr *jsonrpc.Error
+	if !unreachable(err) && errors.As(err, &rpcErr) {
+		return &jsonrpc.Error{Code: rpcErr.Code, Message: upstream.RedactURLs(rpcErr.Message)}
+	}
+	return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "upstream server unavailable: " + upstream.RedactURLs(err.Error())}
 }
 
 // addTool registers a tool, turning the SDK's panics on malformed schemas
