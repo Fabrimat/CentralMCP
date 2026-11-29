@@ -246,6 +246,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// always needs a key.
 	if len(r.Header.Values("Authorization")) == 0 && slug == "" {
 		id, ok, err := g.identityNamespace(r)
+		if errors.Is(err, errForbidden) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			g.log.Error("namespace identity lookup failed", "err", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)

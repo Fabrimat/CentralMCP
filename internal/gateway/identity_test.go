@@ -3,9 +3,11 @@ package gateway
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -39,7 +41,7 @@ func (e *env) tailnetServer(who *fakeWhoIs) *httptest.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/n/{slug}/mcp", e.gw)
 	mux.Handle("/mcp", e.gw)
-	srv := httptest.NewServer(TailnetOnly(mux, who.lookup))
+	srv := httptest.NewServer(TailnetOnly(mux, who.lookup, func() []string { return []string{"centralmcp", "gw.example.ts.net", "100.64.0.1", "127.0.0.1"} }))
 	e.t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
 	return srv
 }
@@ -204,5 +206,69 @@ func TestRemovingTheMappingDeniesAtOnce(t *testing.T) {
 	}
 	if code := sendList(t, srv.URL+"/mcp", "", sid); code != http.StatusUnauthorized {
 		t.Errorf("after removing the mapping: %d, want 401", code)
+	}
+}
+
+func TestTailnetIdentityRefusesBrowsersAndForeignHosts(t *testing.T) {
+	alpha := newFakeUpstream(t, "")
+	e := newEnv(t)
+	e.addServer("alpha", alpha)
+	e.addNamespace("a", "alpha")
+	e.mapIdentity("a", "alice@example.com")
+	e.reload()
+	who := &fakeWhoIs{login: "alice@example.com"}
+	srv := e.tailnetServer(who)
+
+	// The SDK has its own host check for loopback connections, which these
+	// test servers are, so "refused by the gateway" is told apart by the body.
+	send := func(host string, hdr map[string]string) int {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if host != "" {
+			req.Host = host
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusForbidden && strings.TrimSpace(string(body)) != "forbidden" {
+			return http.StatusOK // refused by the SDK, not by the identity check
+		}
+		return resp.StatusCode
+	}
+	good := "gw.example.ts.net"
+	if code := send(good, nil); code == http.StatusUnauthorized || code == http.StatusForbidden {
+		t.Errorf("plain request with a known host: %d, want served", code)
+	}
+	if code := send("gw.example.ts.net:443", nil); code == http.StatusForbidden {
+		t.Errorf("host with a port: %d", code)
+	}
+	if code := send("100.64.0.1", map[string]string{"Origin": "http://100.64.0.1", "Sec-Fetch-Site": "same-origin"}); code == http.StatusForbidden {
+		t.Errorf("same-origin browser request: %d", code)
+	}
+	for name, c := range map[string]struct {
+		host string
+		hdr  map[string]string
+	}{
+		"foreign origin":   {good, map[string]string{"Origin": "https://evil.example"}},
+		"null origin":      {good, map[string]string{"Origin": "null"}},
+		"cross-site fetch": {good, map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		"same-site fetch":  {good, map[string]string{"Sec-Fetch-Site": "same-site"}},
+		"rebound host":     {"evil.example", nil},
+		"internal ip":      {"10.0.0.5", nil},
+	} {
+		if code := send(c.host, c.hdr); code != http.StatusForbidden {
+			t.Errorf("%s: %d, want 403", name, code)
+		}
+	}
+	// A key is not subject to these checks.
+	if code := send("evil.example", map[string]string{"Authorization": "Bearer " + e.keys["a"], "Origin": "https://evil.example"}); code == http.StatusForbidden {
+		t.Errorf("keyed request refused: %d", code)
 	}
 }
