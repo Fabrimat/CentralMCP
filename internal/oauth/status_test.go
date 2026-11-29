@@ -299,3 +299,39 @@ func TestSanitizerKeepsScopesAndDetailCodes(t *testing.T) {
 		t.Fatalf("status %+v", st)
 	}
 }
+
+func TestRedactionFailsClosed(t *testing.T) {
+	hex40 := strings.Repeat("a1b2c3d4e5", 4)
+	upper32 := strings.Repeat("ABCDEFGH", 4)
+	digits30 := strings.Repeat("1234567890", 3)
+	lower30 := strings.Repeat("qwertyuiop", 3)
+	jwt := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r"
+	for _, secret := range []string{hex40, upper32, digits30, lower30, jwt} {
+		got := sanitizeText("denied "+secret+" end", 200)
+		if strings.Contains(got, secret[:12]) || !strings.Contains(got, "[redacted]") {
+			t.Errorf("not redacted: %q -> %q", secret, got)
+		}
+	}
+	// A token in the path or query of a URL is redacted with the URL.
+	if got := sanitizeText("see https://x.example/cb?code="+hex40, 200); strings.Contains(got, hex40) {
+		t.Errorf("token in a URL kept: %q", got)
+	}
+	for _, ok := range []string{"refresh_token_expired", "invalid_grant", "refresh_token_expired_for_this_grant",
+		"https://api.example.test/auth/read_the_whole_account_data", "some-kebab-case-words-here-ok"} {
+		if got := sanitizeText(ok, 200); got != ok {
+			t.Errorf("%q became %q", ok, got)
+		}
+	}
+}
+
+func TestScopeIsFilteredPerItem(t *testing.T) {
+	jwt := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r"
+	got := sanitizeScope("read write https://api.example.test/auth/full_access "+jwt+" offline_access", 500)
+	want := "read write https://api.example.test/auth/full_access [redacted] offline_access"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := sanitizeScope(strings.Repeat("a1b2c3d4e5", 4), 500); got != "[redacted]" {
+		t.Fatalf("hex item: %q", got)
+	}
+}

@@ -87,6 +87,9 @@ type tokenRequest struct {
 	// startedAt is when the caller began to wait for the server's lock: a
 	// refresh that finished after it is shared instead of repeated.
 	startedAt time.Time
+	// parked is set by token when this call's refresh ended the grant (a
+	// terminal code or the third strike).
+	parked bool
 	// keepAlive: the background refresher; refreshes only when due.
 	keepAlive bool
 }
@@ -95,10 +98,25 @@ type tokenRequest struct {
 // server; concurrent callers wait for it and share its result, success or
 // failure.
 func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (string, error) {
-	return m.token(ctx, sv, tokenRequest{force: force, startedAt: time.Now()})
+	rq := tokenRequest{force: force, startedAt: time.Now()}
+	tok, err := m.token(ctx, sv, &rq)
+	return tok, err
 }
 
-func (m *Manager) token(ctx context.Context, sv *store.Server, rq tokenRequest) (string, error) {
+// announceParked restarts the server's session when the background
+// refresher just ended its grant, so the pool's health moves to needs_auth
+// now (the restart asks for a token, which answers needs_auth from the
+// stored status without a request) instead of when the access token
+// expires. A refresh made for the pool's own call needs no announcement:
+// the error already parks the server. It runs outside the server's lock and
+// on its own goroutine.
+func (m *Manager) announceParked(sv *store.Server, rq *tokenRequest) {
+	if rq.parked && rq.keepAlive {
+		go m.changed(sv.ID)
+	}
+}
+
+func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest) (string, error) {
 	l := m.lock(sv.ID)
 	l.Lock()
 	defer l.Unlock()
@@ -179,7 +197,7 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq tokenRequest) 
 	oldRefresh := s.creds.RefreshToken
 	tok, err := m.refresh(ctx, &s.ctx, oldRefresh)
 	if err != nil {
-		return "", m.refreshFailed(ctx, sv, s, err)
+		return "", m.refreshFailed(ctx, sv, s, err, rq)
 	}
 	refresh := tok.RefreshToken
 	if refresh == "" {
@@ -222,7 +240,7 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq tokenRequest) 
 // callers. The counter of consecutive failures counts failures of the same
 // kind: a different code (a 503 between two 401s, say) starts it again at
 // one.
-func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *session, err error) error {
+func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *session, err error, rq *tokenRequest) error {
 	f := classify(err)
 	var de *detailError
 	if errors.As(err, &de) && len(de.fields) > 0 {
@@ -245,9 +263,11 @@ func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *sessio
 	var out error
 	switch {
 	case f.immediate:
+		rq.parked = true
 		m.log.Warn("oauth refresh rejected", "server", sv.Name, "code", f.code, "err", oauthErrorText(err))
 		out = fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, oauthErrorText(err))
 	case f.soft && n >= strikes:
+		rq.parked = true
 		m.log.Warn("oauth refresh refused repeatedly", "server", sv.Name, "code", f.code, "failures", n)
 		out = fmt.Errorf("%w: the provider refused the refresh %d times: reconnect", upstream.ErrNeedsAuth, n)
 	default:
@@ -345,7 +365,6 @@ func (e *detailError) Unwrap() error { return e.RetrieveError }
 func (e *detailError) Error() string { return e.RetrieveError.Error() }
 
 var (
-	longRun  = regexp.MustCompile(`[A-Za-z0-9_\-.~+/=]{24,}`)
 	codeLike = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,60}$`)
 )
 
@@ -354,31 +373,85 @@ var (
 // result is cut to n runes. A scope is not run through the token filter
 // (it is data the admin wants to see, and URL-shaped scopes exist).
 func sanitizeText(s string, n int) string {
-	s = cleanText(s, n)
-	return longRun.ReplaceAllStringFunc(s, func(run string) string {
-		if looksLikeToken(run) {
-			return "[redacted]"
+	return redactTokens(cleanText(s, n))
+}
+
+var (
+	urlRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]*`)
+	runRe = regexp.MustCompile(`[A-Za-z0-9._~+/=-]{20,}`)
+)
+
+// redactTokens fails closed: every unbroken run of 20 or more characters of
+// [A-Za-z0-9._~+/=-] is replaced, unless it is a URL with a scheme or a
+// snake_case or kebab-case word whose segments are short. Long hex strings,
+// single-case runs, digests and JWTs are therefore redacted too.
+func redactTokens(s string) string {
+	var b strings.Builder
+	last := 0
+	for _, loc := range urlRe.FindAllStringIndex(s, -1) {
+		b.WriteString(redactRuns(s[last:loc[0]]))
+		if urlOK(s[loc[0]:loc[1]]) {
+			b.WriteString(s[loc[0]:loc[1]])
+		} else {
+			b.WriteString("[redacted]")
 		}
-		return run
+		last = loc[1]
+	}
+	b.WriteString(redactRuns(s[last:]))
+	return b.String()
+}
+
+func redactRuns(s string) string {
+	return runRe.ReplaceAllStringFunc(s, func(run string) string {
+		if wordsOK(run) {
+			return run
+		}
+		return "[redacted]"
 	})
 }
 
-// looksLikeToken: a long unbroken run that mixes letters and digits, or
-// upper and lower case. Words, snake_case codes and URLs (lower case,
-// digits only by chance) survive; opaque tokens, JWTs and digests do not.
-func looksLikeToken(run string) bool {
-	var lower, upper, digit bool
-	for _, r := range run {
-		switch {
-		case r >= 'a' && r <= 'z':
-			lower = true
-		case r >= 'A' && r <= 'Z':
-			upper = true
-		case r >= '0' && r <= '9':
-			digit = true
+// wordsOK: snake_case, kebab-case or dotted words, every segment at most 15
+// letters and digits.
+func wordsOK(run string) bool {
+	for _, seg := range strings.FieldsFunc(run, func(r rune) bool { return r == '_' || r == '-' || r == '.' }) {
+		if len(seg) > 15 {
+			return false
+		}
+		for _, r := range seg {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+				return false
+			}
 		}
 	}
-	return (digit && (lower || upper)) || (upper && lower)
+	return true
+}
+
+// urlOK accepts a URL whose pieces (split at / ? & = # @ :) are each short
+// or word-like, so a token riding in a path or query is still redacted.
+func urlOK(u string) bool {
+	for _, piece := range strings.FieldsFunc(u, func(r rune) bool { return strings.ContainsRune("/?&=#@:", r) }) {
+		if len(piece) >= 20 && !wordsOK(piece) {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeScope filters a scope string item by item (whitespace separated):
+// short items and URL-shaped or word-like ones stay, credential-shaped ones
+// are redacted.
+func sanitizeScope(s string, n int) string {
+	items := strings.Fields(cleanText(s, 4*n))
+	for i, it := range items {
+		switch {
+		case len(it) < 20:
+		case urlRe.MatchString(it) && urlRe.FindString(it) == it && urlOK(it):
+		case wordsOK(it):
+		default:
+			items[i] = "[redacted]"
+		}
+	}
+	return cleanText(strings.Join(items, " "), n)
 }
 
 // cleanText turns control characters into spaces and cuts to n runes.
@@ -471,7 +544,7 @@ func tokenFacts(tok *oauth2.Token) (expiresIn int64, scope string) {
 		expiresIn = int64(time.Until(tok.Expiry).Round(time.Second) / time.Second)
 	}
 	if v, ok := tok.Extra("scope").(string); ok {
-		scope = cleanText(v, 500)
+		scope = sanitizeScope(v, 500)
 	}
 	return expiresIn, scope
 }

@@ -145,7 +145,9 @@ func (m *Manager) keepAliveTick(ctx context.Context) {
 		}
 		// Errors are logged by the refresh itself; not-connected and
 		// needs-auth outcomes need no action here.
-		_, _ = m.token(ctx, sv, tokenRequest{keepAlive: true, startedAt: time.Now()})
+		rq := tokenRequest{keepAlive: true, startedAt: time.Now()}
+		_, _ = m.token(ctx, sv, &rq)
+		m.announceParked(sv, &rq)
 	}
 }
 

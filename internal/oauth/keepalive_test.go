@@ -127,3 +127,38 @@ func TestKeepAliveLeavesARejectedGrantAlone(t *testing.T) {
 		t.Fatalf("%d refreshes after Token on a rejected grant, want 1", n)
 	}
 }
+
+// When the refresher is told the grant is gone, the pool's health moves to
+// needs_auth at once, with an outage event, and no further token request
+// goes out.
+func TestKeepAliveRejectionParksThePoolAtOnce(t *testing.T) {
+	e := keepAliveEnv(t, 2)
+	// A pool that connects eagerly, like the default one: the restart the
+	// refresher asks for must end in needs_auth.
+	pool := upstream.New(upstream.Options{Logger: quiet(), Tokens: e.mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
+	defer pool.Close()
+	e.mgr.SetOnChange(pool.Restart)
+	servers, _ := e.st.ListServers(context.Background())
+	pool.Sync(servers)
+	health := func() upstream.State { h, _ := pool.Health(e.sv.ID); return h.State }
+	waitFor(t, "ok", 5*time.Second, func() bool { return health() == upstream.StateOK })
+	e.as.rejectRefresh.Store(true)
+	before := e.as.refreshCalls.Load()
+	e.mgr.StartKeepAlive()
+	defer e.mgr.Close()
+	// The access token lives 2 s; the refresher acts at about 1.6 s.
+	waitFor(t, "needs_auth", 5*time.Second, func() bool { return health() == upstream.StateNeedsAuth })
+	time.Sleep(500 * time.Millisecond)
+	if n := e.as.refreshCalls.Load() - before; n != 1 {
+		t.Fatalf("%d token requests, want only the terminal one", n)
+	}
+	found := false
+	for _, ev := range pool.Events(0) {
+		if ev.ServerID == e.sv.ID && ev.Kind == upstream.EventState && ev.To == upstream.StateNeedsAuth {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no needs_auth event: %+v", pool.Events(0))
+	}
+}
