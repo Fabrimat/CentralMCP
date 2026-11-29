@@ -536,7 +536,7 @@ func TestThrottleIsPerClientAndAtomic(t *testing.T) {
 	var granted atomic.Int32
 	for range 50 {
 		wg.Go(func() {
-			if ok, _ := th.acquire("10.0.0.1"); ok {
+			if th.acquire("10.0.0.1") {
 				granted.Add(1)
 			}
 		})
@@ -545,19 +545,28 @@ func TestThrottleIsPerClientAndAtomic(t *testing.T) {
 	if n := granted.Load(); n != 10 {
 		t.Fatalf("granted %d concurrent attempts, want 10", n)
 	}
-	if ok, _ := th.acquire("10.0.0.2"); !ok {
+	if !th.acquire("10.0.0.2") {
 		t.Fatal("another client is locked out by the first one")
 	}
-	// Failures from many other addresses only add delay for a known one.
-	tracked := newLoginThrottle(time.Now)
-	tracked.acquire("192.0.2.9") // the admin's address is already known
-	tracked.maxTrack = 1
-	tracked.slowAfter = 5
-	for i := range 200 {
-		tracked.acquire(fmt.Sprintf("198.51.100.%d", i))
+
+	// Guessing from many addresses hits the global cap...
+	flood := newLoginThrottle(time.Now)
+	flood.succeeded("192.0.2.9") // the admin logged in from here before
+	refused := 0
+	for i := range 500 {
+		if !flood.acquire(fmt.Sprintf("198.51.100.%d", i)) {
+			refused++
+		}
 	}
-	if ok, delay := tracked.acquire("192.0.2.9"); !ok || delay == 0 {
-		t.Fatalf("tracked client: ok=%v delay=%v, want allowed with delay", ok, delay)
+	if refused != 400 {
+		t.Fatalf("refused %d of 500 attempts from many addresses, want 400", refused)
+	}
+	// ...which a recently successful address is exempt from.
+	if !flood.acquire("192.0.2.9") {
+		t.Fatal("trusted address locked out by a flood from elsewhere")
+	}
+	if len(flood.clients) > flood.global+1 {
+		t.Fatalf("tracking %d addresses", len(flood.clients))
 	}
 
 	e := newEnv(t)

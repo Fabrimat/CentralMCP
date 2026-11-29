@@ -150,30 +150,34 @@ func clearCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// loginThrottle limits login attempts per client address. A client over
-// its limit only locks itself out, until the window ends. Failures from
-// other addresses never refuse a login: past a global count they only add
-// delay. When too many addresses are tracked, new ones share one overflow
-// bucket, which keeps memory bounded.
+// loginThrottle limits login attempts:
+//   - every address gets at most perClient attempts per window, so a client
+//     over its limit only locks itself out until the window ends;
+//   - addresses that never logged in successfully also share a hard global
+//     cap per window, which bounds guessing from many addresses;
+//   - addresses that logged in successfully recently are exempt from the
+//     global cap, so a flood from elsewhere cannot lock the admin out.
+//
+// Memory is bounded: the global cap bounds the addresses tracked per window,
+// and at most maxTrusted addresses are remembered as trusted.
 type loginThrottle struct {
 	perClient  int
-	slowAfter  int // global attempts per window before extra delay
-	extraDelay time.Duration
+	global     int
 	window     time.Duration
-	maxTrack   int
+	trustFor   time.Duration
+	maxTrusted int
 	now        func() time.Time
 
 	mu      sync.Mutex
 	start   time.Time
-	total   int
+	total   int // attempts from untrusted addresses in this window
 	clients map[string]int
+	trusted map[string]time.Time // address -> trusted until
 }
 
-const overflowBucket = "\x00overflow"
-
 func newLoginThrottle(now func() time.Time) *loginThrottle {
-	return &loginThrottle{perClient: 10, slowAfter: 50, extraDelay: 2 * time.Second, window: time.Minute,
-		maxTrack: 4096, now: now, clients: map[string]int{}}
+	return &loginThrottle{perClient: 10, global: 100, window: time.Minute, trustFor: 30 * 24 * time.Hour,
+		maxTrusted: 64, now: now, clients: map[string]int{}, trusted: map[string]time.Time{}}
 }
 
 func (t *loginThrottle) rollLocked() {
@@ -183,43 +187,57 @@ func (t *loginThrottle) rollLocked() {
 	}
 }
 
-func (t *loginThrottle) bucketLocked(client string) string {
-	if _, tracked := t.clients[client]; !tracked && len(t.clients) >= t.maxTrack {
-		return overflowBucket
+func (t *loginThrottle) trustedLocked(client string) bool {
+	until, ok := t.trusted[client]
+	if ok && t.now().After(until) {
+		delete(t.trusted, client)
+		return false
 	}
-	return client
+	return ok
 }
 
 // acquire counts an attempt for client, in the same step as the limit
-// check, and reports whether it may go ahead and how long to wait first.
-func (t *loginThrottle) acquire(client string) (ok bool, delay time.Duration) {
+// checks, and reports whether it may go ahead.
+func (t *loginThrottle) acquire(client string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rollLocked()
-	b := t.bucketLocked(client)
-	if t.clients[b] >= t.perClient {
-		return false, 0
+	if t.clients[client] >= t.perClient {
+		return false
 	}
-	t.clients[b]++
-	t.total++
-	if t.total > t.slowAfter {
-		delay = t.extraDelay
+	trusted := t.trustedLocked(client)
+	if !trusted {
+		if t.total >= t.global {
+			return false
+		}
+		t.total++
 	}
-	return true, delay
+	t.clients[client]++
+	return true
 }
 
-// release gives back the attempt of a successful login.
-func (t *loginThrottle) release(client string) {
+// succeeded gives back the attempt of a successful login and trusts the
+// address from now on.
+func (t *loginThrottle) succeeded(client string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	b := client
-	if _, tracked := t.clients[client]; !tracked {
-		b = overflowBucket
+	if t.clients[client] > 0 {
+		t.clients[client]--
+		if !t.trustedLocked(client) && t.total > 0 {
+			t.total--
+		}
 	}
-	if t.clients[b] > 0 {
-		t.clients[b]--
-		t.total--
+	if _, ok := t.trusted[client]; !ok && len(t.trusted) >= t.maxTrusted {
+		// Forget the address trusted for the shortest remaining time.
+		var oldest string
+		for addr, until := range t.trusted {
+			if oldest == "" || until.Before(t.trusted[oldest]) {
+				oldest = addr
+			}
+		}
+		delete(t.trusted, oldest)
 	}
+	t.trusted[client] = t.now().Add(t.trustFor)
 }
 
 // passwordMatches compares in constant time, whatever the lengths.
