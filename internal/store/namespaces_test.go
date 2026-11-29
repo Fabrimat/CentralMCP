@@ -175,3 +175,35 @@ func TestNamespaceServers(t *testing.T) {
 		t.Fatalf("%d mappings left after namespace delete", n)
 	}
 }
+
+func TestNamespaceKeepUnavailableTools(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	on := &Namespace{Slug: "on", Name: "On", KeepUnavailableTools: true}
+	off := &Namespace{Slug: "off", Name: "Off"}
+	for _, ns := range []*Namespace{on, off} {
+		if err := s.CreateNamespace(ctx, ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []*Namespace{on, off} {
+		got, err := s.GetNamespace(ctx, want.ID)
+		if err != nil || got.KeepUnavailableTools != want.KeepUnavailableTools {
+			t.Fatalf("GetNamespace(%s) = %+v, %v", want.Slug, got, err)
+		}
+	}
+	off.KeepUnavailableTools = true
+	if err := s.UpdateNamespace(ctx, off); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := s.ListNamespaces(ctx)
+	for _, ns := range list {
+		if !ns.KeepUnavailableTools {
+			t.Fatalf("%s: keep = false after update", ns.Slug)
+		}
+	}
+	got, _ := s.GetNamespaceBySlug(ctx, "off")
+	if !got.KeepUnavailableTools {
+		t.Fatal("GetNamespaceBySlug lost the flag")
+	}
+}

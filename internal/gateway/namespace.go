@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -19,8 +20,10 @@ import (
 const ToolSeparator = "__"
 
 type member struct {
-	id   int64
-	name string
+	id      int64
+	name    string
+	url     string
+	enabled bool
 }
 
 // registered is a tool currently exposed on the namespace server.
@@ -44,6 +47,7 @@ type namespace struct {
 	cfgMu   sync.Mutex
 	slug    string
 	members []member
+	keep    bool // keep listing the tools of unavailable members
 
 	recMu sync.Mutex            // serialises reconcile; guards items and owners
 	items map[string]registered // "kind:name" -> registered
@@ -85,16 +89,16 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 	return ns
 }
 
-func (ns *namespace) setConfig(slug string, members []member) {
+func (ns *namespace) setConfig(slug string, members []member, keep bool) {
 	ns.cfgMu.Lock()
-	ns.slug, ns.members = slug, members
+	ns.slug, ns.members, ns.keep = slug, members, keep
 	ns.cfgMu.Unlock()
 }
 
-func (ns *namespace) config() (string, []member) {
+func (ns *namespace) config() (string, []member, bool) {
 	ns.cfgMu.Lock()
 	defer ns.cfgMu.Unlock()
-	return ns.slug, ns.members
+	return ns.slug, ns.members, ns.keep
 }
 
 func (ns *namespace) markDirty() {
@@ -170,7 +174,7 @@ func (ns *namespace) unavailableTool(req mcp.Request) *mcp.CallToolResult {
 	if !ok {
 		return nil
 	}
-	_, members := ns.config()
+	_, members, _ := ns.config()
 	for _, m := range members {
 		if m.name != serverName {
 			continue
@@ -193,7 +197,7 @@ func (ns *namespace) unavailableTool(req mcp.Request) *mcp.CallToolResult {
 }
 
 func (ns *namespace) warm(ctx context.Context) {
-	_, members := ns.config()
+	_, members, _ := ns.config()
 	ctx, cancel := context.WithTimeout(ctx, ns.g.opts.ListTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -221,7 +225,7 @@ func (ns *namespace) reconcile() {
 		return
 	}
 
-	_, members := ns.config()
+	_, members, keep := ns.config()
 	type want struct {
 		kind, name  string
 		serverID    int64
@@ -245,8 +249,10 @@ func (ns *namespace) reconcile() {
 	}
 	for _, m := range members {
 		tools, ok := ns.g.pool.CachedTools(m.id)
-		if !ok {
-			continue
+		if !ok && keep && m.enabled {
+			// Not healthy: keep offering what it last listed, so clients
+			// do not silently lose tools. The handler says why a call fails.
+			tools, ok = ns.g.cats.tools(m.id, m.url)
 		}
 		for _, t := range tools {
 			exposed := *t // copy: the pool's values are shared
@@ -394,6 +400,15 @@ func addTool(s *mcp.Server, t *mcp.Tool, h mcp.ToolHandler) (err error) {
 // callHandler forwards a call to the upstream tool, without retrying.
 func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		// A tool kept from the last-known-good list of a server that is
+		// having an outage: say so, without calling the pool. A healthy or
+		// not yet connected server gets the call as usual, so the same
+		// registration serves both and flapping causes no list changes.
+		if _, _, keep := ns.config(); keep {
+			if h, ok := ns.g.pool.Health(serverID); ok && inOutage(h.State) {
+				return outageResult(h), nil
+			}
+		}
 		params := &mcp.CallToolParams{Name: toolName}
 		if len(req.Params.Arguments) > 0 {
 			params.Arguments = json.RawMessage(req.Params.Arguments)
@@ -434,4 +449,26 @@ func unreachable(err error) bool {
 		}
 	}
 	return false
+}
+
+func inOutage(s upstream.State) bool {
+	return s == upstream.StateDegraded || s == upstream.StateDown || s == upstream.StateNeedsAuth
+}
+
+// outageResult is the tool error for a call to a server in an outage. The
+// error text is already redacted by the pool.
+func outageResult(h upstream.Health) *mcp.CallToolResult {
+	since := h.DownSince
+	if since.IsZero() {
+		since = h.Since
+	}
+	text := fmt.Sprintf("upstream server %s is %s since %s", h.Name, h.State, since.UTC().Format(time.RFC3339))
+	if h.LastError != "" {
+		msg := upstream.RedactURLs(h.LastError)
+		if r := []rune(msg); len(r) > 300 {
+			msg = string(r[:300]) + "..."
+		}
+		text += ": " + msg
+	}
+	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
