@@ -335,3 +335,26 @@ func TestScopeIsFilteredPerItem(t *testing.T) {
 		t.Fatalf("hex item: %q", got)
 	}
 }
+
+func TestRedactionOfSegmentedCredentials(t *testing.T) {
+	for _, secret := range []string{"ab12cd34-ef56gh78-ij90kl12", "Ab_Cd_Ef_Gh_Ij_Kl_Mn", "ab12cd34.ef56gh78.ij90kl12"} {
+		if got := sanitizeText("x "+secret+" y", 200); strings.Contains(got, secret) || !strings.Contains(got, "[redacted]") {
+			t.Errorf("%q -> %q", secret, got)
+		}
+	}
+	for _, s := range []string{"see https://x.example/cb?code=abc123def", "https://x.example/cb#state=abc123def"} {
+		if got := sanitizeText(s, 200); strings.Contains(got, "abc123def") {
+			t.Errorf("%q -> %q", s, got)
+		}
+	}
+	for _, ok := range []string{"refresh_token_expired", "invalid_grant", "token_expired_2024", "https://x.example/cb?state=plain&x=1"} {
+		if got := sanitizeText(ok, 200); got != ok {
+			t.Errorf("%q became %q", ok, got)
+		}
+	}
+	// URLs in provider detail are reduced before they are logged or stored.
+	_, detail, _ := describeBody([]byte(`{"detail":"see https://p.example/path?code=abc123def"}`))
+	if strings.Contains(detail, "abc123def") || strings.Contains(detail, "/path") {
+		t.Errorf("detail %q", detail)
+	}
+}
