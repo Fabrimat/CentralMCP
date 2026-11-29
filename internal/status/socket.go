@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -30,7 +31,9 @@ type Server struct {
 func Handler(s Sources) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		// Shorter than the client's timeout, so a slow database is a
+		// database finding and not an unreachable gateway.
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(Build(ctx, s))
@@ -46,9 +49,15 @@ func Listen(path string, s Sources) (*Server, error) {
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("control socket: %s exists and is not a socket", path)
 		}
-		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		c, err := net.DialTimeout("unix", path, time.Second)
+		if err == nil {
 			_ = c.Close()
 			return nil, fmt.Errorf("control socket: %s is in use", path)
+		}
+		// Only a refused connection (or a vanished file) proves the socket
+		// is stale; any other failure leaves it alone.
+		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, syscall.ENOENT) {
+			return nil, fmt.Errorf("control socket: cannot tell whether %s is stale: %w", path, err)
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, fmt.Errorf("control socket: removing stale socket: %w", err)
@@ -75,12 +84,11 @@ func Listen(path string, s Sources) (*Server, error) {
 func (c *Server) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	// Closing the listener unlinks the socket; the path is not removed again
+	// here, as it may by now belong to another process.
 	err := c.srv.Shutdown(ctx)
 	if err != nil {
 		err = c.srv.Close()
-	}
-	if rerr := os.Remove(c.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && err == nil {
-		err = rerr
 	}
 	return err
 }

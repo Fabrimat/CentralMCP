@@ -2,7 +2,7 @@ package status
 
 import (
 	"fmt"
-	"strings"
+	"regexp"
 	"time"
 )
 
@@ -64,31 +64,25 @@ func okReason(sv ServerInfo) string {
 func serverFindings(sv ServerInfo, now time.Time) []Finding {
 	var fs []Finding
 	add := func(level, reason string) { fs = append(fs, Finding{level, sv.Name, reason}) }
-	withErr := func(s string) string {
-		if sv.LastError != "" {
-			return s + ": " + oneLine(sv.LastError)
-		}
-		return s
-	}
 	switch sv.State {
 	case "down":
-		add(LevelFail, withErr(downFor("down", sv, now)))
+		add(LevelFail, downFor("down", sv, now))
 	case "needs_auth":
-		add(LevelFail, withErr(downFor("needs authorization", sv, now)))
+		add(LevelFail, downFor("needs authorization", sv, now))
 	case "degraded":
 		since, ok := parse(sv.DownSince)
 		if ok && now.Sub(since) > DegradedAfter {
-			add(LevelWarn, withErr(downFor("degraded", sv, now)))
+			add(LevelWarn, downFor("degraded", sv, now))
 		}
 	}
 	if o := sv.OAuth; o != nil {
 		switch {
 		case o.Terminal:
-			add(LevelFail, fmt.Sprintf("oauth grant ended (%s), authorize again", o.LastErrorCode))
+			add(LevelFail, fmt.Sprintf("oauth grant ended (%s), authorize again", safeCode(o.LastErrorCode)))
 		case o.ConsecutiveFailures >= FailStrikes:
-			add(LevelFail, fmt.Sprintf("oauth refresh failed %d times in a row (%s)", o.ConsecutiveFailures, o.LastErrorCode))
+			add(LevelFail, fmt.Sprintf("oauth refresh failed %d times in a row (%s)", o.ConsecutiveFailures, safeCode(o.LastErrorCode)))
 		case o.ConsecutiveFailures > 0:
-			add(LevelWarn, fmt.Sprintf("oauth refresh failed %d time(s) (%s)", o.ConsecutiveFailures, o.LastErrorCode))
+			add(LevelWarn, fmt.Sprintf("oauth refresh failed %d time(s) (%s)", o.ConsecutiveFailures, safeCode(o.LastErrorCode)))
 		}
 		switch exp, known := parse(o.Expiry); {
 		case o.Expiry == "unknown":
@@ -98,6 +92,16 @@ func serverFindings(sv ServerInfo, now time.Time) []Finding {
 		}
 	}
 	return fs
+}
+
+var codeRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+
+// safeCode keeps only a short code in a finding line.
+func safeCode(c string) string {
+	if codeRE.MatchString(c) {
+		return c
+	}
+	return "error"
 }
 
 func downFor(what string, sv ServerInfo, now time.Time) string {
@@ -117,11 +121,6 @@ func expiryText(exp, now time.Time) string {
 func parse(s string) (time.Time, bool) {
 	t, err := time.Parse(time.RFC3339, s)
 	return t, err == nil
-}
-
-// oneLine keeps a finding on one output line.
-func oneLine(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }
 
 // Failed reports whether any finding is a FAIL.

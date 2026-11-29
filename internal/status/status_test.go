@@ -93,8 +93,30 @@ func TestLastErrorIsTruncated(t *testing.T) {
 	src := fixture()
 	src.Pool = fakePool{1: {State: upstream.StateDown, LastError: strings.Repeat("e", 5000)}}
 	r := Build(context.Background(), src)
-	if n := len(r.Servers[0].LastError); n > maxErrorText+3 {
+	if n := len(r.Servers[0].UntrustedLastError); n > maxErrorText+3 {
 		t.Fatalf("last_error is %d bytes", n)
+	}
+}
+
+func TestLastErrorIsSanitized(t *testing.T) {
+	const tok = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	src := fixture()
+	src.Pool = fakePool{1: {State: upstream.StateDown, DownSince: time.Now().Add(-time.Hour),
+		LastError: "bad token " + tok + "\x1b[31m red\nINJECT\u2028x\u0085y"}}
+	r := Build(context.Background(), src)
+	raw, _ := json.Marshal(r)
+	for _, bad := range []string{tok, "\\u001b", "\\n", "\\u2028", "\\u0085"} {
+		if strings.Contains(string(raw), bad) {
+			t.Errorf("report still contains %q: %s", bad, raw)
+		}
+	}
+	if !strings.Contains(r.Servers[0].UntrustedLastError, "[redacted]") {
+		t.Errorf("not redacted: %q", r.Servers[0].UntrustedLastError)
+	}
+	for _, f := range Evaluate(r, time.Now()) {
+		if strings.Contains(f.Reason, "INJECT") || strings.Contains(f.Reason, "redacted") {
+			t.Errorf("upstream text in finding: %+v", f)
+		}
 	}
 }
 
@@ -241,7 +263,7 @@ func TestEvaluateRules(t *testing.T) {
 		{"idle", ServerInfo{State: "idle", Enabled: true}, "OK"},
 		{"disabled ignored", ServerInfo{State: "down", Enabled: false}, ""},
 		{"disabled state ignored", ServerInfo{State: "disabled", Enabled: true}, ""},
-		{"down", ServerInfo{State: "down", Enabled: true, DownSince: ago(time.Minute), LastError: "boom"}, "FAIL"},
+		{"down", ServerInfo{State: "down", Enabled: true, DownSince: ago(time.Minute), UntrustedLastError: "boom"}, "FAIL"},
 		{"needs_auth", ServerInfo{State: "needs_auth", Enabled: true}, "FAIL"},
 		{"degraded short", ServerInfo{State: "degraded", Enabled: true, DownSince: ago(5 * time.Minute)}, "OK"},
 		{"degraded long", ServerInfo{State: "degraded", Enabled: true, DownSince: ago(11 * time.Minute)}, "WARN"},

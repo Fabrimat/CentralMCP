@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Fabrimat/CentralMCP/internal/status"
@@ -40,10 +42,8 @@ func runHealth(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	inverted := fs.Bool("problem-exit-zero", false, "exit 0 when there is a problem (a FAIL or an unreachable gateway), 1 when all is healthy")
 	if err := fs.Parse(args); err != nil {
 		// A usage error is no verdict; the inverted mode never exits 2.
-		for _, a := range args {
-			if a == "--problem-exit-zero" || a == "-problem-exit-zero" {
-				return exitHealthy
-			}
+		if invertedRequested(args) {
+			return exitHealthy
 		}
 		return exitUnreachable
 	}
@@ -79,6 +79,33 @@ func runHealth(args []string, stdout, stderr io.Writer, getenv func(string) stri
 		printFindings(stdout, rep)
 	}
 	return exitCode(rep.Status, *inverted)
+}
+
+// invertedRequested reports whether args ask for --problem-exit-zero, in any
+// of the forms the flag package accepts (-f, --f, -f=value, --f=value), so a
+// usage error elsewhere on the command line still honours the contract.
+func invertedRequested(args []string) bool {
+	on := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+		if name == a {
+			continue
+		}
+		name, val, hasVal := strings.Cut(name, "=")
+		if name != "problem-exit-zero" {
+			continue
+		}
+		on = true
+		if hasVal {
+			if v, err := strconv.ParseBool(val); err == nil {
+				on = v
+			}
+		}
+	}
+	return on
 }
 
 // exitCode maps the verdict to the exit code. By default 0 is healthy, 1 a

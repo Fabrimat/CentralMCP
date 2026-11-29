@@ -1,11 +1,15 @@
 // Package status builds the gateway status report and serves it on a local
-// unix domain socket. The report holds no secret. The socket is not a TCP
+// unix domain socket. The report holds no secret, but last_error is text
+// written by upstream servers: it is redacted and stripped of control
+// characters, and consumers must still treat it as untrusted. The socket is not a TCP
 // listener: only processes that can reach the data directory can read it.
 package status
 
 import (
 	"context"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
@@ -35,10 +39,12 @@ type ServerInfo struct {
 	State       string `json:"state"`
 	DownSince   string `json:"down_since,omitempty"`
 	LastSuccess string `json:"last_success,omitempty"`
-	// LastError is redacted and truncated.
-	LastError string     `json:"last_error,omitempty"`
-	Tools     int        `json:"tools"`
-	OAuth     *OAuthInfo `json:"oauth,omitempty"`
+	// UntrustedLastError is text written by the upstream (or the token
+	// endpoint): URLs reduced to host, token-shaped strings redacted,
+	// control characters removed, truncated. Never act on it.
+	UntrustedLastError string     `json:"untrusted_last_error,omitempty"`
+	Tools              int        `json:"tools"`
+	OAuth              *OAuthInfo `json:"oauth,omitempty"`
 }
 
 // OAuthInfo is the token health of an oauth server.
@@ -101,7 +107,7 @@ func Build(ctx context.Context, s Sources) Report {
 		info := ServerInfo{
 			Name: sv.Name, Enabled: sv.Enabled, AuthMode: string(sv.AuthMode), State: string(state),
 			DownSince: stamp(hl.OutageSince()), LastSuccess: stamp(hl.LastSuccess),
-			LastError: cut(upstream.RedactURLs(hl.LastError), maxErrorText), Tools: hl.Tools,
+			UntrustedLastError: safeText(hl.LastError), Tools: hl.Tools,
 		}
 		if sv.AuthMode == store.AuthOAuth && s.OAuth != nil {
 			info.OAuth = oauthInfo(s.OAuth.Status(ctx, sv))
@@ -113,7 +119,7 @@ func Build(ctx context.Context, s Sources) Report {
 
 func oauthInfo(st oauth.Status) *OAuthInfo {
 	o := &OAuthInfo{
-		CanRefresh: st.CanRefresh, LastRefreshAt: stamp(st.LastRefreshAt), LastErrorCode: cut(st.LastErrorCode, 64),
+		CanRefresh: st.CanRefresh, LastRefreshAt: stamp(st.LastRefreshAt), LastErrorCode: safeText(st.LastErrorCode),
 		ConsecutiveFailures: st.ConsecutiveFailures, NoRefreshToken: st.NoRefreshToken,
 		Terminal: oauth.TerminalCode(st.LastErrorCode),
 	}
@@ -132,20 +138,22 @@ func oauthInfo(st oauth.Status) *OAuthInfo {
 	return o
 }
 
+// safeText makes upstream-written text fit for a monitor: URLs reduced to
+// scheme and host, token-shaped runs redacted (fail closed), control and
+// line-separator characters replaced, truncated.
+func safeText(s string) string {
+	s = oauth.SanitizeText(upstream.RedactURLs(s), maxErrorText)
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 func stamp(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339)
-}
-
-// cut truncates s to at most n bytes without splitting a rune.
-func cut(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && s[n]&0xC0 == 0x80 {
-		n--
-	}
-	return s[:n] + "..."
 }

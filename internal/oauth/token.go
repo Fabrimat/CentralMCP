@@ -390,6 +390,11 @@ func sanitizeText(s string, n int) string {
 	return redactTokens(cleanText(s, n))
 }
 
+// SanitizeText is sanitizeText for other packages: provider or upstream text
+// made fit to show a monitor (control characters replaced, token-shaped runs
+// redacted, cut to n runes).
+func SanitizeText(s string, n int) string { return sanitizeText(s, n) }
+
 var (
 	urlRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]*`)
 	runRe = regexp.MustCompile(`[A-Za-z0-9._~+/=-]{20,}`)
