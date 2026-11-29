@@ -227,3 +227,41 @@ func TestServerWrongKeyFailsToOpen(t *testing.T) {
 		t.Fatalf("err = %v, want secrets.ErrDecrypt", err)
 	}
 }
+
+func TestServerOAuthOptions(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	sv := staticServer("opts")
+	sv.AuthMode = AuthOAuth
+	sv.StaticBearer, sv.StaticHeaders = "", nil
+	sv.OAuthRedirectURI = "http://127.0.0.1:33418/callback"
+	sv.OAuthAuthorizeParams = map[string]string{"prompt": "consent"}
+	if err := s.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetServer(ctx, sv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.OAuthRedirectURI != sv.OAuthRedirectURI || got.OAuthAuthorizeParams["prompt"] != "consent" {
+		t.Fatalf("got %+v", got)
+	}
+
+	for _, bad := range []string{
+		"https://127.0.0.1/cb", "http://example.com/cb", "http://127.0.0.2/cb", "http://127.0.0.1/cb#x",
+		"http://u:p@localhost/cb", "http://localhost.evil.com/cb", "not a url",
+	} {
+		sv.OAuthRedirectURI = bad
+		isErr(t, s.UpdateServer(ctx, sv), ErrInvalid)
+	}
+	for _, ok := range []string{"http://localhost:8080/x", "http://[::1]:9/cb", "http://127.0.0.1/"} {
+		if err := ValidateLoopbackRedirect(ok); err != nil {
+			t.Errorf("%s rejected: %v", ok, err)
+		}
+	}
+	sv.OAuthRedirectURI = ""
+	for k := range ReservedAuthorizeParams {
+		sv.OAuthAuthorizeParams = map[string]string{k: "x"}
+		isErr(t, s.UpdateServer(ctx, sv), ErrInvalid)
+	}
+}

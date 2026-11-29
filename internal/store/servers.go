@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -59,6 +61,11 @@ type Server struct {
 	OAuthClientID     string
 	OAuthClientSecret string
 	OAuthScopes       string
+	// OAuthRedirectURI is a loopback redirect URI for providers that accept
+	// only those; empty means the gateway's /oauth/callback.
+	OAuthRedirectURI string
+	// OAuthAuthorizeParams are extra authorization request parameters.
+	OAuthAuthorizeParams map[string]string
 
 	Enabled   bool
 	CreatedAt time.Time
@@ -91,7 +98,54 @@ func (sv *Server) validate() error {
 	if !sv.AuthMode.Valid() {
 		return invalid("auth_mode %q must be %q, %q or %q", sv.AuthMode, AuthNone, AuthStatic, AuthOAuth)
 	}
+	if sv.OAuthRedirectURI != "" {
+		if err := ValidateLoopbackRedirect(sv.OAuthRedirectURI); err != nil {
+			return invalid("oauth redirect URI: %v", err)
+		}
+	}
+	for k := range sv.OAuthAuthorizeParams {
+		if k == "" || ReservedAuthorizeParams[k] {
+			return invalid("authorize parameter %q is set by the gateway and cannot be overridden", k)
+		}
+	}
 	return nil
+}
+
+// ReservedAuthorizeParams are authorization request parameters the OAuth
+// flow sets itself.
+var ReservedAuthorizeParams = map[string]bool{
+	"state": true, "code_challenge": true, "code_challenge_method": true, "redirect_uri": true,
+	"client_id": true, "response_type": true, "resource": true, "scope": true,
+}
+
+// ValidateLoopbackRedirect accepts only http URLs on 127.0.0.1, localhost
+// or [::1] (any port, no fragment, no credentials). Anything else could
+// send an authorization code to another host.
+func ValidateLoopbackRedirect(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("not a URL")
+	}
+	if u.Scheme != "http" {
+		return errors.New("must use http (loopback)")
+	}
+	if u.User != nil || u.Fragment != "" || u.RawFragment != "" || strings.Contains(raw, "#") {
+		return errors.New("must not contain credentials or a fragment")
+	}
+	switch u.Hostname() {
+	case "127.0.0.1", "localhost", "::1":
+	default:
+		return errors.New("host must be 127.0.0.1, localhost or [::1]")
+	}
+	return nil
+}
+
+func encodeParams(p map[string]string) string {
+	if len(p) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(p)
+	return string(b)
 }
 
 // sealedServer holds the sealed column values of a server.
@@ -132,10 +186,12 @@ func (s *Store) CreateServer(ctx context.Context, sv *Server) error {
 	ts := now()
 	res, err := s.db.ExecContext(ctx, `INSERT INTO servers
 		(name, url, transport, auth_mode, static_bearer_enc, static_headers_enc,
-		 oauth_client_id, oauth_client_secret_enc, oauth_scopes, enabled, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 oauth_client_id, oauth_client_secret_enc, oauth_scopes, enabled, created_at, updated_at,
+		 oauth_redirect_uri, oauth_authorize_params)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sv.Name, sv.URL, sv.Transport, sv.AuthMode, sealed.bearer, sealed.headers,
-		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts, ts)
+		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts, ts,
+		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams))
 	if err != nil {
 		return mapErr(err)
 	}
@@ -159,10 +215,12 @@ func (s *Store) UpdateServer(ctx context.Context, sv *Server) error {
 	ts := now()
 	err = affected(s.db.ExecContext(ctx, `UPDATE servers SET
 		name = ?, url = ?, transport = ?, auth_mode = ?, static_bearer_enc = ?, static_headers_enc = ?,
-		oauth_client_id = ?, oauth_client_secret_enc = ?, oauth_scopes = ?, enabled = ?, updated_at = ?
+		oauth_client_id = ?, oauth_client_secret_enc = ?, oauth_scopes = ?, enabled = ?, updated_at = ?,
+		oauth_redirect_uri = ?, oauth_authorize_params = ?
 		WHERE id = ?`,
 		sv.Name, sv.URL, sv.Transport, sv.AuthMode, sealed.bearer, sealed.headers,
-		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts, sv.ID))
+		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts,
+		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ID))
 	if err != nil {
 		return err
 	}
@@ -178,7 +236,7 @@ func (s *Store) DeleteServer(ctx context.Context, id int64) error {
 
 const serverColumns = `s.id, s.name, s.url, s.transport, s.auth_mode, s.static_bearer_enc,
 	s.static_headers_enc, s.oauth_client_id, s.oauth_client_secret_enc, s.oauth_scopes,
-	s.enabled, s.created_at, s.updated_at`
+	s.enabled, s.created_at, s.updated_at, s.oauth_redirect_uri, s.oauth_authorize_params`
 
 // GetServer returns the server with the given ID.
 func (s *Store) GetServer(ctx context.Context, id int64) (*Server, error) {
@@ -210,12 +268,18 @@ func (s *Store) scanServer(row rowScanner) (*Server, error) {
 		sv                            Server
 		bearer, headers, clientSecret []byte
 		created, updated              int64
+		params                        string
 	)
 	err := row.Scan(&sv.ID, &sv.Name, &sv.URL, &sv.Transport, &sv.AuthMode, &bearer,
 		&headers, &sv.OAuthClientID, &clientSecret, &sv.OAuthScopes,
-		&sv.Enabled, &created, &updated)
+		&sv.Enabled, &created, &updated, &sv.OAuthRedirectURI, &params)
 	if err != nil {
 		return nil, mapErr(err)
+	}
+	if params != "" {
+		if err := json.Unmarshal([]byte(params), &sv.OAuthAuthorizeParams); err != nil {
+			return nil, fmt.Errorf("server %d oauth_authorize_params: %w", sv.ID, err)
+		}
 	}
 	sv.CreatedAt, sv.UpdatedAt = fromUnix(created), fromUnix(updated)
 	if sv.StaticBearer, err = s.openString(bearer); err != nil {
