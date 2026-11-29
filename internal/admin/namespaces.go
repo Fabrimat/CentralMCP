@@ -51,13 +51,14 @@ func (a *Admin) listNamespaces(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) newNamespace(w http.ResponseWriter, r *http.Request) {
-	a.render(w, r, http.StatusOK, "namespace_new", page{Title: "New namespace", Nav: "namespaces", Data: &store.Namespace{}})
+	a.render(w, r, http.StatusOK, "namespace_new", page{Title: "New namespace", Nav: "namespaces", Data: &store.Namespace{KeepUnavailableTools: true}})
 }
 
 func (a *Admin) createNamespace(w http.ResponseWriter, r *http.Request) {
 	ns := &store.Namespace{
-		Slug: strings.TrimSpace(r.PostFormValue("slug")),
-		Name: strings.TrimSpace(r.PostFormValue("name")),
+		Slug:                 strings.TrimSpace(r.PostFormValue("slug")),
+		Name:                 strings.TrimSpace(r.PostFormValue("name")),
+		KeepUnavailableTools: r.PostFormValue("keep_unavailable_tools") != "",
 	}
 	if err := a.store.CreateNamespace(r.Context(), ns); err != nil {
 		a.render(w, r, formStatus(err), "namespace_new",
@@ -138,6 +139,7 @@ func (a *Admin) updateNamespace(w http.ResponseWriter, r *http.Request) {
 	updated := *ns
 	updated.Slug = strings.TrimSpace(r.PostFormValue("slug"))
 	updated.Name = strings.TrimSpace(r.PostFormValue("name"))
+	updated.KeepUnavailableTools = r.PostFormValue("keep_unavailable_tools") != ""
 	var ids []int64
 	for _, s := range r.PostForm["server"] {
 		id, err := strconv.ParseInt(s, 10, 64)

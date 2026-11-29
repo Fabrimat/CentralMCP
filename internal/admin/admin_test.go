@@ -148,6 +148,7 @@ var allRoutes = []struct{ method, path string }{
 	{"GET", "/admin/"},
 	{"GET", "/admin/servers"},
 	{"GET", "/admin/servers/rows"},
+	{"GET", "/admin/servers/events"},
 	{"GET", "/admin/servers/new"},
 	{"POST", "/admin/servers"},
 	{"GET", "/admin/servers/1"},
@@ -693,5 +694,102 @@ func TestOAuthConnection(t *testing.T) {
 		"auth_mode": {"none"}, "enabled": {"on"}})
 	if fo.disconnected.Load() != 3 {
 		t.Fatal("leaving oauth kept the tokens")
+	}
+}
+
+// stubUpstreams overrides what the admin reads from the pool.
+type stubUpstreams struct {
+	*upstream.Pool
+	health map[int64]upstream.Health
+	events []upstream.Event
+	limit  int
+}
+
+func (s *stubUpstreams) HealthAll() map[int64]upstream.Health { return s.health }
+
+func (s *stubUpstreams) Events(limit int) []upstream.Event {
+	s.limit = limit
+	return s.events
+}
+
+func TestServerPagesShowDownSinceAndEvents(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	e.post("/admin/servers", url.Values{"name": {"one"}, "url": {"https://one.test/mcp"}, "transport": {"sse"},
+		"auth_mode": {"none"}, "enabled": {"on"}})
+	sv, _ := e.store().GetServerByName(context.Background(), "one")
+	down := time.Now().Add(-10 * time.Minute)
+	stub := &stubUpstreams{
+		Pool: e.pool,
+		health: map[int64]upstream.Health{sv.ID: {ServerID: sv.ID, Name: "one", State: upstream.StateDown,
+			Since: down, DownSince: down, LastError: "connect: refused"}},
+		events: []upstream.Event{
+			{Time: time.Now(), ServerID: sv.ID, Name: "one", Kind: upstream.EventError, Message: "<script>alert(1)</script>"},
+			{Time: down, ServerID: sv.ID, Name: "one", Kind: upstream.EventState, From: upstream.StateOK, To: upstream.StateDown, Message: "connect: refused"},
+		},
+	}
+	e.adm.upstreams = stub
+
+	for _, p := range []string{"/admin/servers", "/admin/servers/rows", "/admin/servers/" + itoa(sv.ID)} {
+		_, body := e.get(p)
+		if !strings.Contains(body, "down since 10 min ago") {
+			t.Errorf("%s: no down-since in %s", p, body)
+		}
+	}
+	_, body := e.get("/admin/servers")
+	if !strings.Contains(body, "Recent events") || stub.limit != 50 {
+		t.Fatalf("no events section (limit %d)", stub.limit)
+	}
+	if strings.Contains(body, "<script>alert") || !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatal("event message not escaped")
+	}
+	if strings.Index(body, "alert(1)") > strings.Index(body, "connect: refused</td>") {
+		t.Fatal("events not newest first")
+	}
+	_, frag := e.get("/admin/servers/events")
+	if strings.Contains(frag, "<html") || !strings.Contains(frag, "&lt;script&gt;") {
+		t.Fatalf("events fragment: %s", frag)
+	}
+
+	// A healthy server shows no outage.
+	stub.health[sv.ID] = upstream.Health{ServerID: sv.ID, Name: "one", State: upstream.StateOK, Since: down}
+	if _, body = e.get("/admin/servers"); strings.Contains(body, "down since") {
+		t.Fatal("down-since shown for a healthy server")
+	}
+}
+
+func TestNamespaceKeepToolsCheckbox(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+
+	// New namespaces default to on.
+	_, body := e.get("/admin/namespaces/new")
+	if !strings.Contains(body, `name="keep_unavailable_tools" value="on" checked`) {
+		t.Fatal("create form does not default to checked")
+	}
+	e.post("/admin/namespaces", url.Values{"slug": {"on"}, "name": {"On"}, "keep_unavailable_tools": {"on"}})
+	e.post("/admin/namespaces", url.Values{"slug": {"off"}, "name": {"Off"}})
+	on, _ := e.store().GetNamespaceBySlug(ctx, "on")
+	off, _ := e.store().GetNamespaceBySlug(ctx, "off")
+	if !on.KeepUnavailableTools || off.KeepUnavailableTools {
+		t.Fatalf("created: on=%v off=%v", on.KeepUnavailableTools, off.KeepUnavailableTools)
+	}
+
+	_, body = e.get("/admin/namespaces/" + itoa(on.ID))
+	if !strings.Contains(body, `name="keep_unavailable_tools" value="on" checked`) {
+		t.Fatal("edit form does not show the stored flag")
+	}
+	_, body = e.get("/admin/namespaces/" + itoa(off.ID))
+	if strings.Contains(body, `value="on" checked`) || !strings.Contains(body, "Keep listing tools of unavailable servers") {
+		t.Fatal("edit form of an off namespace")
+	}
+
+	e.post("/admin/namespaces/"+itoa(off.ID), url.Values{"slug": {"off"}, "name": {"Off"}, "keep_unavailable_tools": {"on"}})
+	e.post("/admin/namespaces/"+itoa(on.ID), url.Values{"slug": {"on"}, "name": {"On"}})
+	on, _ = e.store().GetNamespace(ctx, on.ID)
+	off, _ = e.store().GetNamespace(ctx, off.ID)
+	if on.KeepUnavailableTools || !off.KeepUnavailableTools {
+		t.Fatalf("edited: on=%v off=%v", on.KeepUnavailableTools, off.KeepUnavailableTools)
 	}
 }

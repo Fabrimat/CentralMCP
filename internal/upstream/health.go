@@ -52,6 +52,20 @@ type Health struct {
 	Tools int
 }
 
+// OutageSince is when the server's current outage began, or zero when it is
+// not in one. A server that started in a bad state has no DownSince and
+// falls back to when its state last changed.
+func (h Health) OutageSince() time.Time {
+	switch h.State {
+	case StateDegraded, StateDown, StateNeedsAuth:
+		if !h.DownSince.IsZero() {
+			return h.DownSince
+		}
+		return h.Since
+	}
+	return time.Time{}
+}
+
 var (
 	// ErrUnknownServer is returned for a server ID the pool does not know.
 	ErrUnknownServer = errors.New("upstream: unknown server")

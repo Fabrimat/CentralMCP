@@ -27,7 +27,16 @@ type serverRow struct {
 	LastError   string
 	LastErrorAt time.Time
 	LastSuccess time.Time
-	Tools       int
+	// DownSince is when the current outage began, zero if there is none.
+	DownSince time.Time
+	Tools     int
+}
+
+// eventsShown is how many recent events the servers page lists.
+const eventsShown = 50
+
+func (a *Admin) serverEvents(w http.ResponseWriter, r *http.Request) {
+	a.render(w, r, http.StatusOK, "fragment:events", page{Events: a.upstreams.Events(eventsShown)})
 }
 
 func (a *Admin) serverRows(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +58,7 @@ func (a *Admin) listServers(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("deleted") != "" {
 		p.Notice = "Server deleted."
 	}
+	p.Events = a.upstreams.Events(eventsShown)
 	a.render(w, r, http.StatusOK, "servers", p)
 }
 
@@ -72,6 +82,7 @@ func (a *Admin) loadServerRows(ctx context.Context) ([]serverRow, error) {
 			LastError:   h.LastError,
 			LastErrorAt: h.LastErrorAt,
 			LastSuccess: h.LastSuccess,
+			DownSince:   h.OutageSince(),
 			Tools:       h.Tools,
 		})
 	}

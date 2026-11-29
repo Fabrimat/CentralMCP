@@ -458,11 +458,7 @@ func inOutage(s upstream.State) bool {
 // outageResult is the tool error for a call to a server in an outage. The
 // error text is already redacted by the pool.
 func outageResult(h upstream.Health) *mcp.CallToolResult {
-	since := h.DownSince
-	if since.IsZero() {
-		since = h.Since
-	}
-	text := fmt.Sprintf("upstream server %s is %s since %s", h.Name, h.State, since.UTC().Format(time.RFC3339))
+	text := fmt.Sprintf("upstream server %s is %s since %s", h.Name, h.State, h.OutageSince().UTC().Format(time.RFC3339))
 	if h.LastError != "" {
 		msg := upstream.RedactURLs(h.LastError)
 		if r := []rune(msg); len(r) > 300 {
