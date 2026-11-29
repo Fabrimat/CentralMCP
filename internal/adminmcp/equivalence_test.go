@@ -168,6 +168,20 @@ func TestWebAndMCPProduceTheSameStoredResult(t *testing.T) {
 		if w == nil || m == nil {
 			t.Fatalf("%s: a server is missing", s.name)
 		}
+		switch s.name {
+		case "url change keeps secrets":
+			if w.StaticBearer != markerBearer || w.StaticHeaders["X-Key"] != markerHeader {
+				t.Fatalf("%s: secrets not kept: %+v", s.name, w)
+			}
+		case "clear bearer":
+			if w.StaticBearer != "" || w.StaticHeaders["X-Key"] != markerHeader {
+				t.Fatalf("%s: %+v", s.name, w)
+			}
+		case "to oauth drops static secrets":
+			if w.StaticBearer != "" || w.StaticHeaders != nil || w.OAuthClientSecret != markerSecret {
+				t.Fatalf("%s: %+v", s.name, w)
+			}
+		}
 		if nw, nm := normalised(w), normalised(m); !reflect.DeepEqual(nw, nm) {
 			t.Fatalf("%s: web and MCP stored different rows\nweb: %+v\nmcp: %+v", s.name, nw, nm)
 		}

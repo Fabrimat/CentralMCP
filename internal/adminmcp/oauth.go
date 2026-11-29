@@ -17,7 +17,7 @@ type completeOAuthIn struct {
 
 func (h *Handler) registerOAuthTools() {
 	tool(h, "start_oauth",
-		"Begin an OAuth authorization for an oauth server and return the provider link. Hand the link to a person to open; the link comes from the provider's metadata, so check its host is the provider you expect. Tokens are only stored once the person approves.",
+		"Begin an OAuth authorization for an oauth server and return the provider link. Hand the link to a person to open; the link comes from the provider's metadata, so check its host is the provider you expect. Tokens are only stored once the person approves."+untrustedNote,
 		false, func(ctx context.Context, in nameIn) (startOAuthOut, string, error) {
 			sv, err := h.svc.ServerByName(ctx, in.Name)
 			if err != nil {
@@ -35,7 +35,7 @@ func (h *Handler) registerOAuthTools() {
 		})
 
 	tool(h, "complete_oauth_manual",
-		"Finish an authorization that redirects to a loopback address, from the address the browser ended up on. The address is used once and never repeated in any answer.",
+		"Finish an authorization that redirects to a loopback address, from the address the browser ended up on. The address is used once and never repeated in any answer."+untrustedNote,
 		false, func(ctx context.Context, in completeOAuthIn) (ack, string, error) {
 			sv, err := h.svc.ServerByName(ctx, in.Name)
 			if err != nil {

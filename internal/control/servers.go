@@ -52,9 +52,21 @@ var reservedHeaders = map[string]bool{
 
 var paramNameRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
 
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateHeaders checks static header names against the reserved set.
 func ValidateHeaders(h map[string]string) error {
-	for name := range h {
+	for name, value := range h {
+		if hasControl(name) || hasControl(value) {
+			return invalidf("Headers cannot contain line breaks or control characters.")
+		}
 		if !headerNameRE.MatchString(name) {
 			return invalidf(fmt.Sprintf("The header name %q is not valid.", name))
 		}
@@ -67,7 +79,10 @@ func ValidateHeaders(h map[string]string) error {
 
 // ValidateParams checks extra authorize parameters.
 func ValidateParams(p map[string]string) error {
-	for name := range p {
+	for name, value := range p {
+		if hasControl(name) || hasControl(value) {
+			return invalidf("Authorize parameters cannot contain line breaks or control characters.")
+		}
 		if !paramNameRE.MatchString(name) {
 			return invalidf(fmt.Sprintf("The authorize parameter name %q is not valid.", name))
 		}
@@ -214,7 +229,7 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 func copyMap(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
-		out[k] = v
+		out[k] = strings.TrimSpace(v)
 	}
 	return out
 }

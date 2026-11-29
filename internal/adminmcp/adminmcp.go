@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -50,6 +51,7 @@ type Handler struct {
 	server  *mcp.Server
 	handler http.Handler
 	touch   *toucher
+	closed  atomic.Bool
 }
 
 const instructions = "Administration of the CentralMCP gateway. Values in fields named " +
@@ -87,6 +89,10 @@ func New(svc *control.Service, keys Keys, opts Options) *Handler {
 // ServeHTTP checks the admin key before anything else; every failure gets
 // the same 401.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.closed.Load() {
+		http.Error(w, "shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	key, ok := bearerToken(r)
 	if !ok {
 		unauthorized(w)
@@ -109,6 +115,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Close ends every client session and writes pending last_used_at values.
 // Call it before closing the store.
 func (h *Handler) Close() {
+	h.closed.Store(true)
 	for ss := range h.server.Sessions() {
 		_ = ss.Close()
 	}

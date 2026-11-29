@@ -141,7 +141,7 @@ func TestToolsHaveDescriptionsAndWarnAboutUpstreamText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	withUpstreamText := map[string]bool{"list_servers": true, "get_server": true, "recent_events": true, "check_server": true, "test_tool": true}
+	withUpstreamText := map[string]bool{"list_servers": true, "get_server": true, "recent_events": true, "check_server": true, "test_tool": true, "start_oauth": true, "complete_oauth_manual": true}
 	if len(res.Tools) != 21 {
 		t.Fatalf("%d tools", len(res.Tools))
 	}
