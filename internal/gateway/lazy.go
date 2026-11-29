@@ -31,6 +31,19 @@ type toolEntry struct {
 	h      mcp.ToolHandler
 }
 
+// warmIfCold connects the enabled members that have no cached tools yet, so
+// a search or call right after connecting sees them. Members that are
+// already cached are not touched, and the wait is bounded by ListTimeout.
+func (ns *namespace) warmIfCold(ctx context.Context) {
+	_, members, _, _ := ns.config()
+	for _, m := range members {
+		if _, ok := ns.g.pool.CachedTools(m.id); !ok && m.enabled {
+			ns.warm(ctx)
+			return
+		}
+	}
+}
+
 func (ns *namespace) setTable(t map[string]toolEntry) {
 	ns.tableMu.Lock()
 	ns.table = t
@@ -87,7 +100,7 @@ func toolError(format string, args ...any) *mcp.CallToolResult {
 }
 
 // searchHandler answers search_tools from this namespace's tool table.
-func (ns *namespace) searchHandler(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (ns *namespace) searchHandler(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	var in struct {
 		Query string `json:"query"`
 		Limit int    `json:"limit"`
@@ -97,6 +110,7 @@ func (ns *namespace) searchHandler(_ context.Context, req *mcp.CallToolRequest) 
 			return toolError("invalid arguments: %v", err), nil
 		}
 	}
+	ns.warmIfCold(ctx)
 	limit := in.Limit
 	switch {
 	case limit <= 0:
@@ -167,6 +181,7 @@ func (ns *namespace) callToolHandler(ctx context.Context, req *mcp.CallToolReque
 	if len(in.Arguments) > 0 && string(in.Arguments) != "null" && !strings.HasPrefix(strings.TrimSpace(string(in.Arguments)), "{") {
 		return toolError("arguments must be an object"), nil
 	}
+	ns.warmIfCold(ctx)
 	entry, ok := ns.lookup(in.Name)
 	if !ok {
 		if res := ns.unavailableByName(in.Name); res != nil {

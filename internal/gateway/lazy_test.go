@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,5 +253,118 @@ func TestLazyToggleSendsOneListChangedEach(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if n := c.changes.Load() - base; n != 2 {
 		t.Fatalf("%d notifications after turning lazy off, want 2 in total", n)
+	}
+}
+
+// A search right after connecting, with no prior tools/list, still finds the
+// tools of members that never connected.
+func TestLazyColdSearchAndCall(t *testing.T) {
+	e, _, _ := lazyEnv(t)
+	e.setKeep("a", false)
+	c, err := e.connectKey(e.keys["a"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := foundNames(c.search(t, map[string]any{"query": ""})); !slices.Equal(got, []string{"alpha__echo", "alpha__weather_report"}) {
+		t.Fatalf("cold search = %v", got)
+	}
+
+	c2, err := e.connectKey(e.keys["a"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.setLazy("a", true)
+	if got := text(c2.callTool(t, "alpha__echo", map[string]any{"text": "hi"})); got != "alpha:hi" {
+		t.Fatalf("cold call = %q", got)
+	}
+}
+
+// A member removed from the namespace or disabled is not reachable through
+// the meta tools, and its upstream is never called.
+func TestLazyRemovedAndDisabledMembers(t *testing.T) {
+	e, alpha, beta := lazyEnv(t)
+	e.setServers("a", "alpha", "beta")
+	e.setKeep("a", true)
+	c, err := e.connectKey(e.keys["a"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.toolNames(t)
+	if got := text(c.callTool(t, "beta__echo", map[string]any{"text": "x"})); got != "beta:x" {
+		t.Fatalf("healthy call = %q", got)
+	}
+
+	e.setServers("a", "alpha")
+	e.reload()
+	before := beta.calls.Load()
+	if res := c.callTool(t, "beta__echo", map[string]any{"text": "x"}); !res.IsError {
+		t.Fatal("removed member still reachable")
+	}
+	if got := c.search(t, map[string]any{"query": "beta"}); len(got) != 0 {
+		t.Fatalf("removed member searchable: %v", got)
+	}
+	if beta.calls.Load() != before {
+		t.Fatal("removed member's upstream was called")
+	}
+
+	ctx := context.Background()
+	sv, _ := e.st.GetServer(ctx, e.svIDs["alpha"])
+	sv.Enabled = false
+	if err := e.st.UpdateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	e.reload()
+	ab := alpha.calls.Load()
+	if res := c.callTool(t, "alpha__echo", map[string]any{"text": "x"}); !res.IsError {
+		t.Fatal("disabled member still reachable")
+	}
+	if got := c.search(t, map[string]any{"query": ""}); len(got) != 0 {
+		t.Fatalf("disabled member searchable: %v", got)
+	}
+	if alpha.calls.Load() != ab {
+		t.Fatal("disabled member's upstream was called")
+	}
+}
+
+// Meta tool calls racing with reconciles and flag flips (run with -race).
+func TestLazyCallsRaceWithReconcile(t *testing.T) {
+	e, _, beta := lazyEnv(t)
+	e.setServers("a", "alpha", "beta")
+	e.setKeep("a", true)
+	c, err := e.connectKey(e.keys["a"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.toolNames(t)
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			ctx := context.Background()
+			for !stop.Load() {
+				_, _ = c.cs.CallTool(ctx, &mcp.CallToolParams{Name: "call_tool", Arguments: map[string]any{"name": "beta__echo", "arguments": map[string]any{"text": "x"}}})
+				_, _ = c.cs.CallTool(ctx, &mcp.CallToolParams{Name: "search_tools", Arguments: map[string]any{"query": ""}})
+				_, _ = c.cs.CallTool(ctx, &mcp.CallToolParams{Name: "beta__echo", Arguments: map[string]any{"text": "x"}})
+			}
+		})
+	}
+	for i := range 15 {
+		e.setServers("a", "alpha", "beta")
+		e.setLazy("a", i%3 != 0)
+		e.setKeep("a", i%2 == 0)
+		e.setServers("a", "alpha")
+		e.setLazy("a", true)
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	before := beta.calls.Load()
+	for range 10 {
+		if res := c.callTool(t, "beta__echo", map[string]any{"text": "x"}); !res.IsError {
+			t.Fatal("removed member reachable")
+		}
+	}
+	if beta.calls.Load() != before {
+		t.Fatal("beta called after removal")
 	}
 }
