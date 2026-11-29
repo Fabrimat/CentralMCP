@@ -1,0 +1,62 @@
+package upstream
+
+import (
+	"errors"
+	"time"
+)
+
+// State is the health of one upstream server.
+type State string
+
+// Health states. See docs/design.md, "Runtime behaviour".
+const (
+	// StateIdle: enabled, but no session was opened yet. Sessions are opened
+	// lazily on first use, so an unused server stays idle.
+	StateIdle State = "idle"
+	// StateOK: a session is open and the last call or refresh succeeded.
+	StateOK State = "ok"
+	// StateDegraded: the session was lost or a call failed; reconnecting.
+	StateDegraded State = "degraded"
+	// StateDown: repeated failures, or the server never answered. Reconnect
+	// attempts continue with capped backoff.
+	StateDown State = "down"
+	// StateNeedsAuth: an oauth server without usable credentials.
+	StateNeedsAuth State = "needs_auth"
+	// StateDisabled: the server is disabled in its configuration.
+	StateDisabled State = "disabled"
+)
+
+// AllStates lists every state, in display order.
+var AllStates = []State{StateOK, StateDegraded, StateDown, StateNeedsAuth, StateIdle, StateDisabled}
+
+// Health is a snapshot of one upstream's state.
+type Health struct {
+	ServerID int64
+	Name     string
+	State    State
+	// LastError is the most recent failure, without secrets. It is kept
+	// after recovery so the admin UI can show what went wrong last.
+	LastError string
+	// LastErrorAt is when LastError happened.
+	LastErrorAt time.Time
+	// LastSuccess is the last successful connect, call or refresh.
+	LastSuccess time.Time
+	// Since is when State last changed.
+	Since time.Time
+	// Tools is the number of cached tools.
+	Tools int
+}
+
+var (
+	// ErrUnknownServer is returned for a server ID the pool does not know.
+	ErrUnknownServer = errors.New("upstream: unknown server")
+	// ErrDisabled is returned for a disabled server.
+	ErrDisabled = errors.New("upstream: server is disabled")
+	// ErrNeedsAuth is returned for an oauth server that is not connected.
+	ErrNeedsAuth = errors.New("upstream: server needs authorization")
+	// ErrUnavailable wraps the last error of a server that is waiting to
+	// reconnect.
+	ErrUnavailable = errors.New("upstream: server unavailable")
+	// ErrClosed is returned after the pool or the upstream was closed.
+	ErrClosed = errors.New("upstream: closed")
+)

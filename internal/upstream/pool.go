@@ -1,0 +1,260 @@
+// Package upstream keeps one MCP client session per configured upstream
+// server, injects its static credentials, tracks its health, reconnects with
+// capped backoff and caches its tool list.
+package upstream
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/Fabrimat/CentralMCP/internal/store"
+)
+
+// Options configures a Pool. Zero values select the defaults.
+type Options struct {
+	// Logger receives state changes. Defaults to slog.Default().
+	Logger *slog.Logger
+	// SDKLogger, if set, receives the MCP SDK's own client logs.
+	SDKLogger *slog.Logger
+	// Transport is the shared base HTTP transport. Defaults to a clone of
+	// http.DefaultTransport.
+	Transport http.RoundTripper
+	// ConnectTimeout bounds connecting plus the first tools/list, and every
+	// tool list refresh. Default 15s.
+	ConnectTimeout time.Duration
+	// RefreshInterval is the slow periodic tool list refresh. Default 10m.
+	RefreshInterval time.Duration
+	// MinBackoff and MaxBackoff bound the reconnect delay. Defaults 1s and
+	// 5m.
+	MinBackoff, MaxBackoff time.Duration
+	// DownAfter is how many consecutive failed reconnects turn a degraded
+	// server into down. Default 3.
+	DownAfter int
+	// Version is reported to upstream servers as the client version.
+	Version string
+	// OnChange, if set, is called whenever the tools a server offers may
+	// have changed: its list was loaded or changed, its session was lost,
+	// or Sync replaced or removed it. It must not block.
+	OnChange func(serverID int64)
+}
+
+// Pool owns the upstream sessions. It is safe for concurrent use.
+type Pool struct {
+	opts Options
+	log  *slog.Logger
+	base http.RoundTripper
+	impl *mcp.Implementation
+
+	mu     sync.Mutex
+	ups    map[int64]*upstream
+	closed bool
+}
+
+// New returns an empty pool; call Sync to load servers.
+func New(opts Options) *Pool {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.Transport == nil {
+		opts.Transport = http.DefaultTransport.(*http.Transport).Clone()
+	}
+	if opts.ConnectTimeout <= 0 {
+		opts.ConnectTimeout = 15 * time.Second
+	}
+	if opts.RefreshInterval <= 0 {
+		opts.RefreshInterval = 10 * time.Minute
+	}
+	if opts.MinBackoff <= 0 {
+		opts.MinBackoff = time.Second
+	}
+	if opts.MaxBackoff < opts.MinBackoff {
+		opts.MaxBackoff = max(5*time.Minute, opts.MinBackoff)
+	}
+	if opts.DownAfter <= 0 {
+		opts.DownAfter = 3
+	}
+	if opts.Version == "" {
+		opts.Version = "dev"
+	}
+	return &Pool{
+		opts: opts,
+		log:  opts.Logger,
+		base: opts.Transport,
+		impl: &mcp.Implementation{Name: "centralmcp", Version: opts.Version},
+		ups:  map[int64]*upstream{},
+	}
+}
+
+func (p *Pool) backoff(failures int) time.Duration {
+	return backoff(p.opts.MinBackoff, p.opts.MaxBackoff, failures)
+}
+
+func (p *Pool) changed(serverID int64) {
+	if p.opts.OnChange != nil {
+		p.opts.OnChange(serverID)
+	}
+}
+
+// Sync makes the pool match servers. Unchanged servers keep their session;
+// changed ones are reconnected on next use; missing ones are closed.
+func (p *Pool) Sync(servers []*store.Server) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	var stale []*upstream
+	seen := make(map[int64]bool, len(servers))
+	for _, sv := range servers {
+		seen[sv.ID] = true
+		if old, ok := p.ups[sv.ID]; ok {
+			if sameConfig(old.cfg, sv) {
+				continue
+			}
+			stale = append(stale, old)
+		}
+		p.ups[sv.ID] = newUpstream(p, cloneServer(sv))
+	}
+	for id, u := range p.ups {
+		if !seen[id] {
+			stale = append(stale, u)
+			delete(p.ups, id)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, u := range stale {
+		u.stop()
+		p.changed(u.cfg.ID)
+	}
+}
+
+// Close stops every session and waits for the supervisors to exit.
+func (p *Pool) Close() {
+	p.mu.Lock()
+	p.closed = true
+	ups := p.ups
+	p.ups = map[int64]*upstream{}
+	p.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, u := range ups {
+		wg.Go(u.stop)
+	}
+	wg.Wait()
+}
+
+func (p *Pool) get(serverID int64) (*upstream, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrClosed
+	}
+	u, ok := p.ups[serverID]
+	if !ok {
+		return nil, ErrUnknownServer
+	}
+	return u, nil
+}
+
+// Tools returns the cached tool list of a server, connecting first if the
+// server has no session yet. A server waiting to reconnect fails at once
+// with ErrUnavailable.
+func (p *Pool) Tools(ctx context.Context, serverID int64) ([]*mcp.Tool, error) {
+	u, err := p.get(serverID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := u.ensure(ctx); err != nil {
+		return nil, err
+	}
+	return u.cachedTools(), nil
+}
+
+// CallTool calls a tool on a server. A failed call is never retried: it may
+// have run upstream. If the failure means the session is gone, the server
+// reconnects in the background.
+func (p *Pool) CallTool(ctx context.Context, serverID int64, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	u, err := p.get(serverID)
+	if err != nil {
+		return nil, err
+	}
+	cs, err := u.ensure(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cs.CallTool(ctx, params)
+	if err != nil {
+		u.reportCallError(ctx, cs, err)
+		return nil, err
+	}
+	u.markSuccess()
+	return res, nil
+}
+
+// Health returns the health of one server.
+func (p *Pool) Health(serverID int64) (Health, bool) {
+	u, err := p.get(serverID)
+	if err != nil {
+		return Health{}, false
+	}
+	return u.health(), true
+}
+
+// HealthAll returns the health of every server, keyed by server ID.
+func (p *Pool) HealthAll() map[int64]Health {
+	p.mu.Lock()
+	ups := make([]*upstream, 0, len(p.ups))
+	for _, u := range p.ups {
+		ups = append(ups, u)
+	}
+	p.mu.Unlock()
+
+	out := make(map[int64]Health, len(ups))
+	for _, u := range ups {
+		h := u.health()
+		out[h.ServerID] = h
+	}
+	return out
+}
+
+// Summary counts servers per state.
+func (p *Pool) Summary() map[State]int {
+	out := map[State]int{}
+	for _, h := range p.HealthAll() {
+		out[h.State]++
+	}
+	return out
+}
+
+func cloneServer(sv *store.Server) *store.Server {
+	c := *sv
+	if sv.StaticHeaders != nil {
+		c.StaticHeaders = make(map[string]string, len(sv.StaticHeaders))
+		for k, v := range sv.StaticHeaders {
+			c.StaticHeaders[k] = v
+		}
+	}
+	return &c
+}
+
+// sameConfig reports whether two server configs would open the same
+// session. Timestamps do not matter.
+func sameConfig(a, b *store.Server) bool {
+	ca, cb := *a, *b
+	ca.CreatedAt, ca.UpdatedAt = time.Time{}, time.Time{}
+	cb.CreatedAt, cb.UpdatedAt = time.Time{}, time.Time{}
+	if len(ca.StaticHeaders) == 0 {
+		ca.StaticHeaders = nil
+	}
+	if len(cb.StaticHeaders) == 0 {
+		cb.StaticHeaders = nil
+	}
+	return reflect.DeepEqual(ca, cb)
+}

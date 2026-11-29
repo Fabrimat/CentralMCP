@@ -78,6 +78,10 @@ func (sv *Server) validate() error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return invalid("server url must be an absolute http(s) URL")
 	}
+	if u.User != nil {
+		// The url column is not sealed; credentials belong in static auth.
+		return invalid("server url must not contain user:password; use static auth instead")
+	}
 	if !sv.Transport.Valid() {
 		return invalid("transport %q must be %q or %q", sv.Transport, TransportStreamableHTTP, TransportSSE)
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
 	"github.com/Fabrimat/CentralMCP/internal/store"
+	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
 func main() {
@@ -76,9 +77,19 @@ func run() error {
 	}()
 	slog.Info("database ready", "path", filepath.Join(cfg.DataDir, store.FileName))
 
+	servers, err := db.ListServers(ctx)
+	if err != nil {
+		return err
+	}
+	pool := upstream.New(upstream.Options{})
+	// Deferred after the database close, so it runs before it.
+	defer pool.Close()
+	pool.Sync(servers)
+	slog.Info("upstream servers loaded", "count", len(servers))
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           httpserver.New(db),
+		Handler:           httpserver.New(httpserver.Deps{DB: db, Upstreams: pool}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

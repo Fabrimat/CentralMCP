@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"runtime"
 	"time"
+
+	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
 // Pinger reports whether the database answers. *store.Store implements it.
@@ -15,35 +17,62 @@ type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
+// UpstreamSummary counts upstream servers per health state.
+// *upstream.Pool implements it.
+type UpstreamSummary interface {
+	Summary() map[upstream.State]int
+}
+
+// Deps are the services the routes use.
+type Deps struct {
+	DB Pinger
+	// Upstreams is optional.
+	Upstreams UpstreamSummary
+}
+
 // New returns the root handler. Later milestones mount the MCP namespace
 // endpoints, the OAuth callback and the admin UI here.
-func New(db Pinger) http.Handler {
+func New(d Deps) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", healthz(db))
+	mux.HandleFunc("GET /healthz", healthz(d))
 	return mux
 }
 
-func healthz(db Pinger) http.HandlerFunc {
+// healthz reports the process and the database. Upstream states are
+// informational: an unreachable upstream must not fail the container health
+// check and get the gateway restarted.
+func healthz(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 
 		status, dbStatus, code := "ok", "ok", http.StatusOK
-		if err := db.Ping(ctx); err != nil {
+		if err := d.DB.Ping(ctx); err != nil {
 			slog.Warn("healthz: database ping failed", "err", err)
 			status, dbStatus, code = "error", "error", http.StatusServiceUnavailable
 		}
 
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		body := map[string]any{
 			"status":         status,
 			"db":             dbStatus,
 			"heap_alloc_mib": m.HeapAlloc >> 20,
 			"sys_mib":        m.Sys >> 20,
 			"goroutines":     runtime.NumGoroutine(),
-		})
+		}
+		if d.Upstreams != nil {
+			counts := map[string]int{}
+			for _, s := range upstream.AllStates {
+				counts[string(s)] = 0
+			}
+			for s, n := range d.Upstreams.Summary() {
+				counts[string(s)] = n
+			}
+			body["upstreams"] = counts
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(body)
 	}
 }
