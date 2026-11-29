@@ -40,18 +40,33 @@ type Options struct {
 	DownAfter int
 	// Version is reported to upstream servers as the client version.
 	Version string
+	// Tokens supplies OAuth access tokens for oauth servers. Without it,
+	// oauth servers stay in needs_auth.
+	Tokens TokenProvider
 	// OnChange, if set, is called whenever the tools a server offers may
 	// have changed: its list was loaded or changed, its session was lost,
 	// or Sync replaced or removed it. It must not block.
 	OnChange func(serverID int64)
 }
 
+// TokenProvider supplies OAuth access tokens.
+type TokenProvider interface {
+	// HasCredentials reports whether tokens exist for the server, issued
+	// for resource (the server URL).
+	HasCredentials(serverID int64, resource string) bool
+	// Token returns a valid access token, refreshing it first when it is
+	// about to expire or when force is set. It returns an error wrapping
+	// ErrNeedsAuth when only a new authorization can help.
+	Token(ctx context.Context, sv *store.Server, force bool) (string, error)
+}
+
 // Pool owns the upstream sessions. It is safe for concurrent use.
 type Pool struct {
-	opts Options
-	log  *slog.Logger
-	base http.RoundTripper
-	impl *mcp.Implementation
+	opts   Options
+	log    *slog.Logger
+	base   http.RoundTripper
+	impl   *mcp.Implementation
+	tokens TokenProvider
 
 	onChange atomic.Pointer[func(int64)]
 
@@ -87,11 +102,12 @@ func New(opts Options) *Pool {
 		opts.Version = "dev"
 	}
 	return &Pool{
-		opts: opts,
-		log:  opts.Logger,
-		base: opts.Transport,
-		impl: &mcp.Implementation{Name: "centralmcp", Version: opts.Version},
-		ups:  map[int64]*upstream{},
+		opts:   opts,
+		log:    opts.Logger,
+		base:   opts.Transport,
+		impl:   &mcp.Implementation{Name: "centralmcp", Version: opts.Version},
+		tokens: opts.Tokens,
+		ups:    map[int64]*upstream{},
 	}
 }
 
@@ -160,6 +176,21 @@ func (p *Pool) Sync(servers []*store.Server) {
 		u.stop()
 		p.changed(u.cfg.ID)
 	}
+}
+
+// Restart closes a server's session and starts it afresh with the same
+// configuration, for example after its OAuth credentials changed.
+func (p *Pool) Restart(serverID int64) {
+	p.mu.Lock()
+	old, ok := p.ups[serverID]
+	if !ok || p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.ups[serverID] = newUpstream(p, old.cfg)
+	p.mu.Unlock()
+	old.stop()
+	p.changed(serverID)
 }
 
 // Close stops every session and waits for the supervisors to exit.

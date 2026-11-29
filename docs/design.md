@@ -73,9 +73,9 @@ servers(id, name UNIQUE, url, transport[streamable_http|sse],
 
 oauth_credentials(server_id PK→servers, access_token_enc, refresh_token_enc,
         token_type, expires_at, client_registration_json, discovery_json,
-        updated_at)
+        resource, client_secret_enc, updated_at)
 
-oauth_pending(state PK, server_id, code_verifier_enc, created_at)   -- short-lived
+oauth_pending(state PK, server_id, code_verifier_enc, context_enc, created_at)   -- short-lived
 
 namespaces(id, slug UNIQUE, name)
 namespace_servers(namespace_id, server_id)
@@ -85,7 +85,8 @@ api_keys(id, namespace_id, name, prefix, hash, created_at, last_used_at)
 Rules:
 
 - `auth_mode` is the only source of truth for how a server authenticates. An `oauth` server without valid credentials is "needs authorization"; a `static` server never consults OAuth tables.
-- A failed or abandoned OAuth attempt only lives in `oauth_pending` and expires; it can never change how a server authenticates.
+- A failed or abandoned OAuth attempt only lives in `oauth_pending` and expires; it can never change how a server authenticates. Everything the callback needs (endpoints, client, scopes) is staged sealed in `oauth_pending.context_enc` and copied into `oauth_credentials` only when the attempt succeeds.
+- `oauth_credentials.resource` is the server URL the tokens were issued for; tokens are never sent to another URL (after an edit, the server needs a new authorization). A dynamically registered client's secret is kept sealed in `client_secret_enc`, not in `client_registration_json`. (Added by migration 0002.)
 - Secrets are sealed with AES-GCM; API keys are stored as SHA-256 hashes (keys are high entropy, so a fast hash is fine) and shown once.
 
 ## Runtime behaviour
@@ -105,6 +106,15 @@ Rules:
 - A call to an unreachable upstream returns a tool result with `isError` and a redacted reason; a JSON-RPC error from the upstream is passed through unchanged.
 - Namespace endpoints check the API key (`Authorization: Bearer`) before the slug and answer every failure with the same 401. `last_used_at` is written in the background, at most once a minute per key. Client sessions that send no request for 2 hours are closed; the client then starts a new one.
 - OAuth tokens are refreshed shortly before expiry with one in-flight refresh per server (a mutex is enough in a single process). A refresh rejected by the provider moves the server to `needs_auth`.
+
+## Upstream OAuth
+
+- "Connect" on an oauth server: discover the protected resource metadata (RFC 9728, from the 401 challenge's `resource_metadata` or the well-known paths; the server's origin is the fallback issuer), read the authorization server metadata (RFC 8414 or OIDC), then register a client dynamically (RFC 7591) when the provider supports it, or use the client ID and secret configured on the server. Every attempt registers a fresh client, so a client the provider deleted cannot trap a server in a reconnect loop.
+- Authorization code flow with PKCE (S256) and the `resource` parameter (RFC 8707). The admin gets a link to the provider (not a redirect, which CSP `form-action` and htmx would stop). An `iss` in the response must match the issuer (RFC 9207), and is required when the provider advertises it.
+- `/oauth/callback` is public (it may be the only route exposed to the internet) and needs no admin session: the single-use, 10-minute `state` ties it to an attempt the admin started. It answers with a self-contained page, because the admin UI is often on another host. Unknown, expired and replayed states get the same answer. Before storing tokens the callback checks that the server still uses OAuth at the same URL.
+- Tokens are added by the pool's round tripper on every request, for both transports. They are refreshed when they expire within a minute, with one refresh in flight per server; a rotated refresh token is stored before the new access token is used. A 401 forces one refresh per connect attempt. A refresh rejected by the provider (`invalid_grant`, `invalid_client`, `unauthorized_client`) moves the server to `needs_auth` and stops retrying until it is reconnected; network errors and 5xx are retried with backoff.
+- Changing an oauth server's URL or client, leaving the oauth mode, or deleting the server removes its tokens and pending attempts.
+- The SDK's `auth.AuthorizationCodeHandler` is not used: it runs the whole flow inside one call and waits for the code in-process, while here the flow spans two HTTP requests, possibly across a restart, so its state lives in the database. Its `OAuthHandler` is not used either: only the streamable transport supports it, and the gateway needs the same behaviour on SSE. Discovery and registration use the SDK's `oauthex` and `auth` helpers; code exchange and refresh use `golang.org/x/oauth2`.
 
 ## Admin UI
 

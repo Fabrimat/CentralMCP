@@ -26,6 +26,34 @@
 </section>
 {{end}}
 
+{{with $s.OAuth}}
+<section class="card">
+  <h2>OAuth connection</h2>
+  {{if .Connected}}
+  <p>Connected{{if .Issuer}} to <code>{{.Issuer}}</code>{{end}}. Access token expires {{until .ExpiresAt}}{{if .CanRefresh}}, renewed automatically{{else}}; there is no refresh token, so reconnect when it expires{{end}}.</p>
+  {{else}}
+  <p>Not connected. Connect to authorize CentralMCP with the provider.</p>
+  {{end}}
+  {{if $s.OAuthURL}}
+  <p><a class="button" href="{{$s.OAuthURL}}" rel="noreferrer">Continue to the provider</a></p>
+  <p class="hint">After you approve, the provider sends you to <code>{{$s.RedirectURI}}</code>, which confirms the connection.</p>
+  {{end}}
+  <div class="actions">
+    <form method="post" action="/admin/servers/{{$s.ID}}/oauth/connect">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button type="submit">{{if .Connected}}Reconnect{{else}}Connect{{end}}</button>
+    </form>
+    {{if .Connected}}
+    <form method="post" action="/admin/servers/{{$s.ID}}/oauth/disconnect" hx-confirm="Disconnect? The stored tokens are deleted.">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button type="submit" class="danger">Disconnect</button>
+    </form>
+    {{end}}
+  </div>
+  {{if $s.RedirectURI}}<p class="hint">For providers without dynamic client registration, register <code>{{$s.RedirectURI}}</code> as the redirect URI and enter the client ID and secret below.</p>{{end}}
+</section>
+{{end}}
+
 <form method="post" action="{{if $s.New}}/admin/servers{{else}}/admin/servers/{{$s.ID}}{{end}}" class="card form">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
 
@@ -69,7 +97,7 @@
 
     <div class="mode">
       <h3>OAuth</h3>
-      <p class="hint">Client settings are only needed when the provider does not support dynamic client registration.</p>
+      <p class="hint">Client settings are only needed when the provider does not support dynamic client registration. Changing the URL or the client disconnects the server.</p>
       <label for="oauth_client_id">Client ID</label>
       <input id="oauth_client_id" name="oauth_client_id" value="{{$s.OAuthClientID}}" autocomplete="off">
       <label for="oauth_client_secret">Client secret</label>

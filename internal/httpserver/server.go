@@ -33,6 +33,8 @@ type Deps struct {
 	Gateway http.Handler
 	// Admin serves /admin/. Optional.
 	Admin http.Handler
+	// OAuthCallback serves /oauth/callback. Optional.
+	OAuthCallback http.Handler
 }
 
 // New returns the root handler. Later milestones mount the MCP namespace
@@ -42,6 +44,9 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("GET /healthz", healthz(d))
 	if d.Gateway != nil {
 		mux.Handle("/n/{slug}/mcp", d.Gateway)
+	}
+	if d.OAuthCallback != nil {
+		mux.Handle("/oauth/callback", d.OAuthCallback)
 	}
 	if d.Admin != nil {
 		mux.Handle("/admin/", d.Admin)

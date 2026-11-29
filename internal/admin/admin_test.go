@@ -22,6 +22,7 @@ import (
 
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
+	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
@@ -153,6 +154,8 @@ var allRoutes = []struct{ method, path string }{
 	{"POST", "/admin/servers/1"},
 	{"POST", "/admin/servers/1/delete"},
 	{"POST", "/admin/servers/1/check"},
+	{"POST", "/admin/servers/1/oauth/connect"},
+	{"POST", "/admin/servers/1/oauth/disconnect"},
 	{"GET", "/admin/namespaces"},
 	{"GET", "/admin/namespaces/new"},
 	{"POST", "/admin/namespaces"},
@@ -618,5 +621,77 @@ func TestPartialNamespaceSaveStillReloads(t *testing.T) {
 	}
 	if e.reloads.n.Load() != before+1 {
 		t.Fatal("stored rename was not applied with a reload")
+	}
+}
+
+type fakeOAuth struct {
+	started, disconnected atomic.Int32
+	connected             atomic.Bool
+}
+
+func (f *fakeOAuth) Start(context.Context, int64) (string, error) {
+	f.started.Add(1)
+	return "https://provider.example/authorize?state=abc", nil
+}
+
+func (f *fakeOAuth) Disconnect(context.Context, int64) error {
+	f.disconnected.Add(1)
+	f.connected.Store(false)
+	return nil
+}
+
+func (f *fakeOAuth) Status(context.Context, *store.Server) oauth.Status {
+	if f.connected.Load() {
+		return oauth.Status{Connected: true, ExpiresAt: time.Now().Add(time.Hour), CanRefresh: true, Issuer: "https://provider.example"}
+	}
+	return oauth.Status{}
+}
+
+func TestOAuthConnection(t *testing.T) {
+	e := newEnv(t)
+	fo := &fakeOAuth{}
+	e.adm.opts.OAuth = fo
+	e.adm.opts.OAuthRedirectURI = "https://mcp.example.test/oauth/callback"
+	e.login()
+	ctx := context.Background()
+	e.post("/admin/servers", url.Values{"name": {"o"}, "url": {"https://o.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}})
+	sv, _ := e.store().GetServerByName(ctx, "o")
+	path := "/admin/servers/" + itoa(sv.ID)
+
+	_, body := e.get(path)
+	if !strings.Contains(body, "Not connected") || !strings.Contains(body, "https://mcp.example.test/oauth/callback") {
+		t.Fatal("oauth card missing")
+	}
+	_, body = e.post(path+"/oauth/connect", nil)
+	if !strings.Contains(body, `href="https://provider.example/authorize?state=abc"`) || fo.started.Load() != 1 {
+		t.Fatalf("connect page: %s", body)
+	}
+
+	fo.connected.Store(true)
+	_, body = e.get(path)
+	if !strings.Contains(body, "Connected to") || !strings.Contains(body, "Reconnect") {
+		t.Fatal("connected state not shown")
+	}
+	e.post(path+"/oauth/disconnect", nil)
+	if fo.disconnected.Load() != 1 {
+		t.Fatal("disconnect not called")
+	}
+
+	// Editing the URL drops the tokens; editing the scopes does not.
+	e.post(path, url.Values{"name": {"o"}, "url": {"https://o.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}, "oauth_scopes": {"read"}})
+	if fo.disconnected.Load() != 1 {
+		t.Fatal("a scope edit dropped the tokens")
+	}
+	e.post(path, url.Values{"name": {"o"}, "url": {"https://other.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}})
+	if fo.disconnected.Load() != 2 {
+		t.Fatal("a URL change kept the tokens")
+	}
+	e.post(path, url.Values{"name": {"o"}, "url": {"https://other.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"none"}, "enabled": {"on"}})
+	if fo.disconnected.Load() != 3 {
+		t.Fatal("leaving oauth kept the tokens")
 	}
 }
