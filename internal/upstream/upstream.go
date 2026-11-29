@@ -46,6 +46,7 @@ type upstream struct {
 	nextAttempt time.Time
 	session     *mcp.ClientSession
 	tools       []*mcp.Tool
+	catalog     Catalog
 	attempt     chan struct{} // closed when the current connect attempt ends
 }
 
@@ -348,13 +349,10 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 	client := mcp.NewClient(u.pool.impl, &mcp.ClientOptions{
 		Logger:       u.pool.opts.SDKLogger,
 		Capabilities: &mcp.ClientCapabilities{},
-		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
-			// Only signal: the supervisor does the refresh.
-			select {
-			case u.refresh <- struct{}{}:
-			default:
-			}
-		},
+		// Only signal: the supervisor does the refresh.
+		ToolListChangedHandler:     func(context.Context, *mcp.ToolListChangedRequest) { u.signalRefresh() },
+		PromptListChangedHandler:   func(context.Context, *mcp.PromptListChangedRequest) { u.signalRefresh() },
+		ResourceListChangedHandler: func(context.Context, *mcp.ResourceListChangedRequest) { u.signalRefresh() },
 	})
 
 	// The SSE transport ties its event stream to the context given to
@@ -384,10 +382,16 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 		closeSession()
 		return nil, nil, u.classify(fmt.Errorf("tools/list: %w", err))
 	}
+	catalog, err := u.listCatalog(cs)
+	if err != nil {
+		closeSession()
+		return nil, nil, err
+	}
 
 	u.mu.Lock()
 	u.session = cs
 	u.tools = tools
+	u.catalog = catalog
 	u.nextAttempt = time.Time{}
 	u.lastSuccess = time.Now()
 	u.setStateLocked(StateOK)
@@ -469,15 +473,30 @@ func (u *upstream) serve(cs *mcp.ClientSession) error {
 			u.pool.log.Warn("upstream tool refresh failed", "server", u.cfg.Name, "err", redactURLs(err.Error()))
 			continue
 		}
+		catalog, err := u.listCatalog(cs)
+		if err != nil {
+			if u.ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
 		u.mu.Lock()
-		changed := !sameTools(u.tools, tools)
+		changed := !sameTools(u.tools, tools) || !sameJSON(u.catalog, catalog)
 		u.tools = tools
+		u.catalog = catalog
 		u.lastSuccess = time.Now()
 		u.mu.Unlock()
 		if changed {
 			u.pool.log.Info("upstream tools changed", "server", u.cfg.Name, "tools", len(tools))
 			u.pool.changed(u.cfg.ID)
 		}
+	}
+}
+
+func (u *upstream) signalRefresh() {
+	select {
+	case u.refresh <- struct{}{}:
+	default:
 	}
 }
 
