@@ -166,6 +166,9 @@ var allRoutes = []struct{ method, path string }{
 	{"POST", "/admin/namespaces/1/delete"},
 	{"POST", "/admin/namespaces/1/keys"},
 	{"POST", "/admin/namespaces/1/keys/1/delete"},
+	{"GET", "/admin/settings"},
+	{"POST", "/admin/settings/keys"},
+	{"POST", "/admin/settings/keys/1/delete"},
 	{"POST", "/admin/logout"},
 }
 

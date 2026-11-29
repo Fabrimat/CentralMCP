@@ -15,6 +15,7 @@
   <nav>
     <a href="/admin/servers"{{if eq .Nav "servers"}} aria-current="page"{{end}}>Servers</a>
     <a href="/admin/namespaces"{{if eq .Nav "namespaces"}} aria-current="page"{{end}}>Namespaces</a>
+    <a href="/admin/settings"{{if eq .Nav "settings"}} aria-current="page"{{end}}>Settings</a>
   </nav>
   <form method="post" action="/admin/logout" class="logout">
     <input type="hidden" name="csrf" value="{{.CSRF}}">

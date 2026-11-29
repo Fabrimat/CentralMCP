@@ -62,6 +62,9 @@ type Options struct {
 	OAuth OAuth
 	// OAuthRedirectURI is shown for providers that need it registered.
 	OAuthRedirectURI string
+	// AdminMCP says whether the admin MCP endpoint is switched on; the
+	// settings page shows it next to the admin API keys.
+	AdminMCP bool
 }
 
 // Admin is the admin UI handler.
@@ -145,6 +148,10 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/namespaces/{id}/delete", a.deleteNamespace)
 	mux.HandleFunc("POST /admin/namespaces/{id}/keys", a.createKey)
 	mux.HandleFunc("POST /admin/namespaces/{id}/keys/{kid}/delete", a.deleteKey)
+
+	mux.HandleFunc("GET /admin/settings", a.settings)
+	mux.HandleFunc("POST /admin/settings/keys", a.createAdminKey)
+	mux.HandleFunc("POST /admin/settings/keys/{kid}/delete", a.deleteAdminKey)
 
 	cop := http.NewCrossOriginProtection()
 	return securityHeaders(cop.Handler(a.requireSession(mux)))
@@ -284,6 +291,7 @@ func (a *Admin) parseTemplates() error {
 		"namespaces":      {"templates/layout.html", "templates/namespaces.html"},
 		"namespace_new":   {"templates/layout.html", "templates/namespace_new.html"},
 		"namespace":       {"templates/layout.html", "templates/namespace.html"},
+		"settings":        {"templates/layout.html", "templates/settings.html"},
 	}
 	a.pages = map[string]*template.Template{}
 	for name, files := range pages {
