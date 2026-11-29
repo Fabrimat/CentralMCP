@@ -47,7 +47,7 @@ docker compose -f compose.example.yml up --build
 
 ## Admin MCP endpoint
 
-With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them. See `docs/design.md`.
+With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them, and moving a server to another host requires re-entering or clearing its secrets. See `docs/design.md`.
 
 ## Develop
 

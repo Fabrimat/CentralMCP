@@ -332,8 +332,8 @@ func TestNamespacesAndKeysThroughMCP(t *testing.T) {
 	// A key can only be revoked through its own namespace.
 	ok(t, cs, "create_namespace", map[string]any{"slug": "other", "name": "Other"}, nil)
 	before = e.reloads.n.Load()
-	fails(t, cs, "revoke_api_key", map[string]any{"slug": "other", "key_id": key.ID})
-	ok(t, cs, "revoke_api_key", map[string]any{"slug": "dev", "key_id": key.ID}, nil)
+	fails(t, cs, "revoke_api_key", map[string]any{"slug": "other", "key_id": key.ID, "confirm": true})
+	ok(t, cs, "revoke_api_key", map[string]any{"slug": "dev", "key_id": key.ID, "confirm": true}, nil)
 	if resp := rawPost(t, e.srv.URL+"/n/dev/mcp", key.Key); resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("revoked key: %d", resp.StatusCode)
 	}
@@ -387,12 +387,12 @@ func TestOAuthThroughMCP(t *testing.T) {
 	}
 	fails(t, cs, "complete_oauth_manual", map[string]any{"name": "plain", "redirect_url": pasted})
 
-	ok(t, cs, "disconnect_oauth", map[string]any{"name": "o"}, nil)
+	ok(t, cs, "disconnect_oauth", map[string]any{"name": "o", "confirm": true}, nil)
 	if e.oauth.disconnected.Load() != 1 {
 		t.Fatal("disconnect not called")
 	}
 	// A URL change drops the tokens, like in the web admin.
-	ok(t, cs, "update_server", map[string]any{"name": "o", "url": "https://o2.test/mcp"}, nil)
+	ok(t, cs, "update_server", map[string]any{"name": "o", "url": "https://o2.test/mcp", "oauth_client_secret": markerSecret}, nil)
 	if e.oauth.disconnected.Load() != 2 {
 		t.Fatal("a URL change kept the tokens")
 	}
@@ -526,16 +526,16 @@ func TestNoToolReturnsASecret(t *testing.T) {
 		{"set_server_enabled", map[string]any{"name": "st2", "enabled": false}},
 		{"start_oauth", map[string]any{"name": "oa"}},
 		{"complete_oauth_manual", map[string]any{"name": "oa", "redirect_url": "http://127.0.0.1:9/cb?code=" + markerCode}},
-		{"disconnect_oauth", map[string]any{"name": "oa"}},
+		{"disconnect_oauth", map[string]any{"name": "oa", "confirm": true}},
 		{"create_namespace", map[string]any{"slug": "dev", "name": "Dev"}},
 		{"update_namespace", map[string]any{"slug": "dev", "name": "Dev 2"}},
 		{"set_namespace_servers", map[string]any{"slug": "dev", "servers": []string{"st", "oa"}}},
 		{"list_namespaces", nil},
 		{"list_api_keys", map[string]any{"slug": "dev"}},
 		{"create_api_key", map[string]any{"slug": "dev", "name": "k"}},
-		{"revoke_api_key", map[string]any{"slug": "dev", "key_id": 1}},
+		{"revoke_api_key", map[string]any{"slug": "dev", "key_id": 1, "confirm": true}},
 		{"add_namespace_identity", map[string]any{"slug": "dev", "identity": "alice@example.com"}},
-		{"remove_namespace_identity", map[string]any{"slug": "dev", "identity": "alice@example.com"}},
+		{"remove_namespace_identity", map[string]any{"slug": "dev", "identity": "alice@example.com", "confirm": true}},
 		{"delete_namespace", map[string]any{"slug": "dev", "confirm": true}},
 		{"delete_server", map[string]any{"name": "st2", "confirm": true}},
 		{"list_servers", nil},
@@ -590,11 +590,12 @@ func TestNamespaceIdentityTools(t *testing.T) {
 	fails(t, cs, "add_namespace_identity", map[string]any{"slug": "dev", "identity": "nobody"})
 	fails(t, cs, "add_namespace_identity", map[string]any{"slug": "ghost", "identity": "a@example.com"})
 
-	ok(t, cs, "remove_namespace_identity", map[string]any{"slug": "dev", "identity": "tag:example"}, &nso)
+	fails(t, cs, "remove_namespace_identity", map[string]any{"slug": "dev", "identity": "tag:example"})
+	ok(t, cs, "remove_namespace_identity", map[string]any{"slug": "dev", "identity": "tag:example", "confirm": true}, &nso)
 	if len(nso.Namespace.Identities) != 1 {
 		t.Fatalf("after remove = %+v", nso.Namespace)
 	}
-	fails(t, cs, "remove_namespace_identity", map[string]any{"slug": "dev", "identity": "tag:example"})
+	fails(t, cs, "remove_namespace_identity", map[string]any{"slug": "dev", "identity": "tag:example", "confirm": true})
 	if e.reloads.n.Load() != before {
 		t.Fatal("identity operations reloaded the gateway")
 	}

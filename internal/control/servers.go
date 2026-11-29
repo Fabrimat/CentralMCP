@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -220,10 +221,29 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 	if sv.AuthMode != store.AuthOAuth {
 		sv.OAuthClientSecret = ""
 	}
+	if base.ID != 0 && originOf(base.URL) != originOf(sv.URL) {
+		// Secrets are sent to the server's own origin only. A moved server
+		// would send the stored ones to a new host.
+		kept := (sv.StaticBearer != "" && in.ClearBearer == false && strings.TrimSpace(in.StaticBearer) == "") ||
+			(len(sv.StaticHeaders) > 0 && !in.ClearHeaders && len(in.StaticHeaders) == 0) ||
+			(sv.OAuthClientSecret != "" && !in.ClearClientSecret && strings.TrimSpace(in.OAuthClientSecret) == "")
+		if kept {
+			return &sv, invalidf("Moving a server to another host requires re-entering or clearing its secrets (bearer token, static headers, client secret).")
+		}
+	}
 	if sv.AuthMode == store.AuthStatic && sv.StaticBearer == "" && len(sv.StaticHeaders) == 0 {
 		return &sv, invalidf("Static auth needs a bearer token or at least one header.")
 	}
 	return &sv, nil
+}
+
+// originOf is the scheme and host (with port) of a URL, lowercased.
+func originOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
 func copyMap(m map[string]string) map[string]string {

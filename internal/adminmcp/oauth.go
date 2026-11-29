@@ -10,6 +10,11 @@ type startOAuthOut struct {
 	ManualCompletion bool   `json:"manual_completion" jsonschema:"true: the provider redirects to a loopback address, so the person must paste the final address back with complete_oauth_manual"`
 }
 
+type disconnectOAuthIn struct {
+	Name    string `json:"name" jsonschema:"the server name"`
+	Confirm bool   `json:"confirm" jsonschema:"must be true: the stored tokens are removed and the server needs a new authorization"`
+}
+
 type completeOAuthIn struct {
 	Name        string `json:"name" jsonschema:"the server name"`
 	RedirectURL string `json:"redirect_url" jsonschema:"the full address the browser ended up on after approving (it carries the authorization code)"`
@@ -51,11 +56,14 @@ func (h *Handler) registerOAuthTools() {
 		})
 
 	tool(h, "disconnect_oauth",
-		"Remove the stored OAuth tokens and pending authorizations of a server. The server then needs a new authorization.",
-		false, func(ctx context.Context, in nameIn) (ack, string, error) {
+		"Remove the stored OAuth tokens and pending authorizations of a server. The server then needs a new authorization. confirm must be true.",
+		false, func(ctx context.Context, in disconnectOAuthIn) (ack, string, error) {
 			sv, err := h.svc.ServerByName(ctx, in.Name)
 			if err != nil {
 				return ack{}, "", err
+			}
+			if !in.Confirm {
+				return ack{}, "", invalid("Nothing was changed: confirm must be true.")
 			}
 			if err := h.svc.OAuthDisconnect(ctx, sv.ID); err != nil {
 				return ack{}, "", err

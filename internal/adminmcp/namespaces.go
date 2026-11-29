@@ -46,6 +46,7 @@ type updateNamespaceIn struct {
 type setNamespaceServersIn struct {
 	Slug    string   `json:"slug" jsonschema:"the namespace"`
 	Servers []string `json:"servers" jsonschema:"names of the servers that make up the namespace; replaces the current members"`
+	Confirm bool     `json:"confirm,omitempty" jsonschema:"must be true to set an empty list, which removes every member"`
 }
 
 type deleteNamespaceIn struct {
@@ -56,6 +57,12 @@ type deleteNamespaceIn struct {
 type identityIn struct {
 	Slug     string `json:"slug" jsonschema:"the namespace"`
 	Identity string `json:"identity" jsonschema:"a Tailscale login name (user@example.com) or a tag (tag:example)"`
+}
+
+type removeIdentityIn struct {
+	Slug     string `json:"slug" jsonschema:"the namespace"`
+	Identity string `json:"identity" jsonschema:"the login name or tag to remove"`
+	Confirm  bool   `json:"confirm" jsonschema:"must be true: callers identified by it are refused"`
 }
 
 type slugIn struct {
@@ -87,8 +94,9 @@ type createKeyOut struct {
 }
 
 type revokeKeyIn struct {
-	Slug  string `json:"slug" jsonschema:"the namespace the key belongs to"`
-	KeyID int64  `json:"key_id" jsonschema:"the key ID from list_api_keys"`
+	Slug    string `json:"slug" jsonschema:"the namespace the key belongs to"`
+	KeyID   int64  `json:"key_id" jsonschema:"the key ID from list_api_keys"`
+	Confirm bool   `json:"confirm" jsonschema:"must be true: clients using the key are refused"`
 }
 
 func (h *Handler) namespaceInfo(ctx context.Context, ns *store.Namespace) (namespaceInfo, error) {
@@ -169,11 +177,14 @@ func (h *Handler) registerNamespaceTools() {
 		})
 
 	tool(h, "set_namespace_servers",
-		"Replace the member servers of a namespace.",
+		"Replace the member servers of a namespace. An empty list needs confirm=true.",
 		false, func(ctx context.Context, in setNamespaceServersIn) (namespaceOut, string, error) {
 			ns, err := h.svc.NamespaceBySlug(ctx, in.Slug)
 			if err != nil {
 				return namespaceOut{}, "", err
+			}
+			if len(in.Servers) == 0 && !in.Confirm {
+				return namespaceOut{}, "", invalid("Nothing was changed: an empty list removes every member, confirm must be true.")
 			}
 			ids, err := h.svc.ServerIDs(ctx, in.Servers)
 			if err != nil {
@@ -237,11 +248,14 @@ func (h *Handler) registerNamespaceTools() {
 		})
 
 	tool(h, "revoke_api_key",
-		"Revoke an API key of a namespace. Clients using it are refused from their next request.",
+		"Revoke an API key of a namespace. Clients using it are refused from their next request. Irreversible: confirm must be true.",
 		false, func(ctx context.Context, in revokeKeyIn) (ack, string, error) {
 			ns, err := h.svc.NamespaceBySlug(ctx, in.Slug)
 			if err != nil {
 				return ack{}, "", err
+			}
+			if !in.Confirm {
+				return ack{}, "", invalid("Nothing was revoked: confirm must be true.")
 			}
 			if err := h.svc.RevokeAPIKey(ctx, ns.ID, in.KeyID); err != nil {
 				return ack{}, "", err
@@ -264,11 +278,14 @@ func (h *Handler) registerNamespaceTools() {
 		})
 
 	tool(h, "remove_namespace_identity",
-		"Remove a tailnet identity from a namespace. Callers identified by it are refused from their next request.",
-		false, func(ctx context.Context, in identityIn) (namespaceOut, string, error) {
+		"Remove a tailnet identity from a namespace. Callers identified by it are refused from their next request. Irreversible: confirm must be true.",
+		false, func(ctx context.Context, in removeIdentityIn) (namespaceOut, string, error) {
 			ns, err := h.svc.NamespaceBySlug(ctx, in.Slug)
 			if err != nil {
 				return namespaceOut{}, "", err
+			}
+			if !in.Confirm {
+				return namespaceOut{}, "", invalid("Nothing was removed: confirm must be true.")
 			}
 			if err := h.svc.RemoveNamespaceIdentity(ctx, ns.ID, in.Identity); err != nil {
 				return namespaceOut{}, "", err

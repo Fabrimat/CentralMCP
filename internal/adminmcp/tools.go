@@ -39,6 +39,22 @@ func trunc(s string, n int) (string, bool) {
 	return string(r[:n]) + "...", true
 }
 
+// scrub replaces the server's own stored secret values (at least 8
+// characters) in text that came from the upstream, in case it echoes what
+// it received.
+func scrub(sv *store.Server, s string) string {
+	secrets := []string{sv.StaticBearer, sv.OAuthClientSecret}
+	for _, v := range sv.StaticHeaders {
+		secrets = append(secrets, v)
+	}
+	for _, v := range secrets {
+		if len(v) >= 8 {
+			s = strings.ReplaceAll(s, v, "[redacted]")
+		}
+	}
+	return s
+}
+
 func cut(s string, n int) string { out, _ := trunc(s, n); return out }
 
 // tool registers a typed tool whose handler returns the structured output
@@ -220,7 +236,7 @@ type eventsOut struct {
 }
 
 type toolInfo struct {
-	Name string `json:"name" jsonschema:"tool name as the upstream reports it (untrusted, truncated)"`
+	Name string `json:"untrusted_upstream_name" jsonschema:"tool name as the upstream reports it, truncated"`
 	Desc string `json:"untrusted_upstream_text,omitempty" jsonschema:"the tool description, truncated"`
 }
 
@@ -317,7 +333,7 @@ func (h *Handler) registerReadTools() {
 			}
 			tools, err := h.svc.CheckServer(ctx, sv.ID)
 			if err != nil {
-				msg := cut(err.Error(), maxErrorText)
+				msg := cut(scrub(sv, err.Error()), maxErrorText)
 				return checkOut{Tools: []toolInfo{}, Err: msg}, sv.Name + ": check failed.", nil
 			}
 			out := checkOut{OK: true, ToolCount: len(tools), Tools: []toolInfo{}}
@@ -326,7 +342,7 @@ func (h *Handler) registerReadTools() {
 					out.Truncated = true
 					break
 				}
-				out.Tools = append(out.Tools, toolInfo{Name: cut(t.Name, maxNameText), Desc: cut(t.Description, maxDescText)})
+				out.Tools = append(out.Tools, toolInfo{Name: cut(scrub(sv, t.Name), maxNameText), Desc: cut(scrub(sv, t.Description), maxDescText)})
 			}
 			return out, fmt.Sprintf("%s is reachable, %d tools.", sv.Name, len(tools)), nil
 		})
@@ -356,9 +372,10 @@ func (h *Handler) registerReadTools() {
 			}
 			res, err := h.svc.CallTool(ctx, sv.ID, in.Tool, in.Arguments)
 			if err != nil {
-				return testToolOut{Text: cut(err.Error(), maxErrorText)}, sv.Name + ": the call failed.", nil
+				return testToolOut{Text: cut(scrub(sv, err.Error()), maxErrorText)}, sv.Name + ": the call failed.", nil
 			}
-			text, truncated := resultText(res)
+			// Scrub before cutting, so a secret straddling the cut leaves no prefix.
+			text, truncated := trunc(scrub(sv, resultFull(res)), maxResultText)
 			out := testToolOut{Called: true, IsError: res.IsError, Text: text, Truncated: truncated}
 			if res.IsError {
 				return out, sv.Name + ": the tool answered with an error.", nil
@@ -367,8 +384,8 @@ func (h *Handler) registerReadTools() {
 		})
 }
 
-// resultText flattens a tool result to text, cut to maxResultText runes.
-func resultText(res *mcp.CallToolResult) (string, bool) {
+// resultFull flattens a tool result to text.
+func resultFull(res *mcp.CallToolResult) string {
 	var parts []string
 	for _, c := range res.Content {
 		switch c := c.(type) {
@@ -383,5 +400,5 @@ func resultText(res *mcp.CallToolResult) (string, bool) {
 			parts = append(parts, "structured: "+string(b))
 		}
 	}
-	return trunc(strings.Join(parts, "\n"), maxResultText)
+	return strings.Join(parts, "\n")
 }
