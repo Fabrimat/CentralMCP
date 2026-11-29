@@ -48,6 +48,7 @@ type Store interface {
 	ListNamespaces(ctx context.Context) ([]*store.Namespace, error)
 	ListNamespaceServers(ctx context.Context, namespaceID int64) ([]*store.Server, error)
 	LookupAPIKey(ctx context.Context, key string) (*store.APIKey, error)
+	NamespaceIDsByIdentity(ctx context.Context, identities []string) ([]int64, error)
 	TouchAPIKey(ctx context.Context, id int64, t time.Time) error
 	PutServerCatalog(ctx context.Context, c *store.ServerCatalog) error
 	ListServerCatalogs(ctx context.Context) ([]*store.ServerCatalog, error)
@@ -236,37 +237,62 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "shutting down", http.StatusServiceUnavailable)
 		return
 	}
-	key, ok := bearerToken(r)
-	if !ok {
-		unauthorized(w)
-		return
-	}
-	k, err := g.store.LookupAPIKey(r.Context(), key)
-	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			g.log.Error("api key lookup failed", "err", err)
+	slug := r.PathValue("slug")
+	var nsID, keyID int64
+	var keyPrefix string
+	// A request without any Authorization header on the tailnet listener may
+	// be identified by its tailnet peer. A header that is present but not a
+	// valid key is never second-guessed: it gets the usual 401. The alias
+	// always needs a key.
+	if len(r.Header.Values("Authorization")) == 0 && slug == "" {
+		id, ok, err := g.identityNamespace(r)
+		if err != nil {
+			g.log.Error("namespace identity lookup failed", "err", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		unauthorized(w)
-		return
+		if !ok {
+			unauthorized(w)
+			return
+		}
+		nsID = id
+	} else {
+		key, ok := bearerToken(r)
+		if !ok {
+			unauthorized(w)
+			return
+		}
+		k, err := g.store.LookupAPIKey(r.Context(), key)
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				g.log.Error("api key lookup failed", "err", err)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			unauthorized(w)
+			return
+		}
+		nsID, keyID, keyPrefix = k.NamespaceID, k.ID, k.Prefix
 	}
 
 	g.mu.RLock()
 	var ns *namespace
-	if slug := r.PathValue("slug"); slug != "" {
+	if slug != "" {
 		ns = g.bySlug[slug]
 	} else {
-		// The single endpoint: the key picks the namespace.
-		ns = g.byID[k.NamespaceID]
+		// The single endpoint: the key (or tailnet identity) picks the
+		// namespace.
+		ns = g.byID[nsID]
 	}
 	g.mu.RUnlock()
-	if ns == nil || ns.id != k.NamespaceID {
-		g.log.Info("api key used outside its namespace", "key_prefix", k.Prefix, "path", r.URL.Path)
+	if ns == nil || ns.id != nsID {
+		g.log.Info("api key used outside its namespace", "key_prefix", keyPrefix, "path", r.URL.Path)
 		unauthorized(w)
 		return
 	}
-	g.touch.mark(k.ID)
+	if keyID != 0 {
+		g.touch.mark(keyID)
+	}
 	ns.handler.ServeHTTP(w, r)
 }
 

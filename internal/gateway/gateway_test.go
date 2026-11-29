@@ -154,7 +154,9 @@ type headerTransport struct {
 
 func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
-	r.Header.Set("Authorization", "Bearer "+h.key)
+	if h.key != "" {
+		r.Header.Set("Authorization", "Bearer "+h.key)
+	}
 	return h.base.RoundTrip(r)
 }
 
