@@ -94,9 +94,11 @@ type Manager struct {
 
 	// Background refresher; see keepalive.go.
 	kaMin, kaScan, kaBackoff time.Duration
-	kaMu                     sync.Mutex
-	kaCancel                 context.CancelFunc
-	kaWG                     sync.WaitGroup
+	// strikeGap is the least time between two counted soft failures.
+	strikeGap time.Duration
+	kaMu      sync.Mutex
+	kaCancel  context.CancelFunc
+	kaWG      sync.WaitGroup
 
 	mu     sync.Mutex
 	locks  map[int64]*sync.Mutex
@@ -124,6 +126,9 @@ type session struct {
 	issuedAt time.Time
 	due      time.Time
 	kaNext   time.Time
+	kaFails  int // failed background attempts since the last success
+	// strikeAt is when the last soft failure was counted as a strike.
+	strikeAt time.Time
 }
 
 // New returns a manager. Call LoadIndex before the pool's first Sync so
@@ -140,6 +145,7 @@ func New(st Store, opts Options) *Manager {
 		locks: map[int64]*sync.Mutex{}, cached: map[int64]*session{}, hasCr: map[int64]string{},
 		pending: map[int64]bool{}, kaMin: keepAliveMin, kaScan: keepAliveScan, kaBackoff: keepAliveBackoff,
 		persistBackoff: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond},
+		strikeGap:      strikeGap,
 	}
 }
 
@@ -549,7 +555,7 @@ func (m *Manager) complete(ctx context.Context, p *store.OAuthPending, ac *attem
 	tok, err := ac.config().Exchange(context.WithValue(ctx, oauth2.HTTPClient, m.http), code,
 		append([]oauth2.AuthCodeOption{oauth2.VerifierOption(p.CodeVerifier)}, ac.resourceOptions()...)...)
 	if err != nil {
-		return "", &CallbackError{Msg: "Exchanging the authorization code failed: " + upstream.RedactURLs(oauthErrorText(err))}
+		return "", &CallbackError{Msg: "Exchanging the authorization code failed: " + sanitizeText(upstream.RedactURLs(oauthErrorText(err)), 300)}
 	}
 
 	creds, err := credentialsFrom(sv.ID, ac, tok)
@@ -611,15 +617,18 @@ func (m *Manager) Disconnect(ctx context.Context, serverID int64) error {
 	l := m.lock(serverID)
 	l.Lock()
 	err := m.store.DeleteOAuthState(ctx, serverID)
+	if err != nil {
+		// Nothing was deleted: the session and the index stay as they
+		// are, consistent with the database.
+		l.Unlock()
+		return err
+	}
 	m.mu.Lock()
 	delete(m.cached, serverID)
 	delete(m.pending, serverID)
 	m.mu.Unlock()
 	m.setIndex(serverID, "")
 	l.Unlock()
-	if err != nil {
-		return err
-	}
 	m.changed(serverID)
 	return nil
 }

@@ -159,6 +159,9 @@ func (u *upstream) cachedTools() []*mcp.Tool {
 // transport failures count; errors returned by the tool itself or caused by
 // the caller's own context do not change health.
 func (u *upstream) reportCallError(ctx context.Context, cs *mcp.ClientSession, err error) {
+	if errors.Is(context.Cause(ctx), ErrCallTimeout) {
+		return // our own timeout: no answer came, so no success either
+	}
 	if !isTransportError(ctx, err) {
 		u.markSuccess()
 		return

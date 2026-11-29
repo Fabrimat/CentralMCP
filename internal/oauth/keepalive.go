@@ -25,6 +25,12 @@ const (
 	// keepAliveBackoff is the base wait after a failed proactive refresh,
 	// doubled per further failure up to 16 times.
 	keepAliveBackoff = 30 * time.Second
+	// keepAliveBackoffMax caps that backoff.
+	keepAliveBackoffMax = 10 * time.Minute
+	// strikeGap is the least time between two counted soft failures
+	// (answers without a usable error code), so a short blip of the
+	// provider cannot kill a grant.
+	strikeGap = time.Minute
 )
 
 // issued records that the session's tokens were issued at t and schedules
@@ -110,7 +116,8 @@ func (m *Manager) StartKeepAlive() {
 
 // Close stops the background refresher and waits for it, including a
 // refresh in flight, which is always allowed to finish and store its
-// tokens.
+// tokens. Then it makes one last, bounded attempt to store tokens that a
+// failed write left only in memory.
 func (m *Manager) Close() {
 	m.kaMu.Lock()
 	cancel := m.kaCancel
@@ -119,6 +126,40 @@ func (m *Manager) Close() {
 		cancel()
 	}
 	m.kaWG.Wait()
+	m.flushPending()
+}
+
+// flushPending stores the tokens of every session marked persist pending,
+// one attempt each. It is bounded but not instant: each write has its own
+// timeout (see persist), so with the store unreachable shutdown can take
+// that long per pending server.
+func (m *Manager) flushPending() {
+	m.mu.Lock()
+	ids := make([]int64, 0, len(m.pending))
+	for id := range m.pending {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, id := range ids {
+		sv, err := m.store.GetServer(ctx, id)
+		if err != nil {
+			sv = &store.Server{ID: id, Name: "(unknown)"}
+		}
+		l := m.lock(id)
+		l.Lock()
+		m.mu.Lock()
+		s := m.cached[id]
+		m.mu.Unlock()
+		if s != nil && s.persistPending {
+			_ = m.persist(ctx, sv, s, false)
+		}
+		l.Unlock()
+	}
 }
 
 func (m *Manager) keepAliveTick(ctx context.Context) {

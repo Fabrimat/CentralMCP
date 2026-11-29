@@ -56,6 +56,7 @@ type fakeAS struct {
 	failRefresh     atomic.Int32 // answer 503 to this many refreshes
 	noRefreshToken  atomic.Bool  // issue no refresh token with the code exchange
 	scope           atomic.Value // string: scope of issued tokens, default "read"
+	expiresInString atomic.Bool  // send expires_in as a JSON string
 	refreshBody400  atomic.Value // string: answer refreshes with 400 and this JSON body
 	refreshDelay    time.Duration
 	lastScope       atomic.Value
@@ -258,6 +259,8 @@ func (a *fakeAS) issue(w http.ResponseWriter, client string, ttl int) {
 	}
 	if ttl == 0 {
 		delete(resp, "expires_in")
+	} else if a.expiresInString.Load() {
+		resp["expires_in"] = fmt.Sprint(ttl)
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -415,6 +418,7 @@ type env struct {
 	cb   *httptest.Server // serves /oauth/callback
 	meta *httptest.Server // serves the client metadata document
 	log  *slog.Logger
+	gap  time.Duration
 }
 
 type envConfig struct {
@@ -428,6 +432,9 @@ type envConfig struct {
 	server      func(*store.Server)
 	// logger receives the manager's logs.
 	logger *slog.Logger
+	// strikeGap is the manager's least time between counted strikes; tests
+	// that make several quickly leave it zero.
+	strikeGap time.Duration
 }
 
 func newEnv(t *testing.T, dcr bool) *env {
@@ -453,7 +460,7 @@ func newEnvWith(t *testing.T, c envConfig) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, as: as, up: up, st: st, log: c.logger}
+	e := &env{t: t, as: as, up: up, st: st, log: c.logger, gap: c.strikeGap}
 	cbMux := http.NewServeMux()
 	e.cb = httptest.NewServer(cbMux)
 	if c.metadataURL {
@@ -492,6 +499,7 @@ func (e *env) newRuntime() (*Manager, *upstream.Pool) {
 		opts.ClientMetadataURL = e.meta.URL + "/oauth/client-metadata.json"
 	}
 	mgr := New(e.st, opts)
+	mgr.strikeGap = e.gap
 	pool := upstream.New(upstream.Options{Logger: quiet(), LazyConnect: true, Tokens: mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
 	mgr.SetOnChange(pool.Restart)
 	servers, err := e.st.ListServers(context.Background())

@@ -559,7 +559,7 @@ func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest,
 	if timeout > 0 {
 		timer = time.AfterFunc(timeout, func() {
 			fired.Store(true)
-			cancel(errToolTimeout)
+			cancel(upstream.ErrCallTimeout)
 		})
 		defer timer.Stop()
 	}
@@ -633,9 +633,6 @@ func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest,
 	}
 	return nil, nil, err
 }
-
-// errToolTimeout is the cancellation cause of a call that timed out.
-var errToolTimeout = errors.New("tool call timed out")
 
 // unreachable reports whether a call failed because the upstream could not
 // be reached, as opposed to the upstream answering with an error.

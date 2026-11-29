@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -157,6 +158,14 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest)
 		}
 	}
 
+	// A grant known to be gone (rejected earlier, by this process or one
+	// before it) is never used or sent again, even while the cached access
+	// token has not expired: the server answers needs_auth at once, also
+	// after a restart of its session. Only a new authorization helps.
+	if s.dead() {
+		return "", s.deadError()
+	}
+
 	force := rq.force
 	if rq.keepAlive {
 		if !m.keepAliveDue(s, time.Now()) {
@@ -182,12 +191,6 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest)
 	if s.creds.RefreshToken == "" {
 		return "", fmt.Errorf("%w: the access token expired and there is no refresh token", upstream.ErrNeedsAuth)
 	}
-	// A grant known to be gone (rejected earlier, by this process or one
-	// before it) is never sent again: only a new authorization helps.
-	if s.dead() {
-		return "", s.deadError()
-	}
-
 	// Refresh and persist even if this caller gives up: once the provider
 	// has rotated the refresh token, losing the new one would strand the
 	// server.
@@ -222,7 +225,7 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest)
 	}
 	updated.Status = st
 	s.creds = &updated
-	s.refreshedAt, s.failure, s.kaNext = now, nil, time.Time{}
+	s.refreshedAt, s.failure, s.kaNext, s.kaFails = now, nil, time.Time{}, 0
 	s.issued(m, now)
 	m.setPending(sv.ID, true)
 	s.persistPending = true
@@ -237,9 +240,9 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest)
 }
 
 // refreshFailed records a failed refresh and returns the error for the
-// callers. The counter of consecutive failures counts failures of the same
-// kind: a different code (a 503 between two 401s, say) starts it again at
-// one.
+// callers. The counter of consecutive failures counts soft failures of the
+// same kind at least m.strikeGap apart; a different soft code starts it again
+// at one, and transient failures leave it alone.
 func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *session, err error, rq *tokenRequest) error {
 	f := classify(err)
 	var de *detailError
@@ -249,13 +252,24 @@ func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *sessio
 	}
 	st := s.creds.Status
 	n := 1 // consecutive failures after this one
+	now := time.Now()
+	tooSoon := false
 	if f.soft && st.LastErrorCode == f.code && st.ConsecutiveFailures > 0 {
 		n = st.ConsecutiveFailures + 1
+		if now.Sub(s.strikeAt) < m.strikeGap {
+			// A blip must not kill a grant: a strike right after the
+			// previous one is recorded below but not counted.
+			n, tooSoon = st.ConsecutiveFailures, true
+		}
 	}
-	now := time.Now()
+	if f.soft && !tooSoon {
+		s.strikeAt = now
+	}
 	st.LastRefreshAt, st.LastRefreshResult = now, sanitizeText(upstream.RedactURLs(oauthErrorText(err)), 200)
 	transient := !f.soft && !f.immediate
 	switch {
+	case tooSoon:
+		// Only the result text and time changed.
 	case !transient:
 		st.LastErrorCode, st.ConsecutiveFailures = f.code, n
 	case st.ConsecutiveFailures == 0:
@@ -274,18 +288,21 @@ func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *sessio
 	switch {
 	case f.immediate:
 		rq.parked = true
-		m.log.Warn("oauth refresh rejected", "server", sv.Name, "code", f.code, "err", oauthErrorText(err))
-		out = fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, oauthErrorText(err))
-	case f.soft && n >= strikes:
+		m.log.Warn("oauth refresh rejected", "server", sv.Name, "code", f.code, "err", st.LastRefreshResult)
+		out = fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, st.LastRefreshResult)
+	case f.soft && !tooSoon && n >= strikes:
 		rq.parked = true
 		m.log.Warn("oauth refresh refused repeatedly", "server", sv.Name, "code", f.code, "failures", n)
 		out = fmt.Errorf("%w: the provider refused the refresh %d times: reconnect", upstream.ErrNeedsAuth, n)
 	default:
 		m.log.Warn("oauth refresh failed", "server", sv.Name, "code", f.code, "failures", n)
-		out = fmt.Errorf("token refresh: %s", upstream.RedactURLs(oauthErrorText(err)))
+		out = fmt.Errorf("token refresh: %s", st.LastRefreshResult)
 	}
 	s.failure, s.failedAt = out, now
-	s.kaNext = now.Add(m.kaBackoff << min(n-1, 4))
+	// The background refresher backs off with every failed attempt, of any
+	// kind: doubling from kaBackoff, at most keepAliveBackoffMax.
+	s.kaFails++
+	s.kaNext = now.Add(min(m.kaBackoff<<min(s.kaFails-1, 10), keepAliveBackoffMax))
 	return out
 }
 
@@ -650,13 +667,13 @@ func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken 
 		return nil, err
 	}
 	var out struct {
-		AccessToken      string `json:"access_token"`
-		TokenType        string `json:"token_type"`
-		RefreshToken     string `json:"refresh_token"`
-		ExpiresIn        int64  `json:"expires_in"`
-		Scope            string `json:"scope"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
+		AccessToken      string  `json:"access_token"`
+		TokenType        string  `json:"token_type"`
+		RefreshToken     string  `json:"refresh_token"`
+		ExpiresIn        flexInt `json:"expires_in"`
+		Scope            string  `json:"scope"`
+		Error            string  `json:"error"`
+		ErrorDescription string  `json:"error_description"`
 	}
 	_ = json.Unmarshal(body, &out)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 || out.AccessToken == "" {
@@ -709,4 +726,25 @@ func (m *Manager) persist(ctx context.Context, sv *store.Server, s *session, ret
 	m.log.Error("oauth: could not store refreshed tokens; they are kept in memory and stored at the next use",
 		"server", sv.Name, "err", upstream.RedactURLs(err.Error()))
 	return err
+}
+
+// flexInt is a JSON integer that may also arrive as a string, as some
+// providers send expires_in (golang.org/x/oauth2 accepts both too).
+type flexInt int64
+
+func (f *flexInt) UnmarshalJSON(b []byte) error {
+	t := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	if t == "" || t == "null" {
+		return nil
+	}
+	n, err := strconv.ParseInt(t, 10, 64)
+	if err != nil {
+		fl, ferr := strconv.ParseFloat(t, 64)
+		if ferr != nil {
+			return nil // unusable: treated as no expiry, like a missing one
+		}
+		n = int64(fl)
+	}
+	*f = flexInt(n)
+	return nil
 }

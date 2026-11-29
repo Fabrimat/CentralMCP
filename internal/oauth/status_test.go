@@ -381,3 +381,119 @@ func TestRedactionOfSegmentedCredentials(t *testing.T) {
 		t.Errorf("detail %q", detail)
 	}
 }
+
+// A strike less than the gap after the previous one is recorded, not
+// counted.
+func TestStrikesAreSpacedApart(t *testing.T) {
+	e := newEnvWith(t, envConfig{dcr: true, strikeGap: 300 * time.Millisecond})
+	e.connect()
+	ctx := context.Background()
+	e.as.blankRefresh401.Store(true)
+	for i := 0; i < 4; i++ {
+		if _, err := e.mgr.Token(ctx, e.sv, true); errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("attempt %d parked", i)
+		}
+	}
+	if st := e.status(); st.ConsecutiveFailures != 1 {
+		t.Fatalf("strikes counted without spacing: %+v", st)
+	}
+	for i := 2; i <= 3; i++ {
+		time.Sleep(350 * time.Millisecond)
+		_, err := e.mgr.Token(ctx, e.sv, true)
+		if i < 3 && (errors.Is(err, upstream.ErrNeedsAuth) || e.status().ConsecutiveFailures != i) {
+			t.Fatalf("strike %d: %v %+v", i, err, e.status())
+		}
+		if i == 3 && !errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("third spaced strike: %v", err)
+		}
+	}
+}
+
+// A rejected grant answers needs_auth at once, while the access token is
+// still valid, and the pool follows without waiting for the expiry.
+func TestDeadGrantCutsOffAValidToken(t *testing.T) {
+	e := keepAliveEnv(t, 3600)
+	pool := upstream.New(upstream.Options{Logger: quiet(), Tokens: e.mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
+	defer pool.Close()
+	e.mgr.SetOnChange(pool.Restart)
+	servers, _ := e.st.ListServers(context.Background())
+	pool.Sync(servers)
+	health := func() upstream.State { h, _ := pool.Health(e.sv.ID); return h.State }
+	waitFor(t, "ok", 5*time.Second, func() bool { return health() == upstream.StateOK })
+
+	// Make the refresher due now.
+	l := e.mgr.lock(e.sv.ID)
+	l.Lock()
+	e.mgr.mu.Lock()
+	e.mgr.cached[e.sv.ID].due = time.Now()
+	e.mgr.mu.Unlock()
+	l.Unlock()
+	e.as.rejectRefresh.Store(true)
+	before := e.as.refreshCalls.Load()
+	e.mgr.StartKeepAlive()
+	defer e.mgr.Close()
+	waitFor(t, "needs_auth", 5*time.Second, func() bool { return health() == upstream.StateNeedsAuth })
+	if _, err := e.mgr.Token(context.Background(), e.sv, false); !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatalf("Token with a still valid access token: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := e.as.refreshCalls.Load() - before; n != 1 {
+		t.Fatalf("%d token requests, want 1", n)
+	}
+}
+
+// Provider text in a refresh error is sanitized on the first failure too.
+func TestFirstFailureTextIsRedacted(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	secret := strings.Repeat("a1b2c3d4e5", 4)
+	e.as.refreshBody400.Store(`{"error":"server_error","error_description":"echo ` + secret + `"}`)
+	_, err := e.mgr.Token(context.Background(), e.sv, true)
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("err = %v", err)
+	}
+	if st := e.status(); strings.Contains(st.LastRefreshResult, secret) {
+		t.Fatal("stored result holds the secret")
+	}
+	e.as.refreshBody400.Store(`{"error":"invalid_grant","error_description":"echo ` + secret + `"}`)
+	_, err = e.mgr.Token(context.Background(), e.sv, true)
+	if !errors.Is(err, upstream.ErrNeedsAuth) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("terminal err = %v", err)
+	}
+}
+
+// The background refresher's backoff doubles with every failed attempt.
+func TestKeepAliveBackoffDoubles(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	e.mgr.kaBackoff = 100 * time.Millisecond
+	ctx := context.Background()
+	var gaps []time.Duration
+	for i := 0; i < 3; i++ {
+		e.as.failRefresh.Store(1)
+		_, _ = e.mgr.Token(ctx, e.sv, true)
+		l := e.mgr.lock(e.sv.ID)
+		l.Lock()
+		gaps = append(gaps, time.Until(e.mgr.cached[e.sv.ID].kaNext))
+		l.Unlock()
+	}
+	for i, want := range []time.Duration{100, 200, 400} {
+		w := want * time.Millisecond
+		if gaps[i] > w || gaps[i] < w-50*time.Millisecond {
+			t.Fatalf("backoff %d = %s, want about %s (all %v)", i, gaps[i], w, gaps)
+		}
+	}
+}
+
+func TestExpiresInAsAString(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	e.as.expiresInString.Store(true)
+	if _, err := e.mgr.Token(context.Background(), e.sv, true); err != nil {
+		t.Fatal(err)
+	}
+	st := e.mgr.Status(context.Background(), e.sv)
+	if st.ExpiryUnknown || time.Until(st.ExpiresAt) < 50*time.Minute || e.status().LastExpiresIn != 3600 {
+		t.Fatalf("status %+v / %+v", st, e.status())
+	}
+}
