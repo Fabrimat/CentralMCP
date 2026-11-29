@@ -31,7 +31,7 @@ signals (stored tokens, sessions, flags), which breaks in non-obvious ways.
 ## Architecture
 
 ```
-MCP clients ──Bearer <api key>──▶ /n/{namespace}/mcp  (Streamable HTTP server)
+MCP clients ──Bearer <api key>──▶ /mcp  (key selects the namespace; alias /n/{slug}/mcp)
                                         │
                                   Aggregator (per namespace)
                                         │ tools/list (cached), tools/call (routed)
@@ -56,7 +56,7 @@ Single Go binary:
 | `internal/upstream` | client sessions to remote servers, auth injection, reconnect with backoff, health tracking, event log, tool list cache |
 | `internal/notify` | outage webhook: one message per long outage and one on recovery |
 | `internal/oauth` | upstream OAuth: discovery, DCR, PKCE, callback, refresh (built on `go-sdk/auth` and `go-sdk/oauthex`) |
-| `internal/gateway` | per-namespace MCP server: aggregated `tools/list`, routed `tools/call`, list-changed notifications, API key check |
+| `internal/gateway` | per-namespace MCP servers behind `/mcp`: aggregated `tools/list`, routed `tools/call`, lazy tools mode, list-changed notifications, API key check |
 | `internal/admin` | admin UI handlers, templates and static assets via `go:embed` |
 | `internal/httpserver` | route wiring, `/healthz` |
 
@@ -79,7 +79,8 @@ oauth_credentials(server_id PK→servers, access_token_enc, refresh_token_enc,
 
 oauth_pending(state PK, server_id, code_verifier_enc, context_enc, created_at)   -- short-lived
 
-namespaces(id, slug UNIQUE, name, keep_unavailable_tools[0|1, default 1])
+namespaces(id, slug UNIQUE, name, keep_unavailable_tools[0|1, default 1],
+           lazy_tools[0|1, default 0])
 server_catalogs(server_id PK→servers ON DELETE CASCADE, url, tools_json, updated_at)
 namespace_servers(namespace_id, server_id)
 api_keys(id, namespace_id, name, prefix, hash, created_at, last_used_at)
@@ -90,6 +91,7 @@ Rules:
 - `auth_mode` is the only source of truth for how a server authenticates. An `oauth` server without valid credentials is "needs authorization"; a `static` server never consults OAuth tables.
 - A failed or abandoned OAuth attempt only lives in `oauth_pending` and expires; it can never change how a server authenticates. Everything the callback needs (endpoints, client, scopes) is staged sealed in `oauth_pending.context_enc` and copied into `oauth_credentials` only when the attempt succeeds.
 - `oauth_credentials.resource` is the server URL the tokens were issued for; tokens are never sent to another URL (after an edit, the server needs a new authorization). A dynamically registered client's secret is kept sealed in `client_secret_enc`, not in `client_registration_json`. (Added by migration 0002.)
+- `namespaces.lazy_tools` switches a namespace to lazy tools mode (see "Single endpoint and lazy tools"). (Added by migration 0006.)
 - `server_catalogs` holds the last tool list a server offered, with the URL it was read from. It is only used while the server still has that URL. (Added by migration 0004.)
 - Secrets are sealed with AES-GCM; API keys are stored as SHA-256 hashes (keys are high entropy, so a fast hash is fine) and shown once.
 
@@ -112,8 +114,17 @@ Rules:
 - A `tools/list` first gives members without a session up to 3 s to connect; slower ones join later through list-changed. Upstream tools with a schema the SDK rejects are skipped and logged.
 - A call to a kept tool of a server in an outage returns a tool result with `isError`, `upstream server <name> is <state> since <time>: <last error>` (redacted, truncated), without calling the pool. The same registrations serve live and kept tools, so a flapping server causes no list-changed notifications.
 - A call to an unreachable upstream returns a tool result with `isError` and a redacted reason; a JSON-RPC error from the upstream is passed through unchanged.
-- Namespace endpoints check the API key (`Authorization: Bearer`) before the slug and answer every failure with the same 401. `last_used_at` is written in the background, at most once a minute per key. Client sessions that send no request for 2 hours are closed; the client then starts a new one.
+- Endpoints check the API key (`Authorization: Bearer`) before the slug and answer every failure with the same 401. `last_used_at` is written in the background, at most once a minute per key. Client sessions that send no request for 2 hours are closed; the client then starts a new one.
 - OAuth tokens are refreshed shortly before expiry with one in-flight refresh per server (a mutex is enough in a single process). A refresh rejected by the provider moves the server to `needs_auth`.
+
+## Single endpoint and lazy tools
+
+- Every client uses `/mcp`. The API key (Bearer) is looked up first and selects the namespace; the request is then served by that namespace's own `mcp.Server` and `StreamableHTTPHandler`, so sessions stay isolated per namespace: a session ID opened with one key is unknown to every other namespace and gets 404 when replayed with another key, on `/mcp` or on the alias.
+- `/n/{slug}/mcp` stays as an alias. It requires the key to belong to that slug. Both routes answer a missing, unknown or foreign key with the same 401 and `WWW-Authenticate`, and 503 once the gateway is closed. Both are mounted on the private handler only; the public handler answers 404 for them.
+- Lazy tools mode (`namespaces.lazy_tools`, a checkbox on the namespace form) is for clients that struggle with a long tool list. The namespace server then exposes exactly two tools instead of the mirrored ones:
+  - `search_tools` `{query, limit?}`: every whitespace-separated word of the query (case-insensitive) must occur in a tool's exposed name, description or server name; an empty query matches everything. At most `limit` matches (default 20, at most 100), sorted by name, each with name, description and input schema, as structured content and as compact JSON text. The structured content also carries the total number of matches.
+  - `call_tool` `{name, arguments}`: `name` is resolved only through the namespace's own current tool table, the same one reconcile builds (healthy members' tools plus the kept last-known-good tools of unavailable ones), and the call goes through that entry's handler, so a kept tool of a server in an outage returns the explicit unavailable error without calling the pool. The name is never split to call a server directly, which would bypass membership. A name that is not in the table gets a tool error saying it is not in this namespace (or, for a member server that is unavailable, the usual unavailable message).
+- Reconcile keeps computing the full tool table in lazy mode and holds it in memory, but registers only the two meta tools. Turning the flag on or off at reload swaps the registered tools in one batch, so connected clients get one list-changed notification each way and none in steady state. Prompts and resources are not affected.
 
 ## Prompts and resources
 
@@ -143,7 +154,7 @@ Rules:
 - Strict CSP (`script-src 'self'`, no inline script or style); htmx runs with eval and injected styles disabled.
 - Stored secrets are never sent back to the browser: forms show whether a secret is set, a blank field keeps it, and a checkbox removes it. Changing `auth_mode` deletes the secrets of the mode left behind.
 - Every change to servers, namespaces or mappings ends with a gateway reload. API keys are checked against the store per request, so creating or revoking one needs no reload; an event stream already open with a revoked key stays open until it ends.
-- The server list and page show `down since` for unhealthy servers, and the servers page a "Recent events" section (last 50, newest first, escaped). A new server connects at once; with lazy connecting it stays `idle` until used, and "Check now" connects it on demand. The namespace form has the "Keep listing tools of unavailable servers" checkbox.
+- The server list and page show `down since` for unhealthy servers, and the servers page a "Recent events" section (last 50, newest first, escaped). A new server connects at once; with lazy connecting it stays `idle` until used, and "Check now" connects it on demand. The namespace form has the "Keep listing tools of unavailable servers" and "Lazy tools" checkboxes, and the page shows `<PUBLIC_URL>/mcp` as the endpoint with `/n/{slug}/mcp` as an alias.
 
 ## Memory budget
 
