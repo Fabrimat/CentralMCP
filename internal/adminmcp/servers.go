@@ -59,7 +59,7 @@ type deleteIn struct {
 
 func (h *Handler) serverResult(ctx context.Context, sv *store.Server) serverOut {
 	return serverOut{
-		Server: h.serverInfo(sv, h.svc.Upstreams.HealthAll()[sv.ID]),
+		Server: h.serverInfo(ctx, sv, h.svc.Upstreams.HealthAll()[sv.ID]),
 		Config: h.serverConfig(ctx, sv),
 	}
 }

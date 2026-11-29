@@ -325,7 +325,7 @@ func ago(t time.Time) string {
 
 func until(t time.Time) string {
 	if t.IsZero() {
-		return "no expiry"
+		return "expiry unknown"
 	}
 	d := time.Until(t)
 	switch {

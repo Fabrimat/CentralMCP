@@ -31,7 +31,14 @@
 <section class="card">
   <h2>OAuth connection</h2>
   {{if .Connected}}
-  <p>Connected{{if .Issuer}} to <code>{{.Issuer}}</code>{{end}}. Access token expires {{until .ExpiresAt}}{{if .CanRefresh}}, renewed automatically{{else}}; there is no refresh token, so reconnect when it expires{{end}}.</p>
+  <p>Connected{{if .Issuer}} to <code>{{.Issuer}}</code>{{end}}. {{if .ExpiryUnknown}}Access token expiry unknown (the provider gave none){{else}}Access token expires {{until .ExpiresAt}}{{end}}{{if .CanRefresh}}, renewed automatically{{else}}; there is no refresh token, so reconnect when it expires{{end}}.</p>
+  {{if .NoRefreshToken}}<p class="last-error">No refresh token was issued: reconnect when the access token expires. Some providers only issue a refresh token when the scopes include <code>offline_access</code> or the authorize parameters include <code>prompt=consent</code>.</p>{{end}}
+  <ul class="oauth-facts">
+    {{if not .LastRefreshAt.IsZero}}<li>Last refresh {{ago .LastRefreshAt}}: {{if eq .LastRefreshResult "ok"}}ok{{else}}failed, {{.LastRefreshResult}}{{end}}</li>{{end}}
+    {{if .LastErrorCode}}<li>Last error code: <code>{{.LastErrorCode}}</code>, {{.ConsecutiveFailures}} in a row</li>{{end}}
+    {{if .GrantedScope}}<li>Granted scope: <code>{{.GrantedScope}}</code></li>{{end}}
+    {{if .PersistPending}}<li>Refreshed tokens could not be stored yet; they are kept in memory and stored at the next use.</li>{{end}}
+  </ul>
   {{else}}
   <p>Not connected. Connect to authorize CentralMCP with the provider.</p>
   {{end}}

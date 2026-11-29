@@ -677,6 +677,7 @@ type fakeOAuth struct {
 	manual                bool
 	completeErr           error
 	pasted                atomic.Value
+	override              atomic.Pointer[oauth.Status] // returned as is when set
 }
 
 func (f *fakeOAuth) Start(context.Context, int64) (*oauth.StartResult, error) {
@@ -697,6 +698,9 @@ func (f *fakeOAuth) Disconnect(context.Context, int64) error {
 }
 
 func (f *fakeOAuth) Status(context.Context, *store.Server) oauth.Status {
+	if st := f.override.Load(); st != nil {
+		return *st
+	}
 	if f.connected.Load() {
 		return oauth.Status{Connected: true, ExpiresAt: time.Now().Add(time.Hour), CanRefresh: true, Issuer: "https://provider.example"}
 	}
@@ -982,5 +986,31 @@ func TestOAuthConnectOnANonOAuthServerChangesNothing(t *testing.T) {
 	_, _ = e.post("/admin/servers/"+itoa(sv.ID)+"/oauth/complete", url.Values{"redirect_url": {"http://127.0.0.1/?state=x"}})
 	if fo.completed.Load() != 0 {
 		t.Fatal("complete called for a non-oauth server")
+	}
+}
+
+func TestOAuthCardShowsTokenHealth(t *testing.T) {
+	e := newEnv(t)
+	fo := &fakeOAuth{}
+	e.adm.opts.OAuth = fo
+	e.login()
+	ctx := context.Background()
+	e.post("/admin/servers", url.Values{"name": {"o"}, "url": {"https://o.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}})
+	sv, _ := e.store().GetServerByName(ctx, "o")
+	path := "/admin/servers/" + itoa(sv.ID)
+
+	fo.override.Store(&oauth.Status{Connected: true, ExpiryUnknown: true, NoRefreshToken: true,
+		LastRefreshAt: time.Now().Add(-time.Minute), LastRefreshResult: "<b>bad</b>", LastErrorCode: "http_401",
+		ConsecutiveFailures: 2, GrantedScope: "read write", PersistPending: true})
+	_, body := e.get(path)
+	for _, want := range []string{"expiry unknown", "No refresh token was issued: reconnect when the access token expires",
+		"offline_access", "prompt=consent", "http_401", "2 in a row", "read write", "&lt;b&gt;bad&lt;/b&gt;", "kept in memory"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("card lacks %q", want)
+		}
+	}
+	if strings.Contains(body, "no expiry") || strings.Contains(body, "<b>bad") {
+		t.Error("card shows the old wording or unescaped provider text")
 	}
 }
