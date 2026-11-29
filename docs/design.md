@@ -93,6 +93,7 @@ Rules:
 - `oauth_credentials.resource` is the server URL the tokens were issued for; tokens are never sent to another URL (after an edit, the server needs a new authorization). A dynamically registered client's secret is kept sealed in `client_secret_enc`, not in `client_registration_json`. (Added by migration 0002.)
 - `namespaces.lazy_tools` switches a namespace to lazy tools mode (see "Single endpoint and lazy tools"). (Added by migration 0006.)
 - `server_catalogs` holds the last tool list a server offered, with the URL it was read from. It is only used while the server still has that URL. (Added by migration 0004.)
+- Migrations are numbered SQL files embedded in the binary. At start every embedded migration missing from `schema_migrations` is applied in ascending order, each in its own transaction. The gateway refuses to start when the database records a version this binary does not embed (it was written by a different build).
 - Secrets are sealed with AES-GCM; API keys are stored as SHA-256 hashes (keys are high entropy, so a fast hash is fine) and shown once.
 
 ## Runtime behaviour
