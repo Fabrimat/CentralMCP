@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
+	"github.com/Fabrimat/CentralMCP/internal/store"
 )
 
 func main() {
@@ -62,9 +64,21 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	db, err := store.Open(ctx, cfg.DataDir, cfg.SecretKey)
+	if err != nil {
+		return err
+	}
+	// Runs when run returns, which is after srv.Shutdown below has finished.
+	defer func() {
+		if err := db.Close(); err != nil {
+			slog.Error("closing database", "err", err)
+		}
+	}()
+	slog.Info("database ready", "path", filepath.Join(cfg.DataDir, store.FileName))
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           httpserver.New(),
+		Handler:           httpserver.New(db),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
