@@ -18,10 +18,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -89,7 +94,6 @@ type Manager struct {
 // session is the in-memory copy of a server's credentials.
 type session struct {
 	creds *store.OAuthCredentials
-	cfg   *oauth2.Config
 	ctx   attemptContext
 }
 
@@ -97,7 +101,7 @@ type session struct {
 // servers with stored credentials connect at start.
 func New(st Store, opts Options) *Manager {
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 15 * time.Second}
+		opts.HTTPClient = guardedClient()
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -181,14 +185,25 @@ type attemptContext struct {
 	Resource     string    `json:"resource"`
 }
 
-func (a *attemptContext) config() *oauth2.Config {
-	style := oauth2.AuthStyleAutoDetect
-	switch a.AuthMethod {
-	case "client_secret_basic":
-		style = oauth2.AuthStyleInHeader
-	case "client_secret_post", "none":
-		style = oauth2.AuthStyleInParams
+// authStyle picks how the client authenticates at the token endpoint. It
+// is never auto-detected: a failed first probe could use up the single-use
+// authorization code.
+func (a *attemptContext) authStyle() oauth2.AuthStyle {
+	switch {
+	case a.ClientSecret == "" || a.AuthMethod == "none" || a.AuthMethod == "client_secret_post":
+		return oauth2.AuthStyleInParams
+	case a.AuthMethod == "client_secret_basic":
+		return oauth2.AuthStyleInHeader
+	case len(a.Discovery.TokenAuthMethods) > 0 && !contains(a.Discovery.TokenAuthMethods, "client_secret_basic") &&
+		contains(a.Discovery.TokenAuthMethods, "client_secret_post"):
+		return oauth2.AuthStyleInParams
+	default:
+		return oauth2.AuthStyleInHeader // the RFC 6749 default
 	}
+}
+
+func (a *attemptContext) config() *oauth2.Config {
+	style := a.authStyle()
 	return &oauth2.Config{
 		ClientID:     a.ClientID,
 		ClientSecret: a.ClientSecret,
@@ -222,7 +237,12 @@ func (m *Manager) Start(ctx context.Context, serverID int64) (string, error) {
 	case sv.OAuthScopes != "":
 		ac.Scopes = strings.Fields(sv.OAuthScopes)
 	case len(d.ResourceScopesSupported) > 0:
-		ac.Scopes = d.ResourceScopesSupported
+		ac.Scopes = append([]string(nil), d.ResourceScopesSupported...)
+	}
+	// Ask for a refresh token where the provider wants it asked for, so
+	// the server does not need a new authorization at the first expiry.
+	if contains(d.ScopesSupported, "offline_access") && !contains(ac.Scopes, "offline_access") {
+		ac.Scopes = append(ac.Scopes, "offline_access")
 	}
 
 	switch {
@@ -316,6 +336,19 @@ func (m *Manager) Callback(ctx context.Context, state, code, iss, providerErr, p
 		return 0, &CallbackError{Msg: "The authorization response is missing its issuer."}
 	}
 
+	name, err := m.complete(ctx, p, &ac, code)
+	if err != nil {
+		return 0, err
+	}
+	m.log.Info("oauth server connected", "server", name)
+	// Outside the server lock: restarting the session may need a token.
+	m.changed(p.ServerID)
+	return p.ServerID, nil
+}
+
+// complete exchanges the code and stores the credentials, under the
+// server's lock.
+func (m *Manager) complete(ctx context.Context, p *store.OAuthPending, ac *attemptContext, code string) (string, error) {
 	l := m.lock(p.ServerID)
 	l.Lock()
 	defer l.Unlock()
@@ -323,10 +356,10 @@ func (m *Manager) Callback(ctx context.Context, state, code, iss, providerErr, p
 	// The server may have changed while the admin was at the provider.
 	sv, err := m.store.GetServer(ctx, p.ServerID)
 	if err != nil {
-		return 0, &CallbackError{Msg: "The server no longer exists."}
+		return "", &CallbackError{Msg: "The server no longer exists."}
 	}
 	if sv.AuthMode != store.AuthOAuth || sv.URL != ac.Resource {
-		return 0, &CallbackError{Msg: "The server's settings changed after the authorization started; connect it again."}
+		return "", &CallbackError{Msg: "The server's settings changed after the authorization started; connect it again."}
 	}
 
 	tok, err := ac.config().Exchange(context.WithValue(ctx, oauth2.HTTPClient, m.http), code,
@@ -334,23 +367,21 @@ func (m *Manager) Callback(ctx context.Context, state, code, iss, providerErr, p
 		oauth2.SetAuthURLParam("resource", ac.Resource),
 	)
 	if err != nil {
-		return 0, &CallbackError{Msg: "Exchanging the authorization code failed: " + upstream.RedactURLs(oauthErrorText(err))}
+		return "", &CallbackError{Msg: "Exchanging the authorization code failed: " + upstream.RedactURLs(oauthErrorText(err))}
 	}
 
-	creds, err := credentialsFrom(sv.ID, &ac, tok)
+	creds, err := credentialsFrom(sv.ID, ac, tok)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
 	if err := m.store.PutOAuthCredentials(ctx, creds); err != nil {
-		return 0, err
+		return "", err
 	}
 	m.mu.Lock()
-	m.cached[sv.ID] = &session{creds: creds, cfg: ac.config(), ctx: ac}
+	m.cached[sv.ID] = &session{creds: creds, ctx: *ac}
 	m.mu.Unlock()
 	m.setIndex(sv.ID, sv.URL)
-	m.log.Info("oauth server connected", "server", sv.Name)
-	m.changed(sv.ID)
-	return sv.ID, nil
+	return sv.Name, nil
 }
 
 func credentialsFrom(serverID int64, ac *attemptContext, tok *oauth2.Token) (*store.OAuthCredentials, error) {
@@ -443,7 +474,7 @@ func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (stri
 			return "", fmt.Errorf("%w: stored client is unreadable", upstream.ErrNeedsAuth)
 		}
 		ac.ClientSecret = c.ClientSecret
-		s = &session{creds: c, cfg: ac.config(), ctx: ac}
+		s = &session{creds: c, ctx: ac}
 		m.mu.Lock()
 		m.cached[sv.ID] = s
 		m.mu.Unlock()
@@ -462,9 +493,13 @@ func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (stri
 		return "", fmt.Errorf("%w: the access token expired and there is no refresh token", upstream.ErrNeedsAuth)
 	}
 
-	src := s.cfg.TokenSource(context.WithValue(ctx, oauth2.HTTPClient, m.http),
-		&oauth2.Token{RefreshToken: s.creds.RefreshToken, Expiry: time.Unix(1, 0)})
-	tok, err := src.Token()
+	// Refresh and persist even if this caller gives up: once the provider
+	// has rotated the refresh token, losing the new one would strand the
+	// server.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	ctx = rctx
+	tok, err := m.refresh(ctx, &s.ctx, s.creds.RefreshToken)
 	if err != nil {
 		if terminal(err) {
 			m.log.Warn("oauth refresh rejected", "server", sv.Name, "err", oauthErrorText(err))
@@ -513,12 +548,19 @@ func terminal(err error) bool {
 
 func oauthErrorText(err error) string {
 	var re *oauth2.RetrieveError
-	if errors.As(err, &re) && re.ErrorCode != "" {
-		s := re.ErrorCode
-		if re.ErrorDescription != "" {
-			s += ": " + re.ErrorDescription
+	if errors.As(err, &re) {
+		if re.ErrorCode != "" {
+			s := re.ErrorCode
+			if re.ErrorDescription != "" {
+				s += ": " + re.ErrorDescription
+			}
+			return s
 		}
-		return s
+		// No error code: do not echo the provider's response body.
+		if re.Response != nil {
+			return "the token endpoint answered HTTP " + re.Response.Status
+		}
+		return "the token endpoint request failed"
 	}
 	return err.Error()
 }
@@ -530,3 +572,102 @@ func randomString(n int) (string, error) {
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
+
+// refresh exchanges a refresh token. It is done by hand rather than with
+// oauth2.TokenSource so the request can carry the resource parameter
+// (RFC 8707), which the MCP authorization spec requires on token requests.
+func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken string) (*oauth2.Token, error) {
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"resource":      {ac.Resource},
+	}
+	if len(ac.Scopes) > 0 {
+		form.Set("scope", strings.Join(ac.Scopes, " "))
+	}
+	style := ac.authStyle()
+	if style == oauth2.AuthStyleInParams {
+		form.Set("client_id", ac.ClientID)
+		if ac.ClientSecret != "" {
+			form.Set("client_secret", ac.ClientSecret)
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ac.Discovery.TokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	if style == oauth2.AuthStyleInHeader {
+		req.SetBasicAuth(url.QueryEscape(ac.ClientID), url.QueryEscape(ac.ClientSecret))
+	}
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		AccessToken      string `json:"access_token"`
+		TokenType        string `json:"token_type"`
+		RefreshToken     string `json:"refresh_token"`
+		ExpiresIn        int64  `json:"expires_in"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	_ = json.Unmarshal(body, &out)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 || out.AccessToken == "" {
+		return nil, &oauth2.RetrieveError{Response: resp, ErrorCode: out.Error, ErrorDescription: out.ErrorDescription}
+	}
+	tok := &oauth2.Token{AccessToken: out.AccessToken, TokenType: out.TokenType, RefreshToken: out.RefreshToken}
+	if out.ExpiresIn > 0 {
+		tok.Expiry = time.Now().Add(time.Duration(out.ExpiresIn) * time.Second)
+	}
+	return tok, nil
+}
+
+// guardedClient refuses to connect to private, link-local and other
+// reserved addresses, like the SDK does for discovery, so a token endpoint
+// advertised by an upstream cannot point the gateway at the private
+// network. Loopback stays allowed, as in the SDK.
+func guardedClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.DialContext = (&net.Dialer{
+		Timeout: 10 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				host = address
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
+				return fmt.Errorf("non-ip address %q", host)
+			}
+			ip = ip.Unmap()
+			if ip.IsLoopback() {
+				return nil
+			}
+			if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
+				ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || cgnat.Contains(ip) {
+				return fmt.Errorf("refusing to connect to non-public address %s", ip)
+			}
+			return nil
+		},
+	}).DialContext
+	return &http.Client{
+		Transport: tr,
+		Timeout:   15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
+	}
+}
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")

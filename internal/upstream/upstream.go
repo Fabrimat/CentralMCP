@@ -245,7 +245,6 @@ func (u *upstream) run() {
 					u.park(err)
 					return
 				case errors.As(err, &authErr):
-					forced = true
 					if _, rerr := u.pool.tokens.Token(u.ctx, u.cfg, true); rerr != nil {
 						if errors.Is(rerr, ErrNeedsAuth) {
 							u.park(rerr)
@@ -253,6 +252,9 @@ func (u *upstream) run() {
 						}
 						err = fmt.Errorf("token refresh: %w", rerr)
 					} else {
+						// Only a refresh that worked counts: after a transient
+						// failure the next 401 may refresh again.
+						forced = true
 						continue // retry at once with the new token
 					}
 				default:

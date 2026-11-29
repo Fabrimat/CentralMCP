@@ -23,6 +23,7 @@ type discovery struct {
 	IssParameterSupported   bool     `json:"iss_parameter_supported,omitempty"`
 	ScopesSupported         []string `json:"scopes_supported,omitempty"`
 	ResourceScopesSupported []string `json:"resource_scopes_supported,omitempty"`
+	TokenAuthMethods        []string `json:"token_auth_methods,omitempty"`
 }
 
 // discover finds the authorization server of an MCP server: from the
@@ -65,6 +66,7 @@ func (m *Manager) discover(ctx context.Context, serverURL string) (*discovery, e
 	d.RegistrationEndpoint = asm.RegistrationEndpoint
 	d.IssParameterSupported = asm.AuthorizationResponseIssParameterSupported
 	d.ScopesSupported = asm.ScopesSupported
+	d.TokenAuthMethods = asm.TokenEndpointAuthMethodsSupported
 
 	if len(asm.CodeChallengeMethodsSupported) > 0 && !contains(asm.CodeChallengeMethodsSupported, "S256") {
 		return nil, errors.New("the authorization server does not support PKCE with S256")
@@ -89,7 +91,10 @@ func (m *Manager) discover(ctx context.Context, serverURL string) (*discovery, e
 func (m *Manager) prmCandidates(ctx context.Context, su *url.URL) []string {
 	var out []string
 	if u := m.challengeMetadataURL(ctx, su.String()); u != "" {
-		out = append(out, u)
+		// Only follow a metadata URL on the server's own origin.
+		if mu, err := url.Parse(u); err == nil && mu.Scheme == su.Scheme && strings.EqualFold(mu.Host, su.Host) {
+			out = append(out, u)
+		}
 	}
 	base := su.Scheme + "://" + su.Host + "/.well-known/oauth-protected-resource"
 	if p := strings.TrimRight(su.Path, "/"); p != "" {
