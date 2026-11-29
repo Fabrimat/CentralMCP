@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -239,5 +240,39 @@ func isErr(t *testing.T, err, want error) {
 	t.Helper()
 	if !errors.Is(err, want) {
 		t.Fatalf("err = %v, want %v", err, want)
+	}
+}
+
+func TestMigrateAppliesMissingOlderVersions(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.db.Exec("DELETE FROM schema_migrations"); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []int{1, 2, 3, 4, 6} {
+		if _, err := s.db.Exec("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'x', 0)", v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fsys := fstest.MapFS{
+		"migrations/0001_a.sql":   {Data: []byte("SELECT 1;")},
+		"migrations/0002_a.sql":   {Data: []byte("SELECT 1;")},
+		"migrations/0003_a.sql":   {Data: []byte("SELECT 1;")},
+		"migrations/0004_a.sql":   {Data: []byte("SELECT 1;")},
+		"migrations/0005_gap.sql": {Data: []byte("CREATE TABLE gap (id INTEGER PRIMARY KEY);")},
+		"migrations/0006_a.sql":   {Data: []byte("SELECT 1;")},
+	}
+	if err := s.migrate(ctx, fsys); err != nil {
+		t.Fatal(err)
+	}
+	if got := appliedVersions(t, s); !slices.Equal(got, []int{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("versions = %v", got)
+	}
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = 'gap'").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("gap table: %d %v", n, err)
+	}
+	if err := s.migrate(ctx, fsys); err != nil {
+		t.Fatal(err)
 	}
 }

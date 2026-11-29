@@ -77,13 +77,31 @@ func (s *Store) migrate(ctx context.Context, fsys fs.FS) error {
 		"SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&current); err != nil {
 		return fmt.Errorf("store: read schema version: %w", err)
 	}
+	applied := map[int]bool{}
+	rows, err := s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		return fmt.Errorf("store: read applied migrations: %w", err)
+	}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			rows.Close()
+			return fmt.Errorf("store: read applied migrations: %w", err)
+		}
+		applied[v] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("store: read applied migrations: %w", err)
+	}
+	rows.Close()
 	if n := len(migrations); n > 0 && current > migrations[n-1].version {
 		return fmt.Errorf("store: database schema version %d is newer than this binary (%d)",
 			current, migrations[n-1].version)
 	}
 
 	for _, m := range migrations {
-		if m.version <= current {
+		if applied[m.version] {
 			continue
 		}
 		if err := s.apply(ctx, m); err != nil {
