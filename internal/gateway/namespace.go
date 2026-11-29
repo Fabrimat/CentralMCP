@@ -101,16 +101,10 @@ func (ns *namespace) setConfig(slug string, members []member, keep, lazy bool) {
 	ns.cfgMu.Unlock()
 }
 
-func (ns *namespace) lazyTools() bool {
+func (ns *namespace) config() (slug string, members []member, keep, lazy bool) {
 	ns.cfgMu.Lock()
 	defer ns.cfgMu.Unlock()
-	return ns.lazy
-}
-
-func (ns *namespace) config() (string, []member, bool) {
-	ns.cfgMu.Lock()
-	defer ns.cfgMu.Unlock()
-	return ns.slug, ns.members, ns.keep
+	return ns.slug, ns.members, ns.keep, ns.lazy
 }
 
 func (ns *namespace) markDirty() {
@@ -192,7 +186,7 @@ func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
 	if !ok {
 		return nil
 	}
-	_, members, _ := ns.config()
+	_, members, _, _ := ns.config()
 	for _, m := range members {
 		if m.name != serverName {
 			continue
@@ -215,7 +209,7 @@ func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
 }
 
 func (ns *namespace) warm(ctx context.Context) {
-	_, members, _ := ns.config()
+	_, members, _, _ := ns.config()
 	ctx, cancel := context.WithTimeout(ctx, ns.g.opts.ListTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -244,7 +238,7 @@ func (ns *namespace) reconcile() {
 		return
 	}
 
-	_, members, keep := ns.config()
+	_, members, keep, lazy := ns.config()
 	type want struct {
 		kind, name  string
 		serverID    int64
@@ -266,7 +260,6 @@ func (ns *namespace) reconcile() {
 		w.fingerprint = string(fp)
 		desired[k] = w
 	}
-	lazy := ns.lazyTools()
 	table := map[string]toolEntry{}
 	for _, m := range members {
 		tools, ok := ns.g.pool.CachedTools(m.id)
@@ -446,7 +439,7 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 		// having an outage: say so, without calling the pool. A healthy or
 		// not yet connected server gets the call as usual, so the same
 		// registration serves both and flapping causes no list changes.
-		if _, _, keep := ns.config(); keep {
+		if _, _, keep, _ := ns.config(); keep {
 			if h, ok := ns.g.pool.Health(serverID); ok && inOutage(h.State) {
 				return outageResult(h), nil
 			}

@@ -188,7 +188,7 @@ func (g *Gateway) reindexLocked() {
 	g.bySlug = make(map[string]*namespace, len(g.byID))
 	g.byServer = map[int64][]*namespace{}
 	for _, ns := range g.byID {
-		slug, ms, _ := ns.config()
+		slug, ms, _, _ := ns.config()
 		g.bySlug[slug] = ns
 		for _, m := range ms {
 			g.byServer[m.id] = append(g.byServer[m.id], ns)
