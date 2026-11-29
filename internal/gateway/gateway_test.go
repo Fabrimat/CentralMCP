@@ -28,6 +28,7 @@ type fakeUpstream struct {
 	server *mcp.Server
 	http   *httptest.Server
 	down   atomic.Bool
+	calls  atomic.Int32 // tools/call requests that reached a tool
 }
 
 type textIn struct {
@@ -39,6 +40,7 @@ func newFakeUpstream(t *testing.T, prefix string) *fakeUpstream {
 	f := &fakeUpstream{server: mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "1"}, nil)}
 	mcp.AddTool(f.server, &mcp.Tool{Name: "echo", Description: "echo"},
 		func(_ context.Context, _ *mcp.CallToolRequest, in textIn) (*mcp.CallToolResult, any, error) {
+			f.calls.Add(1)
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: prefix + in.Text}}}, nil, nil
 		})
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return f.server }, nil)

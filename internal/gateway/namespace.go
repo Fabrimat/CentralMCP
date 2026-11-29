@@ -48,6 +48,12 @@ type namespace struct {
 	slug    string
 	members []member
 	keep    bool // keep listing the tools of unavailable members
+	lazy    bool // expose search_tools and call_tool instead of every tool
+
+	// table is the namespace's current tool table, "<server>__<tool>" to
+	// entry, kept in lazy mode only (see lazy.go).
+	tableMu sync.RWMutex
+	table   map[string]toolEntry
 
 	recMu sync.Mutex            // serialises reconcile; guards items and owners
 	items map[string]registered // "kind:name" -> registered
@@ -89,10 +95,16 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 	return ns
 }
 
-func (ns *namespace) setConfig(slug string, members []member, keep bool) {
+func (ns *namespace) setConfig(slug string, members []member, keep, lazy bool) {
 	ns.cfgMu.Lock()
-	ns.slug, ns.members, ns.keep = slug, members, keep
+	ns.slug, ns.members, ns.keep, ns.lazy = slug, members, keep, lazy
 	ns.cfgMu.Unlock()
+}
+
+func (ns *namespace) lazyTools() bool {
+	ns.cfgMu.Lock()
+	defer ns.cfgMu.Unlock()
+	return ns.lazy
 }
 
 func (ns *namespace) config() (string, []member, bool) {
@@ -170,6 +182,12 @@ func (ns *namespace) unavailableTool(req mcp.Request) *mcp.CallToolResult {
 	if registeredNow {
 		return nil
 	}
+	return ns.unavailableByName(name)
+}
+
+// unavailableByName is the part of unavailableTool that needs no request:
+// the tool error for a name of a member server that is not available, or nil.
+func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
 	serverName, _, ok := strings.Cut(name, ToolSeparator)
 	if !ok {
 		return nil
@@ -248,6 +266,8 @@ func (ns *namespace) reconcile() {
 		w.fingerprint = string(fp)
 		desired[k] = w
 	}
+	lazy := ns.lazyTools()
+	table := map[string]toolEntry{}
 	for _, m := range members {
 		tools, ok := ns.g.pool.CachedTools(m.id)
 		if !ok && keep && m.enabled {
@@ -259,6 +279,9 @@ func (ns *namespace) reconcile() {
 			exposed := *t // copy: the pool's values are shared
 			exposed.Name = m.name + ToolSeparator + t.Name
 			h := ns.callHandler(m.id, t.Name)
+			if _, dup := table[exposed.Name]; !dup {
+				table[exposed.Name] = toolEntry{server: m.name, tool: &exposed, h: h}
+			}
 			put(want{kind: "tool", name: exposed.Name, serverID: m.id,
 				add: func() error { return addTool(ns.server, &exposed, h) }}, &exposed)
 		}
@@ -301,6 +324,24 @@ func (ns *namespace) reconcile() {
 			put(want{kind: "template", name: exposed.URITemplate, serverID: m.id,
 				add: func() error { return safely(func() { ns.server.AddResourceTemplate(&exposed, h) }) }}, &exposed)
 		}
+	}
+
+	// A lazy namespace keeps the full tool table in memory but registers
+	// only the two meta tools; the table is set before they can be called.
+	if lazy {
+		for key, w := range desired {
+			if w.kind == "tool" {
+				delete(desired, key)
+			}
+		}
+		search, call := metaTools()
+		put(want{kind: "tool", name: search.Name,
+			add: func() error { return addTool(ns.server, search, ns.searchHandler) }}, search)
+		put(want{kind: "tool", name: call.Name,
+			add: func() error { return addTool(ns.server, call, ns.callToolHandler) }}, call)
+		ns.setTable(table)
+	} else {
+		ns.setTable(nil)
 	}
 
 	remove := func(key string) {

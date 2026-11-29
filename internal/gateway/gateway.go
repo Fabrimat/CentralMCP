@@ -160,7 +160,7 @@ func (g *Gateway) Reload(ctx context.Context) error {
 			ns = g.newNamespace(row.ID)
 			g.byID[row.ID] = ns
 		}
-		ns.setConfig(row.Slug, members[row.ID], row.KeepUnavailableTools)
+		ns.setConfig(row.Slug, members[row.ID], row.KeepUnavailableTools, row.LazyTools)
 	}
 	for id, ns := range g.byID {
 		if !seen[id] {
