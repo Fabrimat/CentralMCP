@@ -1,5 +1,5 @@
 // Package status builds the gateway status report and serves it on a local
-// unix domain socket. The report holds no secret, but last_error is text
+// unix domain socket. The report holds no secret, but untrusted_last_error is text
 // written by upstream servers: it is redacted and stripped of control
 // characters, and consumers must still treat it as untrusted. The socket is not a TCP
 // listener: only processes that can reach the data directory can read it.
