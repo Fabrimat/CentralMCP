@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/Fabrimat/CentralMCP/internal/notify"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
+	"github.com/Fabrimat/CentralMCP/internal/tailnet"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
@@ -154,20 +157,45 @@ func run() error {
 		slog.Info("admin MCP endpoint enabled", "path", "/admin/mcp")
 	}
 
-	srv := &http.Server{
-		Addr: cfg.Addr,
-		Handler: httpserver.New(httpserver.Deps{
-			DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, AdminMCP: adminMCPHandler(adminMCP), OAuthCallback: tokens.CallbackHandler(),
-			OAuthClientMetadata: tokens.ClientMetadataHandler(),
-		}),
-		ReadHeaderTimeout: 10 * time.Second,
+	deps := httpserver.Deps{
+		DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, AdminMCP: adminMCPHandler(adminMCP), OAuthCallback: tokens.CallbackHandler(),
+		OAuthClientMetadata: tokens.ClientMetadataHandler(),
 	}
+	// The Tailscale node is created (and its state directory made) only when
+	// enabled. Creating it does not touch the network.
+	var node *tailnet.Node
+	ts := httpserver.Tailscale{Enabled: cfg.TSEnable, Funnel: cfg.TSFunnel}
+	if cfg.TSEnable {
+		node, err = tailnet.New(tailnet.Options{
+			StateDir: cfg.TSStateDir(), Hostname: cfg.TSHostname, AuthKey: cfg.TSAuthKey, Logger: slog.Default(),
+		})
+		if err != nil {
+			return err
+		}
+		ts.WhoIs, ts.Hosts = node.WhoIs, node.Hosts
+	}
+	set := httpserver.NewSet(deps, ts)
+
+	group := &serverGroup{}
+	srv := group.add(cfg.Addr, set.Plain)
 
 	errCh := make(chan error, 1)
 	go func() {
 		slog.Info("listening", "addr", cfg.Addr, "public_url", cfg.PublicURL.String())
 		errCh <- srv.ListenAndServe()
 	}()
+
+	if node != nil {
+		// The plain listener is already up: bringing the node up may wait for
+		// a login, and must not hold it back. A failure here is logged and
+		// leaves the plain listener running.
+		defer node.Close()
+		go func() {
+			if err := serveTailnet(ctx, node, group, set, cfg.TSFunnel); err != nil && ctx.Err() == nil {
+				slog.Error("tailscale listeners failed", "err", err)
+			}
+		}()
+	}
 
 	select {
 	case err := <-errCh:
@@ -184,8 +212,92 @@ func run() error {
 		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		return group.shutdown(shutdownCtx)
 	}
+}
+
+// serveTailnet brings the node up and serves the tailnet listener and, when
+// enabled, the Funnel listener.
+func serveTailnet(ctx context.Context, node *tailnet.Node, group *serverGroup, set httpserver.Set, funnel bool) error {
+	slog.Info("tailscale: starting")
+	if err := node.Up(ctx); err != nil {
+		return err
+	}
+	ln, secure, err := node.Listen()
+	if err != nil {
+		return err
+	}
+	scheme := "https"
+	if !secure {
+		scheme = "http"
+	}
+	slog.Info("tailscale: listening on the tailnet", "scheme", scheme, "hosts", node.Hosts())
+	if !group.serve(ln, set.Tailnet) {
+		_ = ln.Close()
+		return nil
+	}
+	if funnel {
+		fln, err := node.ListenFunnel()
+		if err != nil {
+			return err
+		}
+		slog.Info("tailscale: funnel serves /oauth/callback and /oauth/client-metadata.json")
+		if !group.serve(fln, set.Funnel) {
+			_ = fln.Close()
+		}
+	}
+	return nil
+}
+
+// serverGroup tracks every HTTP server so shutdown closes them all, also
+// the ones that start late, after the signal arrived.
+type serverGroup struct {
+	mu     sync.Mutex
+	closed bool
+	list   []*http.Server
+}
+
+func newServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+}
+
+// add registers a server without starting it.
+func (g *serverGroup) add(addr string, h http.Handler) *http.Server {
+	srv := newServer(addr, h)
+	g.mu.Lock()
+	g.list = append(g.list, srv)
+	g.mu.Unlock()
+	return srv
+}
+
+// serve serves h on ln in the background. It reports false, and serves
+// nothing, once shutdown has begun.
+func (g *serverGroup) serve(ln net.Listener, h http.Handler) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	srv := newServer("", h)
+	g.list = append(g.list, srv)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("listener stopped", "err", err)
+		}
+	}()
+	return true
+}
+
+func (g *serverGroup) shutdown(ctx context.Context) error {
+	g.mu.Lock()
+	g.closed = true
+	list := append([]*http.Server(nil), g.list...)
+	g.mu.Unlock()
+	var errs []error
+	for _, s := range list {
+		errs = append(errs, s.Shutdown(ctx))
+	}
+	return errors.Join(errs...)
 }
 
 // cimdURL is the client ID metadata document URL, set only when CIMD is
