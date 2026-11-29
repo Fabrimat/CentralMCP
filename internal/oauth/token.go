@@ -248,13 +248,23 @@ func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *sessio
 			"status", de.Response.StatusCode, "fields", de.fields, "detail", de.detail)
 	}
 	st := s.creds.Status
-	n := 1
+	n := 1 // consecutive failures after this one
 	if f.soft && st.LastErrorCode == f.code && st.ConsecutiveFailures > 0 {
 		n = st.ConsecutiveFailures + 1
 	}
 	now := time.Now()
 	st.LastRefreshAt, st.LastRefreshResult = now, sanitizeText(upstream.RedactURLs(oauthErrorText(err)), 200)
-	st.LastErrorCode, st.ConsecutiveFailures = f.code, n
+	transient := !f.soft && !f.immediate
+	switch {
+	case !transient:
+		st.LastErrorCode, st.ConsecutiveFailures = f.code, n
+	case st.ConsecutiveFailures == 0:
+		// A transient failure never touches the count or breaks a streak
+		// of strikes: with none running it is only recorded as the code.
+		st.LastErrorCode = f.code
+	default:
+		n = st.ConsecutiveFailures
+	}
 	c := *s.creds
 	c.Status = st
 	s.creds = &c
@@ -414,25 +424,59 @@ func redactRuns(s string) string {
 	})
 }
 
-// wordsOK: snake_case, kebab-case or dotted words, every segment at most 15
-// letters and digits.
+// wordsOK: snake_case, kebab-case or dotted words. Every segment must be
+// lower case letters only (at most 15) or a short number (at most 4 digits);
+// a segment that mixes letters and digits, or cases, is credential-shaped
+// and fails the whole run.
 func wordsOK(run string) bool {
 	for _, seg := range strings.FieldsFunc(run, func(r rune) bool { return r == '_' || r == '-' || r == '.' }) {
-		if len(seg) > 15 {
-			return false
-		}
+		letters, digits := 0, 0
 		for _, r := range seg {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			switch {
+			case r >= 'a' && r <= 'z':
+				letters++
+			case r >= '0' && r <= '9':
+				digits++
+			default:
 				return false
 			}
+		}
+		if (letters > 0 && digits > 0) || letters > 15 || digits > 4 {
+			return false
 		}
 	}
 	return true
 }
 
+// mixesLettersAndDigits reports whether s has both, whatever its length.
+func mixesLettersAndDigits(s string) bool {
+	var letter, digit bool
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+			digit = true
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			letter = true
+		}
+	}
+	return letter && digit
+}
+
 // urlOK accepts a URL whose pieces (split at / ? & = # @ :) are each short
-// or word-like, so a token riding in a path or query is still redacted.
+// or word-like, and whose query and fragment values never mix letters and
+// digits (a code or token rides there whatever its length).
 func urlOK(u string) bool {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		for _, kv := range strings.FieldsFunc(u[i+1:], func(r rune) bool { return r == '&' || r == '?' || r == '#' || r == ';' }) {
+			_, v, found := strings.Cut(kv, "=")
+			if !found {
+				v = kv
+			}
+			if mixesLettersAndDigits(v) {
+				return false
+			}
+		}
+	}
 	for _, piece := range strings.FieldsFunc(u, func(r rune) bool { return strings.ContainsRune("/?&=#@:", r) }) {
 		if len(piece) >= 20 && !wordsOK(piece) {
 			return false
@@ -502,7 +546,7 @@ func describeBody(body []byte) (fields []string, detail, code string) {
 	if json.Unmarshal(raw, &text) != nil {
 		text = string(raw) // a list or object: keep its JSON, sanitized
 	}
-	detail = sanitizeText(text, 120)
+	detail = sanitizeText(upstream.RedactURLs(text), 120)
 	if codeLike.MatchString(detail) && !strings.Contains(detail, "[redacted]") {
 		code = detail
 	}

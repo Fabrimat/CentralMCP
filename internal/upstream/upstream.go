@@ -368,8 +368,12 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 				return
 			}
 			if token, ok := req.Params.ProgressToken.(string); ok {
-				if f, ok := u.progress.Load(token); ok {
-					f.(ProgressFunc)(req.Params)
+				if v, ok := u.progress.Load(token); ok {
+					pc := v.(*progressCall)
+					pc.inflight.Add(1)
+					defer pc.inflight.Add(-1)
+					pc.last.Store(time.Now().UnixNano())
+					pc.f(req.Params)
 				}
 			}
 		},
