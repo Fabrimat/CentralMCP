@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/envknob"
 	"tailscale.com/tsnet"
 )
@@ -28,6 +29,9 @@ type Options struct {
 	Hostname string
 	// AuthKey registers the node on first start. A secret: never logged.
 	AuthKey string
+	// ControlURL is the coordination server, for a self-hosted one. Empty
+	// means Tailscale's own.
+	ControlURL string
 	// LogUpload lets the node upload its logs to Tailscale's log service.
 	// Off unless the operator opts in.
 	LogUpload bool
@@ -38,7 +42,7 @@ type Options struct {
 // are cleared so that Options.AuthKey is the only source: a stray variable
 // in the container environment must not register or change the node.
 var credentialEnv = []string{
-	"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE",
+	"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CONTROL_URL", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE",
 }
 
 // prepareEnv sets the process-wide knobs tsnet reads from the environment.
@@ -75,9 +79,10 @@ func New(o Options) (*Node, error) {
 	return &Node{
 		log: log,
 		srv: &tsnet.Server{
-			Dir:      o.StateDir,
-			Hostname: o.Hostname,
-			AuthKey:  o.AuthKey,
+			Dir:        o.StateDir,
+			Hostname:   o.Hostname,
+			AuthKey:    o.AuthKey,
+			ControlURL: o.ControlURL,
 			// The backend log is very verbose and is discarded (Logf nil). The
 			// user log carries status messages and the login URL, never the
 			// auth key.
@@ -162,7 +167,25 @@ func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (string, []string, 
 	if err != nil {
 		return "", nil, err
 	}
-	if res.Node != nil && res.Node.IsTagged() {
+	return identityOf(res)
+}
+
+// identityOf decides which identity a WhoIs answer stands for.
+//
+//   - A tagged node is identified by its tags only. Tailscale reports a shared
+//     placeholder login for those, which must never match a mapping. Tags of
+//     a node shared in from another tailnet (Sharer set) are that tailnet's
+//     own and mean nothing here: such a node gets no identity.
+//   - A node owned by a user is identified by the owner's login name.
+//   - An answer without node or profile is an error.
+func identityOf(res *apitype.WhoIsResponse) (login string, tags []string, err error) {
+	if res == nil || res.Node == nil {
+		return "", nil, errors.New("tailnet: no node in the answer")
+	}
+	if res.Node.IsTagged() {
+		if res.Node.Sharer != 0 {
+			return "", nil, nil
+		}
 		return "", append([]string(nil), res.Node.Tags...), nil
 	}
 	if res.UserProfile == nil {

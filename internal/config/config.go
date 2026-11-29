@@ -58,6 +58,9 @@ type Config struct {
 	// TSLogUpload lets the Tailscale node upload its logs to Tailscale's log
 	// service. Default off.
 	TSLogUpload bool
+	// TSControlURL is the coordination server of a self-hosted control
+	// plane. Empty: Tailscale's own.
+	TSControlURL string
 }
 
 var hostLabelRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -112,6 +115,13 @@ func load(getenv func(string) string) (*Config, error) {
 			errs = append(errs, fmt.Errorf("CENTRALMCP_TS_LOG_UPLOAD must be true or false, got %q", v))
 		}
 		cfg.TSLogUpload = b
+	}
+	if v := strings.TrimSpace(getenv("CENTRALMCP_TS_CONTROL_URL")); v != "" {
+		if u, err := url.Parse(v); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, errors.New("CENTRALMCP_TS_CONTROL_URL must be an absolute http(s) URL"))
+		} else {
+			cfg.TSControlURL = v
+		}
 	}
 	if cfg.TSFunnel && !cfg.TSEnable {
 		errs = append(errs, errors.New("CENTRALMCP_TS_FUNNEL needs CENTRALMCP_TS_ENABLE=true"))

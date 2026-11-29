@@ -231,8 +231,21 @@ func TestSetWithTailscaleOn(t *testing.T) {
 		}
 	}
 	for _, path := range []string{"/mcp", "/n/a/mcp", "/admin/", "/admin/mcp", "/healthz", "/"} {
-		if code, _ := get(set.Funnel, "GET", path); code != http.StatusNotFound {
-			t.Errorf("funnel %s: %d, want 404", path, code)
+		for _, method := range []string{"GET", "POST", "HEAD"} {
+			if code, _ := get(set.Funnel, method, path); code != http.StatusNotFound {
+				t.Errorf("funnel %s %s: %d, want 404", method, path, code)
+			}
+		}
+	}
+	// The public routes take GET only: POST is refused. HEAD matches the GET
+	// pattern and reaches the public handler itself (which refuses it, see the
+	// oauth tests), never another one.
+	for _, path := range []string{"/oauth/callback", "/oauth/client-metadata.json"} {
+		if code, _ := get(set.Funnel, "POST", path); code != http.StatusMethodNotAllowed {
+			t.Errorf("funnel POST %s: %d, want 405", path, code)
+		}
+		if _, body := get(set.Funnel, "HEAD", path); body != "" && body != "callback" && body != "cimd" {
+			t.Errorf("funnel HEAD %s reached %q", path, body)
 		}
 	}
 }

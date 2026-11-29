@@ -290,7 +290,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	g.mu.RUnlock()
 	if ns == nil || ns.id != nsID {
-		g.log.Info("api key used outside its namespace", "key_prefix", keyPrefix, "path", r.URL.Path)
+		if keyID != 0 {
+			g.log.Info("api key used outside its namespace", "key_prefix", keyPrefix, "path", r.URL.Path)
+		} else {
+			g.log.Info("tailnet identity mapped to a namespace that is not loaded", "path", r.URL.Path)
+		}
 		unauthorized(w)
 		return
 	}

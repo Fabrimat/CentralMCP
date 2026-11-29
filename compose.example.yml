@@ -11,7 +11,7 @@ services:
       CENTRALMCP_ADMIN_PASSWORD: ${CENTRALMCP_ADMIN_PASSWORD}
     volumes:
       - centralmcp-data:/data
-    mem_limit: 64m
+    mem_limit: 64m   # raise this and GOMEMLIMIT when enabling Tailscale
 
 volumes:
   centralmcp-data:

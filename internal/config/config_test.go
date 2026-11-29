@@ -219,3 +219,17 @@ func TestLoadTailscaleLogUpload(t *testing.T) {
 		t.Errorf("invalid value: %v", err)
 	}
 }
+
+func TestLoadTailscaleControlURL(t *testing.T) {
+	cfg, err := load(tsEnv(nil))
+	if err != nil || cfg.TSControlURL != "" {
+		t.Fatalf("default: %q, %v", cfg.TSControlURL, err)
+	}
+	cfg, err = load(tsEnv(map[string]string{"CENTRALMCP_TS_CONTROL_URL": "https://control.example.com"}))
+	if err != nil || cfg.TSControlURL != "https://control.example.com" {
+		t.Fatalf("set: %q, %v", cfg.TSControlURL, err)
+	}
+	if _, err := load(tsEnv(map[string]string{"CENTRALMCP_TS_CONTROL_URL": "control.example.com"})); err == nil {
+		t.Fatal("relative URL accepted")
+	}
+}
