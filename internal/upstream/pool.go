@@ -365,6 +365,39 @@ func (p *Pool) Tools(ctx context.Context, serverID int64) ([]*mcp.Tool, error) {
 // runs on the connection's receive path: it must not block.
 type ProgressFunc func(*mcp.ProgressNotificationParams)
 
+// progressCall is the delivery state of one call's progress notifications.
+type progressCall struct {
+	f        ProgressFunc
+	inflight atomic.Int32 // handler invocations running now
+	last     atomic.Int64 // unix nanoseconds of the last arrival or of the result
+}
+
+const (
+	// progressQuiet is how long after a call's result no notification may
+	// arrive, and no handler be running, before the call returns. The SDK
+	// runs notification handlers on a goroutine of its own, so a
+	// notification the upstream sent before its result can be delivered
+	// shortly after the result was read.
+	progressQuiet = 10 * time.Millisecond
+	// progressDrainMax bounds that wait.
+	progressDrainMax = time.Second
+)
+
+// drain waits until the call's notifications have been delivered: no
+// handler running and none arrived for progressQuiet, at most
+// progressDrainMax.
+func (pc *progressCall) drain() {
+	pc.last.Store(time.Now().UnixNano())
+	deadline := time.Now().Add(progressDrainMax)
+	for time.Now().Before(deadline) {
+		quiet := time.Since(time.Unix(0, pc.last.Load())) >= progressQuiet
+		if quiet && pc.inflight.Load() == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // CallTool calls a tool on a server. A failed call is never retried: it may
 // have run upstream. If the failure means the session is gone, the server
 // reconnects in the background.
@@ -387,8 +420,12 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	}
 	if onProgress != nil {
 		token := fmt.Sprintf("cmcp-%d", u.progressSeq.Add(1))
-		u.progress.Store(token, onProgress)
+		pc := &progressCall{f: onProgress}
+		u.progress.Store(token, pc)
 		defer u.progress.Delete(token)
+		// Deferred after the Delete above, so it runs before it: once the
+		// result is known, the notifications sent before it are delivered.
+		defer pc.drain()
 		c := *params
 		c.Meta = make(mcp.Meta, len(params.Meta)+1)
 		for k, v := range params.Meta {
