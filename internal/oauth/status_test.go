@@ -1,0 +1,251 @@
+package oauth
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/oauth2"
+
+	"github.com/Fabrimat/CentralMCP/internal/store"
+	"github.com/Fabrimat/CentralMCP/internal/upstream"
+)
+
+// syncBuf is a log sink safe for concurrent use.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func loggedEnv(t *testing.T) (*env, *syncBuf) {
+	buf := &syncBuf{}
+	return newEnvWith(t, envConfig{dcr: true, logger: slog.New(slog.NewTextHandler(buf, nil))}), buf
+}
+
+func TestClassifyWithoutErrorCode(t *testing.T) {
+	for status, soft := range map[int]bool{400: true, 401: true, 403: false, 429: false, 500: false, 503: false} {
+		err := &oauth2.RetrieveError{Response: &http.Response{StatusCode: status, Status: http.StatusText(status)}}
+		f := classify(err)
+		if f.soft != soft || f.immediate || terminal(err) {
+			t.Errorf("status %d without error code: %+v", status, f)
+		}
+	}
+	for _, code := range []string{"invalid_grant", "invalid_client", "unauthorized_client", "invalid_target"} {
+		if !terminal(&oauth2.RetrieveError{ErrorCode: code, Response: &http.Response{StatusCode: 500}}) {
+			t.Errorf("%s not terminal", code)
+		}
+	}
+	if f := classify(&oauth2.RetrieveError{ErrorCode: "temporarily_unavailable", Response: &http.Response{StatusCode: 400}}); f.soft || f.immediate {
+		t.Errorf("other error codes are transient: %+v", f)
+	}
+}
+
+func (e *env) status() store.OAuthStatus {
+	e.t.Helper()
+	c, err := e.st.GetOAuthCredentials(context.Background(), e.sv.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return c.Status
+}
+
+// A blank 401 parks the server only at the third consecutive failure; a
+// success starts the count again.
+func TestBlankRefreshRejectionParksAfterThreeFailures(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	ctx := context.Background()
+	e.as.blankRefresh401.Store(true)
+	for i := 1; i <= 2; i++ {
+		_, err := e.mgr.Token(ctx, e.sv, true)
+		if err == nil || errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("failure %d: err = %v, want a plain error", i, err)
+		}
+		if st := e.status(); st.ConsecutiveFailures != i || st.LastErrorCode != "http_401" {
+			t.Fatalf("failure %d: status %+v", i, st)
+		}
+	}
+	// A success resets the counter.
+	e.as.blankRefresh401.Store(false)
+	if _, err := e.mgr.Token(ctx, e.sv, true); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.status(); st.ConsecutiveFailures != 0 || st.LastErrorCode != "" || st.LastRefreshResult != "ok" {
+		t.Fatalf("after a success: %+v", st)
+	}
+	e.as.blankRefresh401.Store(true)
+	for i := 1; i <= 2; i++ {
+		if _, err := e.mgr.Token(ctx, e.sv, true); errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("failure %d parked", i)
+		}
+	}
+	_, err := e.mgr.Token(ctx, e.sv, true)
+	if !errors.Is(err, upstream.ErrNeedsAuth) || !strings.Contains(err.Error(), "refused the refresh 3 times: reconnect") {
+		t.Fatalf("third failure: %v", err)
+	}
+	// The count is persisted: a fresh manager parks at once on the next
+	// failure of the same kind.
+	fresh := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
+	if _, err := fresh.Token(ctx, e.sv, true); !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatalf("fresh manager: %v", err)
+	}
+}
+
+// Transient failures in between do not count as strikes.
+func TestTransientFailuresDoNotAddStrikes(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	ctx := context.Background()
+	for i := 0; i < 4; i++ {
+		e.as.blankRefresh401.Store(true)
+		_, err := e.mgr.Token(ctx, e.sv, true)
+		e.as.blankRefresh401.Store(false)
+		if errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("round %d parked", i)
+		}
+		e.as.failRefresh.Store(1)
+		if _, err := e.mgr.Token(ctx, e.sv, true); errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("round %d parked after a 503", i)
+		}
+	}
+	if st := e.status(); st.ConsecutiveFailures != 1 {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+// Callers waiting while a refresh fails share that failure: one request,
+// one strike.
+func TestWaitingCallersShareAFailure(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	e.as.refreshDelay = 200 * time.Millisecond
+	e.as.refreshBody400.Store(`{"detail":"refresh_token_expired"}`)
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Go(func() { _, _ = e.mgr.Token(context.Background(), e.sv, true) })
+	}
+	wg.Wait()
+	if n := e.as.refreshCalls.Load(); n != 1 {
+		t.Fatalf("%d refresh requests for 5 waiting callers, want 1", n)
+	}
+	if st := e.status(); st.ConsecutiveFailures != 1 {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+// A 400 with JSON that has no "error" field counts like a bodyless 400,
+// is logged without token-like text, and is stored as a short code.
+func TestDetailWithoutErrorFieldIsSoft(t *testing.T) {
+	e, logs := loggedEnv(t)
+	e.connect()
+	e.as.refreshBody400.Store(`{"detail":"refresh_token_expired","trace":"abcdefghijklmnopqrstuvwxyz0123456789"}`)
+	ctx := context.Background()
+	for i := 1; i <= 2; i++ {
+		_, err := e.mgr.Token(ctx, e.sv, true)
+		if err == nil || errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("failure %d: %v", i, err)
+		}
+	}
+	st := e.status()
+	if st.LastErrorCode != "detail:refresh_token_expired" || st.ConsecutiveFailures != 2 ||
+		!strings.Contains(st.LastRefreshResult, "refresh_token_expired") {
+		t.Fatalf("status %+v", st)
+	}
+	_, err := e.mgr.Token(ctx, e.sv, true)
+	if !errors.Is(err, upstream.ErrNeedsAuth) || !strings.Contains(err.Error(), "the provider refused the refresh 3 times: reconnect") {
+		t.Fatalf("third failure: %v", err)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "detail") || !strings.Contains(out, "trace") || !strings.Contains(out, "refresh_token_expired") {
+		t.Fatalf("log lacks the field names or detail:\n%s", out)
+	}
+}
+
+func TestSanitize(t *testing.T) {
+	got := sanitizeText("bad\ntoken eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abcdefghij and "+strings.Repeat("x ", 100), 120)
+	if strings.Contains(got, "eyJ") || strings.ContainsAny(got, "\n") || len([]rune(got)) > 124 {
+		t.Fatalf("got %q", got)
+	}
+	if _, detail, code := describeBody([]byte(`{"detail":"Not a code!"}`)); detail != "Not a code!" || code != "" {
+		t.Fatalf("detail %q code %q", detail, code)
+	}
+	if _, _, code := describeBody([]byte(`{"detail":"abcdefghijklmnopqrstuvwxyz0123456789"}`)); code != "" {
+		t.Fatalf("token-like detail became a code: %q", code)
+	}
+	if f, _, _ := describeBody([]byte(`not json`)); f != nil {
+		t.Fatal("fields of a non-JSON body")
+	}
+}
+
+func TestRefreshAndExchangeAreLoggedWithoutTokens(t *testing.T) {
+	e, logs := loggedEnv(t)
+	e.connect()
+	tok, err := e.mgr.Token(context.Background(), e.sv, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := logs.String()
+	for _, want := range []string{"oauth code exchanged", "oauth token refreshed", "expires_in=3600",
+		"refresh_token_present=true", "rotated=true", "scope=read", "server=secured"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
+	}
+	creds, _ := e.st.GetOAuthCredentials(context.Background(), e.sv.ID)
+	for _, secret := range []string{tok, creds.AccessToken, creds.RefreshToken} {
+		if strings.Contains(out, secret) {
+			t.Fatal("a token value was logged")
+		}
+	}
+	st := e.mgr.Status(context.Background(), e.sv)
+	if st.GrantedScope != "read" || st.LastRefreshResult != "ok" || st.LastRefreshAt.IsZero() || st.ExpiryUnknown || st.NoRefreshToken {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+func TestNoRefreshTokenIsReported(t *testing.T) {
+	e, logs := loggedEnv(t)
+	e.as.noRefreshToken.Store(true)
+	e.connect()
+	st := e.mgr.Status(context.Background(), e.sv)
+	if !st.Connected || !st.NoRefreshToken || st.CanRefresh {
+		t.Fatalf("status %+v", st)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "no refresh token") {
+		t.Fatalf("no warning logged:\n%s", logs.String())
+	}
+	// A reconnect that does return one clears the warning.
+	e.as.noRefreshToken.Store(false)
+	e.connect()
+	if st := e.mgr.Status(context.Background(), e.sv); st.NoRefreshToken || !st.CanRefresh {
+		t.Fatalf("status after reconnect %+v", st)
+	}
+}
+
+func TestZeroExpiryIsUnknown(t *testing.T) {
+	e := newEnv(t, true)
+	e.as.firstTTL = 0
+	e.connect()
+	st := e.mgr.Status(context.Background(), e.sv)
+	if !st.Connected || !st.ExpiryUnknown || !st.ExpiresAt.IsZero() {
+		t.Fatalf("status %+v", st)
+	}
+}

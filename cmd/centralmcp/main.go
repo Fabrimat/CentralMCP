@@ -126,6 +126,10 @@ func run() error {
 	if err := tokens.LoadIndex(ctx, servers); err != nil {
 		return err
 	}
+	// Keeps the tokens of connected servers fresh when nobody calls them;
+	// stopped before the pool and the database are closed.
+	tokens.StartKeepAlive()
+	defer tokens.Close()
 	gw := gateway.New(db, pool, gateway.Options{Version: version})
 	defer gw.Close()
 	if err := gw.Reload(ctx); err != nil {

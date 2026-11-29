@@ -25,6 +25,41 @@ type OAuthCredentials struct {
 	// Resource is the server URL the tokens were issued for.
 	Resource  string
 	UpdatedAt time.Time
+	// Status is the health of the tokens; see OAuthStatus.
+	Status OAuthStatus
+}
+
+// OAuthStatus is what is known about the tokens' health. It holds no
+// secret. A new connection starts with the zero value (plus what the code
+// exchange told).
+type OAuthStatus struct {
+	// LastRefreshAt is when a refresh last succeeded or failed.
+	LastRefreshAt time.Time
+	// LastRefreshResult is "ok" or the redacted, truncated error of the
+	// last failed refresh.
+	LastRefreshResult string
+	// LastErrorCode is the code of the last failure, empty after a success.
+	LastErrorCode string
+	// ConsecutiveFailures counts failures of the same kind in a row.
+	ConsecutiveFailures int
+	// NoRefreshToken: the code exchange returned no refresh token.
+	NoRefreshToken bool
+	// GrantedScope is the scope string the provider returned.
+	GrantedScope string
+	// LastExpiresIn is expires_in of the last token response, 0 if none.
+	LastExpiresIn int64
+}
+
+// UpdateOAuthStatus replaces the status of existing credentials. It is a
+// plain update: it returns ErrNotFound when the credentials were deleted
+// meanwhile, so a late write cannot bring a row back.
+func (s *Store) UpdateOAuthStatus(ctx context.Context, serverID int64, st OAuthStatus) error {
+	return affected(s.db.ExecContext(ctx, `UPDATE oauth_credentials SET
+		last_refresh_at = ?, last_refresh_result = ?, last_error_code = ?, consecutive_failures = ?,
+		no_refresh_token = ?, granted_scope = ?, last_expires_in = ?
+		WHERE server_id = ?`,
+		unixOrNull(st.LastRefreshAt), st.LastRefreshResult, st.LastErrorCode, st.ConsecutiveFailures,
+		boolInt(st.NoRefreshToken), st.GrantedScope, st.LastExpiresIn, serverID))
 }
 
 // PutOAuthCredentials stores the credentials of a server, replacing any.
@@ -44,16 +79,24 @@ func (s *Store) PutOAuthCredentials(ctx context.Context, c *OAuthCredentials) er
 	ts := now()
 	_, err = s.db.ExecContext(ctx, `INSERT INTO oauth_credentials
 		(server_id, access_token_enc, refresh_token_enc, token_type, expires_at,
-		 client_registration_json, client_secret_enc, discovery_json, resource, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 client_registration_json, client_secret_enc, discovery_json, resource, updated_at,
+		 last_refresh_at, last_refresh_result, last_error_code, consecutive_failures,
+		 no_refresh_token, granted_scope, last_expires_in)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (server_id) DO UPDATE SET
 		 access_token_enc = excluded.access_token_enc, refresh_token_enc = excluded.refresh_token_enc,
 		 token_type = excluded.token_type, expires_at = excluded.expires_at,
 		 client_registration_json = excluded.client_registration_json,
 		 client_secret_enc = excluded.client_secret_enc, discovery_json = excluded.discovery_json,
-		 resource = excluded.resource, updated_at = excluded.updated_at`,
+		 resource = excluded.resource, updated_at = excluded.updated_at,
+		 last_refresh_at = excluded.last_refresh_at, last_refresh_result = excluded.last_refresh_result,
+		 last_error_code = excluded.last_error_code, consecutive_failures = excluded.consecutive_failures,
+		 no_refresh_token = excluded.no_refresh_token, granted_scope = excluded.granted_scope,
+		 last_expires_in = excluded.last_expires_in`,
 		c.ServerID, access, refresh, c.TokenType, unixOrNull(c.ExpiresAt),
-		c.ClientRegistrationJSON, secret, c.DiscoveryJSON, c.Resource, ts)
+		c.ClientRegistrationJSON, secret, c.DiscoveryJSON, c.Resource, ts,
+		unixOrNull(c.Status.LastRefreshAt), c.Status.LastRefreshResult, c.Status.LastErrorCode,
+		c.Status.ConsecutiveFailures, boolInt(c.Status.NoRefreshToken), c.Status.GrantedScope, c.Status.LastExpiresIn)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -86,11 +129,17 @@ func (s *Store) GetOAuthCredentials(ctx context.Context, serverID int64) (*OAuth
 		expires                 sql.NullInt64
 		reg, disc               sql.NullString
 		updated                 int64
+		lastRefresh             sql.NullInt64
+		noRefresh               int
 	)
 	err := s.db.QueryRowContext(ctx, `SELECT server_id, access_token_enc, refresh_token_enc, token_type,
-		expires_at, client_registration_json, client_secret_enc, discovery_json, resource, updated_at
+		expires_at, client_registration_json, client_secret_enc, discovery_json, resource, updated_at,
+		last_refresh_at, last_refresh_result, last_error_code, consecutive_failures,
+		no_refresh_token, granted_scope, last_expires_in
 		FROM oauth_credentials WHERE server_id = ?`, serverID).Scan(&c.ServerID, &access, &refresh,
-		&c.TokenType, &expires, &reg, &secret, &disc, &c.Resource, &updated)
+		&c.TokenType, &expires, &reg, &secret, &disc, &c.Resource, &updated,
+		&lastRefresh, &c.Status.LastRefreshResult, &c.Status.LastErrorCode, &c.Status.ConsecutiveFailures,
+		&noRefresh, &c.Status.GrantedScope, &c.Status.LastExpiresIn)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -106,6 +155,10 @@ func (s *Store) GetOAuthCredentials(ctx context.Context, serverID int64) (*OAuth
 	if expires.Valid {
 		c.ExpiresAt = fromUnix(expires.Int64)
 	}
+	if lastRefresh.Valid {
+		c.Status.LastRefreshAt = fromUnix(lastRefresh.Int64)
+	}
+	c.Status.NoRefreshToken = noRefresh != 0
 	c.ClientRegistrationJSON, c.DiscoveryJSON = reg.String, disc.String
 	c.UpdatedAt = fromUnix(updated)
 	return &c, nil

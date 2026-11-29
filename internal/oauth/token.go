@@ -1,0 +1,550 @@
+package oauth
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/oauth2"
+
+	"github.com/Fabrimat/CentralMCP/internal/store"
+	"github.com/Fabrimat/CentralMCP/internal/upstream"
+)
+
+// Warnings shown with the status of a server.
+const (
+	// NoRefreshTokenWarning is shown when the code exchange returned no
+	// refresh token.
+	NoRefreshTokenWarning = "No refresh token was issued: reconnect when the access token expires"
+	// NoRefreshTokenHint says what may make a provider issue one.
+	NoRefreshTokenHint = "Some providers only issue a refresh token when the scopes include offline_access or the authorize parameters include prompt=consent."
+)
+
+// strikes is how many consecutive failures of the same kind, for a token
+// endpoint answer without a usable error code, it takes to give up on a
+// grant.
+const strikes = 3
+
+// Status describes a server's OAuth connection for the admin UI and the
+// admin MCP. It holds no secret. LastRefreshResult and GrantedScope come
+// from the provider (redacted, truncated): treat them as untrusted text.
+type Status struct {
+	Connected  bool
+	ExpiresAt  time.Time
+	CanRefresh bool
+	Issuer     string
+	Registered bool // the client was registered dynamically
+
+	// ExpiryUnknown: the provider gave no expiry; the token is used until
+	// the upstream rejects it.
+	ExpiryUnknown bool
+	// NoRefreshToken: the code exchange returned no refresh token.
+	NoRefreshToken      bool
+	LastRefreshAt       time.Time
+	LastRefreshResult   string // "ok" or the error of the last failed refresh
+	LastErrorCode       string
+	ConsecutiveFailures int
+	GrantedScope        string
+	// PersistPending: refreshed tokens are held in memory because writing
+	// them failed; they are written at the next use.
+	PersistPending bool
+}
+
+// Status reports whether a server has credentials and their health.
+func (m *Manager) Status(ctx context.Context, sv *store.Server) Status {
+	c, err := m.store.GetOAuthCredentials(ctx, sv.ID)
+	if err != nil || c.Resource != sv.URL {
+		return Status{}
+	}
+	var ac attemptContext
+	_ = json.Unmarshal([]byte(c.ClientRegistrationJSON), &ac)
+	m.mu.Lock()
+	pending := m.pending[sv.ID]
+	m.mu.Unlock()
+	return Status{
+		Connected: true, ExpiresAt: c.ExpiresAt, ExpiryUnknown: c.ExpiresAt.IsZero(),
+		CanRefresh: c.RefreshToken != "", Issuer: ac.Discovery.Issuer, Registered: ac.Registered,
+		NoRefreshToken: c.Status.NoRefreshToken, LastRefreshAt: c.Status.LastRefreshAt,
+		LastRefreshResult: c.Status.LastRefreshResult, LastErrorCode: c.Status.LastErrorCode,
+		ConsecutiveFailures: c.Status.ConsecutiveFailures, GrantedScope: c.Status.GrantedScope,
+		PersistPending: pending,
+	}
+}
+
+// tokenRequest says why Token is called.
+type tokenRequest struct {
+	force bool
+	// startedAt is when the caller began to wait for the server's lock: a
+	// refresh that finished after it is shared instead of repeated.
+	startedAt time.Time
+	// keepAlive: the background refresher; refreshes only when due.
+	keepAlive bool
+}
+
+// Token implements upstream.TokenProvider. One refresh at a time runs per
+// server; concurrent callers wait for it and share its result, success or
+// failure.
+func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (string, error) {
+	return m.token(ctx, sv, tokenRequest{force: force, startedAt: time.Now()})
+}
+
+func (m *Manager) token(ctx context.Context, sv *store.Server, rq tokenRequest) (string, error) {
+	l := m.lock(sv.ID)
+	l.Lock()
+	defer l.Unlock()
+
+	m.mu.Lock()
+	s := m.cached[sv.ID]
+	m.mu.Unlock()
+	if s == nil {
+		c, err := m.store.GetOAuthCredentials(ctx, sv.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return "", fmt.Errorf("%w: not connected", upstream.ErrNeedsAuth)
+		}
+		if err != nil {
+			return "", err
+		}
+		ac, err := decodeContext([]byte(c.ClientRegistrationJSON))
+		if err != nil {
+			return "", fmt.Errorf("%w: stored client is unreadable", upstream.ErrNeedsAuth)
+		}
+		ac.ClientSecret = c.ClientSecret
+		s = &session{creds: c, ctx: *ac}
+		s.issued(m, c.UpdatedAt)
+		m.mu.Lock()
+		m.cached[sv.ID] = s
+		m.mu.Unlock()
+	}
+	// Tokens are bound to the URL they were issued for: never send them
+	// anywhere else, for example after the server URL was edited.
+	if s.creds.Resource != sv.URL {
+		return "", fmt.Errorf("%w: the credentials were issued for another URL", upstream.ErrNeedsAuth)
+	}
+
+	// Tokens a failed write left only in memory are stored before anything
+	// else; a failure here changes nothing for this call.
+	if s.persistPending {
+		if err := m.persist(ctx, sv, s); errors.Is(err, store.ErrNotFound) {
+			return "", fmt.Errorf("%w: disconnected", upstream.ErrNeedsAuth)
+		}
+	}
+
+	force := rq.force
+	if rq.keepAlive {
+		if !m.keepAliveDue(s, time.Now()) {
+			return "", nil
+		}
+		force = true
+	}
+	expired := !s.creds.ExpiresAt.IsZero() && time.Until(s.creds.ExpiresAt) < refreshMargin
+	if !force && !expired && s.creds.AccessToken != "" {
+		return s.creds.AccessToken, nil
+	}
+	// A refresh that ran while this caller waited for the lock is shared:
+	// its tokens are fresh, or its failure would repeat.
+	if s.refreshedAt.After(rq.startedAt) && s.creds.AccessToken != "" {
+		if rq.keepAlive {
+			return "", nil
+		}
+		return s.creds.AccessToken, nil
+	}
+	if s.failure != nil && s.failedAt.After(rq.startedAt) {
+		return "", s.failure
+	}
+	if s.creds.RefreshToken == "" {
+		return "", fmt.Errorf("%w: the access token expired and there is no refresh token", upstream.ErrNeedsAuth)
+	}
+
+	// Refresh and persist even if this caller gives up: once the provider
+	// has rotated the refresh token, losing the new one would strand the
+	// server.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	ctx = rctx
+	oldRefresh := s.creds.RefreshToken
+	tok, err := m.refresh(ctx, &s.ctx, oldRefresh)
+	if err != nil {
+		return "", m.refreshFailed(ctx, sv, s, err)
+	}
+	refresh := tok.RefreshToken
+	if refresh == "" {
+		refresh = oldRefresh // not rotated
+	}
+	tokenType := tok.TokenType
+	if tokenType == "" {
+		tokenType = "Bearer"
+	}
+	expiresIn, scope := tokenFacts(tok)
+	now := time.Now()
+
+	// The new tokens go into memory first: with rotation the old refresh
+	// token is dead now, so a failed write must never lose the new one.
+	updated := *s.creds
+	updated.AccessToken, updated.RefreshToken, updated.TokenType, updated.ExpiresAt = tok.AccessToken, refresh, tokenType, tok.Expiry
+	st := updated.Status
+	st.LastRefreshAt, st.LastRefreshResult, st.LastErrorCode, st.ConsecutiveFailures = now, "ok", "", 0
+	st.LastExpiresIn = expiresIn
+	if scope != "" {
+		st.GrantedScope = scope
+	}
+	updated.Status = st
+	s.creds = &updated
+	s.refreshedAt, s.failure, s.kaNext = now, nil, time.Time{}
+	s.issued(m, now)
+	m.setPending(sv.ID, true)
+	s.persistPending = true
+	m.log.Info("oauth token refreshed", "server", sv.Name, "expires_in", expiresIn,
+		"refresh_token_present", tok.RefreshToken != "", "rotated", tok.RefreshToken != "" && tok.RefreshToken != oldRefresh,
+		"scope", scope)
+	if err := m.persist(ctx, sv, s); errors.Is(err, store.ErrNotFound) {
+		return "", fmt.Errorf("%w: disconnected", upstream.ErrNeedsAuth)
+	}
+	m.writeStatus(ctx, sv, st)
+	return tok.AccessToken, nil
+}
+
+// refreshFailed records a failed refresh and returns the error for the
+// callers. The counter of consecutive failures counts failures of the same
+// kind: a different code (a 503 between two 401s, say) starts it again at
+// one.
+func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *session, err error) error {
+	f := classify(err)
+	st := s.creds.Status
+	n := 1
+	if f.soft && st.LastErrorCode == f.code && st.ConsecutiveFailures > 0 {
+		n = st.ConsecutiveFailures + 1
+	}
+	now := time.Now()
+	st.LastRefreshAt, st.LastRefreshResult = now, sanitizeText(upstream.RedactURLs(oauthErrorText(err)), 200)
+	st.LastErrorCode, st.ConsecutiveFailures = f.code, n
+	c := *s.creds
+	c.Status = st
+	s.creds = &c
+	m.writeStatus(ctx, sv, st)
+
+	var out error
+	switch {
+	case f.immediate:
+		m.log.Warn("oauth refresh rejected", "server", sv.Name, "code", f.code, "err", oauthErrorText(err))
+		out = fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, oauthErrorText(err))
+	case f.soft && n >= strikes:
+		m.log.Warn("oauth refresh refused repeatedly", "server", sv.Name, "code", f.code, "failures", n)
+		out = fmt.Errorf("%w: the provider refused the refresh %d times: reconnect", upstream.ErrNeedsAuth, n)
+	default:
+		m.log.Warn("oauth refresh failed", "server", sv.Name, "code", f.code, "failures", n)
+		out = fmt.Errorf("token refresh: %s", upstream.RedactURLs(oauthErrorText(err)))
+	}
+	s.failure, s.failedAt = out, now
+	s.kaNext = now.Add(m.kaBackoff << min(n-1, 4))
+	return out
+}
+
+// writeStatus stores the status, best effort: it never fails a token call.
+func (m *Manager) writeStatus(ctx context.Context, sv *store.Server, st store.OAuthStatus) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := m.store.UpdateOAuthStatus(wctx, sv.ID, st); err != nil && !errors.Is(err, store.ErrNotFound) {
+		m.log.Warn("oauth: could not store the token status", "server", sv.Name, "err", upstream.RedactURLs(err.Error()))
+	}
+}
+
+func (m *Manager) setPending(serverID int64, v bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if v {
+		m.pending[serverID] = true
+	} else {
+		delete(m.pending, serverID)
+	}
+}
+
+// failure is how a token endpoint error counts.
+type failure struct {
+	code string
+	// immediate: the grant or client is gone for good.
+	immediate bool
+	// soft: no usable error code with status 400 or 401; terminal only
+	// after strikes consecutive failures of the same code.
+	soft bool
+}
+
+var terminalCodes = map[string]bool{
+	"invalid_grant": true, "invalid_client": true, "unauthorized_client": true, "invalid_target": true,
+}
+
+// classify sorts a refresh error. invalid_grant, invalid_client,
+// unauthorized_client and invalid_target end the grant at once. A 400 or 401
+// without an error code (blank, not JSON, or JSON without an "error" field)
+// is soft. Anything else (429, 5xx, network errors, other codes) is
+// transient.
+func classify(err error) failure {
+	var re *oauth2.RetrieveError
+	if !errors.As(err, &re) {
+		return failure{code: "network"}
+	}
+	if terminalCodes[re.ErrorCode] {
+		return failure{code: re.ErrorCode, immediate: true}
+	}
+	if re.ErrorCode != "" {
+		return failure{code: sanitizeCode(re.ErrorCode)}
+	}
+	if re.Response == nil {
+		return failure{code: "unknown"}
+	}
+	status := re.Response.StatusCode
+	code := fmt.Sprintf("http_%d", status)
+	if status != http.StatusBadRequest && status != http.StatusUnauthorized {
+		return failure{code: code}
+	}
+	var de *detailError
+	if errors.As(err, &de) && de.code != "" {
+		code = "detail:" + de.code
+	}
+	return failure{code: code, soft: true}
+}
+
+// terminal reports whether a token endpoint error means the grant or client
+// is gone for good at once, as opposed to a failure worth retrying.
+func terminal(err error) bool { return classify(err).immediate }
+
+func isSoftCode(code string) bool {
+	return code == "http_400" || code == "http_401" || strings.HasPrefix(code, "detail:")
+}
+
+// detailError is a token endpoint answer that is JSON without a standard
+// error field. It carries what is safe to log of it.
+type detailError struct {
+	*oauth2.RetrieveError
+	fields []string // top-level field names
+	detail string   // sanitized text of the "detail" field
+	code   string   // detail as a short code, when it looks like one
+}
+
+func (e *detailError) Unwrap() error { return e.RetrieveError }
+
+func (e *detailError) Error() string { return e.RetrieveError.Error() }
+
+var (
+	longTokenLike = regexp.MustCompile(`[A-Za-z0-9_\-.~+/=]{24,}`)
+	codeLike      = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,60}$`)
+)
+
+// sanitizeText makes provider text fit to log and store: control characters
+// become spaces, anything that looks like a token is replaced, and the
+// result is cut to n runes.
+func sanitizeText(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	s = longTokenLike.ReplaceAllString(s, "[redacted]")
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > n {
+		s = string(r[:n]) + "..."
+	}
+	return s
+}
+
+// sanitizeCode is sanitizeText for a value that should be a short code.
+func sanitizeCode(s string) string {
+	s = sanitizeText(s, 60)
+	if !codeLike.MatchString(s) {
+		return "error"
+	}
+	return s
+}
+
+// describeBody extracts what is safe to log from a JSON token endpoint
+// answer without an "error" field: its top-level field names and a
+// sanitized "detail".
+func describeBody(body []byte) (fields []string, detail, code string) {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(body, &obj) != nil {
+		return nil, "", ""
+	}
+	for k := range obj {
+		fields = append(fields, sanitizeText(k, 40))
+	}
+	sort.Strings(fields)
+	raw, ok := obj["detail"]
+	if !ok {
+		return fields, "", ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		text = string(raw) // a list or object: keep its JSON, sanitized
+	}
+	detail = sanitizeText(text, 120)
+	if codeLike.MatchString(detail) && !strings.Contains(detail, "[redacted]") {
+		code = detail
+	}
+	return fields, detail, code
+}
+
+func oauthErrorText(err error) string {
+	var re *oauth2.RetrieveError
+	if errors.As(err, &re) {
+		if re.ErrorCode != "" {
+			s := re.ErrorCode
+			if re.ErrorDescription != "" {
+				s += ": " + re.ErrorDescription
+			}
+			return s
+		}
+		// No error code: do not echo the provider's response body.
+		s := "the token endpoint request failed"
+		if re.Response != nil {
+			s = "the token endpoint answered HTTP " + re.Response.Status
+		}
+		var de *detailError
+		if errors.As(err, &de) && de.detail != "" {
+			s += " (detail: " + de.detail + ")"
+		}
+		return s
+	}
+	return err.Error()
+}
+
+// tokenFacts reads expires_in and scope as the provider sent them (never a
+// token value), for logs and the status.
+func tokenFacts(tok *oauth2.Token) (expiresIn int64, scope string) {
+	switch v := tok.Extra("expires_in").(type) {
+	case float64:
+		expiresIn = int64(v)
+	case int64:
+		expiresIn = v
+	case string:
+		_, _ = fmt.Sscan(v, &expiresIn)
+	}
+	if expiresIn == 0 && !tok.Expiry.IsZero() {
+		expiresIn = int64(time.Until(tok.Expiry).Round(time.Second) / time.Second)
+	}
+	if v, ok := tok.Extra("scope").(string); ok {
+		scope = sanitizeText(v, 500)
+	}
+	return expiresIn, scope
+}
+
+func randomString(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// refresh exchanges a refresh token. It is done by hand rather than with
+// oauth2.TokenSource so the request can carry the resource parameter
+// (RFC 8707), which the MCP authorization spec requires on token requests.
+func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken string) (*oauth2.Token, error) {
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+	}
+	if ac.ResourceIndicator != "" {
+		form.Set("resource", ac.ResourceIndicator)
+	}
+	if len(ac.Scopes) > 0 {
+		form.Set("scope", strings.Join(ac.Scopes, " "))
+	}
+	style := ac.authStyle()
+	if style == oauth2.AuthStyleInParams {
+		form.Set("client_id", ac.ClientID)
+		if ac.ClientSecret != "" {
+			form.Set("client_secret", ac.ClientSecret)
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ac.Discovery.TokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	if style == oauth2.AuthStyleInHeader {
+		req.SetBasicAuth(url.QueryEscape(ac.ClientID), url.QueryEscape(ac.ClientSecret))
+	}
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		AccessToken      string `json:"access_token"`
+		TokenType        string `json:"token_type"`
+		RefreshToken     string `json:"refresh_token"`
+		ExpiresIn        int64  `json:"expires_in"`
+		Scope            string `json:"scope"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	_ = json.Unmarshal(body, &out)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 || out.AccessToken == "" {
+		re := &oauth2.RetrieveError{Response: resp, ErrorCode: out.Error, ErrorDescription: out.ErrorDescription}
+		if out.Error != "" {
+			return nil, re
+		}
+		fields, detail, code := describeBody(body)
+		if len(fields) > 0 {
+			m.log.Warn("oauth token endpoint answered without an error code",
+				"status", resp.StatusCode, "fields", fields, "detail", detail)
+		}
+		return nil, &detailError{RetrieveError: re, fields: fields, detail: detail, code: code}
+	}
+	tok := &oauth2.Token{AccessToken: out.AccessToken, TokenType: out.TokenType, RefreshToken: out.RefreshToken}
+	if out.ExpiresIn > 0 {
+		tok.Expiry = time.Now().Add(time.Duration(out.ExpiresIn) * time.Second)
+	}
+	return tok.WithExtra(map[string]any{"expires_in": float64(out.ExpiresIn), "scope": out.Scope}), nil
+}
+
+// persist writes the session's tokens, retrying a few times with a short
+// backoff. On success persistPending is cleared. On failure it stays set
+// and the failure is logged (the error text of the store holds no token).
+// ErrNotFound means the credentials were deleted meanwhile: the session is
+// dropped so a late refresh cannot bring them back. The caller holds the
+// server's lock.
+func (m *Manager) persist(ctx context.Context, sv *store.Server, s *session) error {
+	ctx = context.WithoutCancel(ctx)
+	c := s.creds
+	var err error
+	for attempt := 0; ; attempt++ {
+		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = m.store.UpdateOAuthTokens(wctx, sv.ID, c.AccessToken, c.RefreshToken, c.TokenType, c.ExpiresAt)
+		cancel()
+		if err == nil {
+			s.persistPending = false
+			m.setPending(sv.ID, false)
+			return nil
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			m.mu.Lock()
+			delete(m.cached, sv.ID)
+			delete(m.pending, sv.ID)
+			m.mu.Unlock()
+			return err
+		}
+		if attempt >= len(m.persistBackoff) {
+			break
+		}
+		time.Sleep(m.persistBackoff[attempt])
+	}
+	m.log.Error("oauth: could not store refreshed tokens; they are kept in memory and stored at the next use",
+		"server", sv.Name, "err", upstream.RedactURLs(err.Error()))
+	return err
+}

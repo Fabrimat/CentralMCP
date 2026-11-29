@@ -138,3 +138,55 @@ func TestOAuthPending(t *testing.T) {
 	// Unknown server.
 	isErr(t, s.CreateOAuthPending(ctx, &OAuthPending{State: "x", ServerID: 999, CodeVerifier: "v"}), ErrNotFound)
 }
+
+func TestOAuthStatus(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	sv := staticServer("statusy")
+	sv.AuthMode = AuthOAuth
+	if err := s.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	isErr(t, s.UpdateOAuthStatus(ctx, sv.ID, OAuthStatus{}), ErrNotFound)
+
+	at := time.Now().Truncate(time.Second).UTC()
+	st := OAuthStatus{LastRefreshAt: at, LastRefreshResult: "http_401", LastErrorCode: "http_401",
+		ConsecutiveFailures: 2, NoRefreshToken: true, GrantedScope: "read write", LastExpiresIn: 3600}
+	c := &OAuthCredentials{ServerID: sv.ID, AccessToken: "A", RefreshToken: "R", Resource: sv.URL, Status: st}
+	if err := s.PutOAuthCredentials(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetOAuthCredentials(ctx, sv.ID)
+	if got.Status != st {
+		t.Fatalf("got %+v, want %+v", got.Status, st)
+	}
+	// Tokens updates leave the status alone.
+	if err := s.UpdateOAuthTokens(ctx, sv.ID, "A2", "R2", "Bearer", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetOAuthCredentials(ctx, sv.ID)
+	if got.Status != st {
+		t.Fatalf("status changed by a token update: %+v", got.Status)
+	}
+	if err := s.UpdateOAuthStatus(ctx, sv.ID, OAuthStatus{LastRefreshResult: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetOAuthCredentials(ctx, sv.ID)
+	if got.Status.LastRefreshResult != "ok" || got.Status.ConsecutiveFailures != 0 || !got.Status.LastRefreshAt.IsZero() {
+		t.Fatalf("after update %+v", got.Status)
+	}
+	// A new connection resets the status, it does not inherit failures.
+	c.Status = OAuthStatus{}
+	if err := s.PutOAuthCredentials(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetOAuthCredentials(ctx, sv.ID)
+	if got.Status != (OAuthStatus{}) {
+		t.Fatalf("status survived a reconnect: %+v", got.Status)
+	}
+	// Deleting the credentials makes late status writes fail.
+	if err := s.DeleteOAuthState(ctx, sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	isErr(t, s.UpdateOAuthStatus(ctx, sv.ID, st), ErrNotFound)
+}

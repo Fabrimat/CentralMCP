@@ -101,13 +101,13 @@ func TestIdentitiesMigrationAppliesOn0006(t *testing.T) {
 	if err := s.CreateNamespace(ctx, &Namespace{Slug: "keep", Name: "Keep"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := appliedVersions(t, s); got[len(got)-1] != 6 {
+	if got := appliedVersions(t, s); slices.Contains(got, 7) {
 		t.Fatalf("setup: versions %v", got)
 	}
 	if err := s.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := appliedVersions(t, s); got[len(got)-1] != 7 {
+	if got := appliedVersions(t, s); !slices.Contains(got, 7) {
 		t.Fatalf("versions after: %v", got)
 	}
 	ns, err := s.GetNamespaceBySlug(ctx, "keep")
