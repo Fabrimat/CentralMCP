@@ -132,7 +132,7 @@ func ValidateLoopbackRedirect(raw string) error {
 	if u.User != nil || u.Fragment != "" || u.RawFragment != "" || strings.Contains(raw, "#") {
 		return errors.New("must not contain credentials or a fragment")
 	}
-	switch u.Hostname() {
+	switch strings.ToLower(u.Hostname()) {
 	case "127.0.0.1", "localhost", "::1":
 	default:
 		return errors.New("host must be 127.0.0.1, localhost or [::1]")
