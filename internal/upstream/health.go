@@ -59,4 +59,7 @@ var (
 	ErrUnavailable = errors.New("upstream: server unavailable")
 	// ErrClosed is returned after the pool or the upstream was closed.
 	ErrClosed = errors.New("upstream: closed")
+	// ErrCallFailed wraps a call that failed in transport: the server did
+	// not answer it. The call may still have run upstream.
+	ErrCallFailed = errors.New("upstream: call failed")
 )

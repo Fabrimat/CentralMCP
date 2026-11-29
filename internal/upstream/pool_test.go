@@ -1,8 +1,10 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Fabrimat/CentralMCP/internal/store"
@@ -26,6 +29,7 @@ type fake struct {
 	http   *httptest.Server
 
 	down      atomic.Bool // answer 503 to everything
+	failCalls atomic.Bool // answer 503 to tools/call only
 	wantAuth  string      // required Authorization header, if set
 	mu        sync.Mutex
 	gotHeader http.Header // headers of the last request
@@ -69,6 +73,14 @@ func newFake(t *testing.T, o fakeOptions) *fake {
 		if f.down.Load() {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
+		}
+		if f.failCalls.Load() && r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			if bytes.Contains(body, []byte(`"tools/call"`)) {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		if f.wantAuth != "" && r.Header.Get("Authorization") != f.wantAuth {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -431,6 +443,50 @@ func TestSyncAnnouncesRemoval(t *testing.T) {
 	}
 }
 
+// A call the transport could not deliver (the SDK reports it as a JSON-RPC
+// "rejected by transport" error) is an outage, not an answer.
+func TestCallRejectedByTransport(t *testing.T) {
+	f := newFake(t, fakeOptions{versions: []string{"2025-11-25"}})
+	p := newTestPool(t, Options{})
+	p.Sync([]*store.Server{server(1, f)})
+	ctx := context.Background()
+	if _, err := p.Tools(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	f.failCalls.Store(true)
+	_, err := p.CallTool(ctx, 1, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "x"}})
+	if !errors.Is(err, ErrCallFailed) {
+		t.Fatalf("err = %v, want ErrCallFailed", err)
+	}
+	waitFor(t, "session dropped", func() bool {
+		h, _ := p.Health(1)
+		return h.LastError != ""
+	})
+	if h, _ := p.Health(1); !strings.Contains(h.LastError, "call failed") {
+		t.Fatalf("last error = %q", h.LastError)
+	}
+}
+
+func TestServerAnswered(t *testing.T) {
+	rejected := &jsonrpc.Error{Code: codeRejectedByTransport, Message: "rejected by transport"}
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"plain":            {errors.New("EOF"), false},
+		"rejected":         {fmt.Errorf("x: %w: %w", rejected, errors.New("Service Unavailable")), false},
+		"client closing":   {fmt.Errorf("x: %w", &jsonrpc.Error{Code: codeClientClosing}), false},
+		"server closing":   {&jsonrpc.Error{Code: codeServerClosing}, false},
+		"invalid params":   {fmt.Errorf("x: %w", &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams}), true},
+		"rejected wrapped": {fmt.Errorf("x: %w: %w", rejected, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest}), true},
+		"joined":           {errors.Join(errors.New("a"), &jsonrpc.Error{Code: -32000}), true},
+	} {
+		if got := serverAnswered(tc.err); got != tc.want {
+			t.Errorf("%s: serverAnswered = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 func TestFlappingServer(t *testing.T) {
 	f := newFake(t, fakeOptions{})
 	p := newTestPool(t, Options{DownAfter: 3})
@@ -493,8 +549,8 @@ func TestToolErrorsDoNotChangeHealth(t *testing.T) {
 		t.Fatal("expected IsError")
 	}
 	_, err = p.CallTool(ctx, 1, &mcp.CallToolParams{Name: "no-such-tool"})
-	if err == nil {
-		t.Fatal("expected an error for an unknown tool")
+	if err == nil || errors.Is(err, ErrCallFailed) {
+		t.Fatalf("unknown tool: err = %v, want a server answer", err)
 	}
 	time.Sleep(100 * time.Millisecond)
 	if h, _ := p.Health(1); h.State != StateOK {

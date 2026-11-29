@@ -184,8 +184,44 @@ func isTransportError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return false // the caller gave up
 	}
-	var rpcErr *jsonrpc.Error
-	return !errors.As(err, &rpcErr) // a JSON-RPC error is an answer, not a broken transport
+	return !serverAnswered(err)
+}
+
+// SDK-local JSON-RPC codes: the client builds these errors itself when a
+// request never got an answer (the transport rejected it, or one side is
+// closing), so they say nothing about the request's content.
+const (
+	codeRejectedByTransport = -32005
+	codeServerClosing       = -32004
+	codeClientClosing       = -32003
+)
+
+// serverAnswered reports whether err carries a JSON-RPC error sent by the
+// upstream server, as opposed to one the SDK made up locally. The SDK wraps
+// a failed HTTP request as "rejected by transport" (sometimes around the
+// server's own JSON-RPC error), so the whole error tree is searched.
+func serverAnswered(err error) bool {
+	if err == nil {
+		return false
+	}
+	if rpcErr, ok := err.(*jsonrpc.Error); ok {
+		switch rpcErr.Code {
+		case codeRejectedByTransport, codeServerClosing, codeClientClosing:
+		default:
+			return true
+		}
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		return serverAnswered(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if serverAnswered(inner) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // run is the supervisor loop.

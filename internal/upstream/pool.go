@@ -5,6 +5,7 @@ package upstream
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"reflect"
@@ -192,6 +193,9 @@ func (p *Pool) CallTool(ctx context.Context, serverID int64, params *mcp.CallToo
 	res, err := cs.CallTool(ctx, params)
 	if err != nil {
 		u.reportCallError(ctx, cs, err)
+		if isTransportError(ctx, err) {
+			return nil, fmt.Errorf("%w: %w", ErrCallFailed, err)
+		}
 		return nil, err
 	}
 	u.markSuccess()
