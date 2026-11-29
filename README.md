@@ -72,6 +72,37 @@ See `docs/design.md`.
 
 With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them, and moving a server to another host requires re-entering or clearing its secrets. See `docs/design.md`.
 
+## Health command
+
+`docker exec centralmcp /centralmcp health` prints one line per server, `OK|WARN|FAIL <server>: <reason>`, and a summary; `--json` prints the full status, a `findings` array and `status` (`ok`, `problems`, `unreachable`). It reads a read-only unix socket, `<CENTRALMCP_DATA_DIR>/control.sock` (mode 0600, not on any TCP listener); `--socket PATH` overrides it.
+
+Exit codes: 0 all healthy (WARN alone is healthy), 1 at least one FAIL, 2 gateway unreachable or bad answer. FAIL is a down or needs_auth server, an oauth grant that ended or failed 3 times in a row. WARN is degraded for over 10 minutes, oauth refresh failures, no refresh token with expiry within 24 hours, or unknown expiry. Disabled servers are ignored. The rules are in `docs/design.md`.
+
+For a host-side monitor whose precheck treats exit 0 as "there is a problem", use `--problem-exit-zero`: it exits 0 on a FAIL or when the gateway is unreachable, 1 when all is healthy, and never 2. A wrapper:
+
+```sh
+#!/bin/sh
+# precheck: exit 0 means "there is a problem"
+exec docker exec centralmcp /centralmcp health --problem-exit-zero
+```
+
+and one for the details, to attach to the alert:
+
+```sh
+#!/bin/sh
+docker exec centralmcp /centralmcp health --json
+```
+
+## Profiles by blast radius
+
+Use one `/mcp` URL and let the key choose the profile, with one namespace per profile and its own keys:
+
+- `default`: no tool that executes code, moves money or messages people.
+- `ops`: opt-in per project. Its namespace description holds the safety text; clients receive it as MCP instructions.
+- `bots`: unattended agents, the same as `default` or stricter.
+
+A tool outside the caller's namespace does not exist for it, so the limit is enforced by the gateway, not by client-side rules. Admin stays separate: admin keys and `/admin/mcp`.
+
 ## Develop
 
 Toolchain via [mise](https://mise.jdx.dev): `mise install`.

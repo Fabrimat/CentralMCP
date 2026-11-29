@@ -204,6 +204,36 @@ Built in with tsnet, always compiled, active only with `CENTRALMCP_TS_ENABLE=tru
 - **Identity is ambient authority**, so an identified request must look like an API call, not like a browser acting for the user. It is refused with 403 when it carries `Sec-Fetch-Site` other than `none` or `same-origin`, an `Origin` that is not the request's own host, fails Go's `CrossOriginProtection`, or has a `Host` that is not one of the node's own names or addresses (hostname, MagicDNS name, tailnet IPs), which stops DNS rebinding. Key-authenticated requests are not subject to these checks.
 - **Memory.** Linking tsnet adds to the binary and image size; running it adds a userspace network stack, WireGuard and Tailscale's own goroutines and buffers. The 40 MiB `GOMEMLIMIT` of the image was sized without it and has not been measured with the node running: raise it (and the container `mem_limit`, 64m in `compose.example.yml`, which will likely be too small with the node up) when enabling Tailscale and measure with `scripts/memcheck.sh` on the target.
 
+## Health command
+
+`centralmcp health` tells a host-side monitor whether the gateway needs attention. It runs inside the container (`docker exec centralmcp /centralmcp health`) and reads a local status endpoint.
+
+- **Control socket.** The gateway serves `GET /status` on a unix domain socket, `<CENTRALMCP_DATA_DIR>/control.sock`, mode 0600. It is read-only, has its own handler and is not mounted on any TCP listener (plain, tailnet or Funnel), so a reverse proxy forwarding from loopback cannot reach it; route tests check that `/status` is a 404 on every handler. A socket left by a dead process is replaced at start; one that still answers, or a file that is not a socket, is left alone and the gateway runs without the socket (logged). The socket is removed on clean shutdown.
+- **Report.** `gateway` (`version`, `started_at`, `db_ok`) and `servers`: `name`, `enabled`, `auth_mode`, `state`, `down_since`, `last_success`, `last_error` (URLs reduced to scheme and host, cut at 200 characters), `tools` and, for oauth servers, `oauth`: `expiry` (RFC 3339, `unknown`, or empty without tokens), `can_refresh`, `last_refresh_at`, `last_refresh_result` (`ok` or `failed`), `last_error_code`, `consecutive_failures`, `no_refresh_token`, `terminal` (the last error code ends the grant). No secret, token, URL path or provider text is in it.
+- **Findings.** Disabled servers are ignored. A server with no problem gets one `OK` line.
+  - `FAIL`: an enabled server in `down` or `needs_auth`; an oauth server whose last error is terminal (`invalid_grant`, `invalid_client`, `unauthorized_client`, `invalid_target`) or with 3 or more consecutive refresh failures; the database not answering.
+  - `WARN`: `degraded` for more than 10 minutes; an oauth server with refresh failures (fewer than 3); an oauth server with no refresh token whose access token expires within 24 hours (or already has); an oauth token with unknown expiry.
+- **Output.** One line per finding, `OK|WARN|FAIL <server>: <reason>`, then `summary: <status> (<n> FAIL, <n> WARN)`. With `--json` the output is the full report plus `findings` (`level`, `server`, `reason`) and `status`: `ok` (no FAIL, WARN alone is ok), `problems` (at least one FAIL) or `unreachable` (the socket is missing, refuses, or the answer is not a valid report; then `error` says why).
+- **Exit codes.**
+
+  | Situation | default | `--problem-exit-zero` |
+  | --- | --- | --- |
+  | all healthy, or WARN only | 0 | 1 |
+  | at least one FAIL | 1 | 0 |
+  | gateway unreachable or malformed answer | 2 | 0 |
+
+  `--problem-exit-zero` is for monitors whose precheck treats exit 0 as "there is a problem": an unreachable gateway is a problem too, and the mode never exits 2 (a usage error exits 0 there as well). `--socket PATH` overrides the socket path.
+
+## Profiles by blast radius
+
+A single `/mcp` endpoint serves several namespaces; the API key selects the namespace, so one gateway can offer different capabilities to different callers without any client-side rule. Three profiles, each with its own keys:
+
+- `default`: no tool that executes code, moves money or messages people. This is what every interactive client gets.
+- `ops`: opt-in per project. Holds the servers that can do those things. Its namespace description carries the safety text (what is allowed, what needs confirmation); clients receive it as MCP instructions when a session starts.
+- `bots`: unattended agents. The same as `default` or stricter (for example read-only servers only).
+
+Enforcement is by membership in the gateway: a tool that is not in the namespace of the key does not exist for that caller, whatever the client is told or configured to do. Do not rely on client-side permission settings for this. Administration stays separate: admin keys and `/admin/mcp`, which namespace keys never open.
+
 ## Memory budget
 
 - No CGO, pure Go SQLite, `GOMEMLIMIT=40MiB` in the image.
@@ -216,6 +246,7 @@ Built in with tsnet, always compiled, active only with `CENTRALMCP_TS_ENABLE=tru
 
 - `scripts/memcheck.sh` starts the image with N fake upstream servers, configures them through the admin UI, drives client traffic and reports the container RSS.
 - Releases: pushing a `v*` tag builds a multi-platform image and pushes it to GHCR (`.github/workflows/release.yml`).
+- `centralmcp health` reports problems from the control socket (see Health command).
 - `centralmcp import-metamcp FILE` imports servers and namespaces from a MetaMCP export file (see `docs/metamcp-import.md`); OAuth servers arrive without tokens.
 
 ## Deployment
