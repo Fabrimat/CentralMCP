@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds every runtime setting. All values come from environment
@@ -26,6 +28,15 @@ type Config struct {
 	SecretKey []byte
 	// AdminPassword protects the admin UI.
 	AdminPassword string
+	// LazyConnect opens upstream sessions on first use instead of when a
+	// server is added or changed.
+	LazyConnect bool
+	// WebhookURL receives outage notifications. Optional. It is a secret
+	// (it often carries a token): never log or show it.
+	WebhookURL string
+	// WebhookAfter is how long a server must stay down before the webhook
+	// is called. Default 5 minutes.
+	WebhookAfter time.Duration
 }
 
 // Load reads the configuration from the environment.
@@ -58,6 +69,34 @@ func load(getenv func(string) string) (*Config, error) {
 		errs = append(errs, errors.New("CENTRALMCP_SECRET_KEY must be 32 bytes encoded as base64"))
 	default:
 		cfg.SecretKey = key
+	}
+
+	if v := getenv("CENTRALMCP_LAZY_CONNECT"); v != "" {
+		lazy, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, errors.New("CENTRALMCP_LAZY_CONNECT must be true or false"))
+		}
+		cfg.LazyConnect = lazy
+	}
+
+	cfg.WebhookAfter = 5 * time.Minute
+	if v := getenv("CENTRALMCP_WEBHOOK_AFTER"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			errs = append(errs, errors.New("CENTRALMCP_WEBHOOK_AFTER must be a positive duration such as 5m"))
+		} else {
+			cfg.WebhookAfter = d
+		}
+	}
+
+	// The value is a secret, so neither it nor the parse error (which quotes
+	// it) goes into the message.
+	if v := getenv("CENTRALMCP_WEBHOOK_URL"); v != "" {
+		if u, err := url.Parse(v); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, errors.New("CENTRALMCP_WEBHOOK_URL must be an absolute http(s) URL"))
+		} else {
+			cfg.WebhookURL = v
+		}
 	}
 
 	if cfg.AdminPassword == "" {
