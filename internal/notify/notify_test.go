@@ -333,3 +333,20 @@ func TestRealPoolOutageIsReportedOnce(t *testing.T) {
 		t.Fatalf("messages = %v", got)
 	}
 }
+
+func TestRenamedServerIsReportedUnderItsCurrentName(t *testing.T) {
+	r := newReceiver(t)
+	w, _ := newWatcher(t, r, Options{})
+	w.Events() <- state(1, upstream.StateOK, upstream.StateDown, "x")
+	waitFor(t, "down", func() bool { return len(r.messages()) == 1 })
+	renamed := state(1, upstream.StateDown, upstream.StateIdle, "configuration changed")
+	renamed.Name = "gamma"
+	w.Events() <- renamed
+	ok := state(1, upstream.StateIdle, upstream.StateOK, "")
+	ok.Name = "gamma"
+	w.Events() <- ok
+	waitFor(t, "recovery", func() bool { return len(r.messages()) == 2 })
+	if got := r.messages()[1]["server"]; got != "gamma" {
+		t.Fatalf("recovery names %v, want gamma", got)
+	}
+}
