@@ -16,6 +16,15 @@ type flakyStore struct {
 	failures atomic.Int32 // fail this many calls
 	always   atomic.Bool
 	calls    atomic.Int32
+	// deleteFails makes DeleteOAuthState fail.
+	deleteFails atomic.Bool
+}
+
+func (f *flakyStore) DeleteOAuthState(ctx context.Context, id int64) error {
+	if f.deleteFails.Load() {
+		return errors.New("disk is on fire")
+	}
+	return f.Store.DeleteOAuthState(ctx, id)
 }
 
 func (f *flakyStore) UpdateOAuthTokens(ctx context.Context, id int64, access, refresh, tokenType string, exp time.Time) error {
@@ -94,5 +103,54 @@ func TestPersistFailureKeepsTheRotatedTokenAndRetriesLater(t *testing.T) {
 	fresh := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
 	if _, err := fresh.Token(ctx, e.sv, true); err != nil {
 		t.Fatalf("refresh from the stored token: %v", err)
+	}
+}
+
+// Close makes a last attempt to store tokens a failed write left in memory.
+func TestCloseFlushesPendingTokens(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	f := &flakyStore{Store: e.st}
+	m := flakyManager(e, f)
+	ctx := context.Background()
+	f.always.Store(true)
+	if _, err := m.Token(ctx, e.sv, true); err != nil {
+		t.Fatal(err)
+	}
+	f.always.Store(false)
+	m.Close()
+	fresh := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
+	if _, err := fresh.Token(ctx, e.sv, true); err != nil {
+		t.Fatalf("refresh from the tokens stored at Close: %v", err)
+	}
+}
+
+// A failed delete leaves the session and the index as they were.
+func TestDisconnectFailureKeepsState(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	f := &flakyStore{Store: e.st}
+	m := flakyManager(e, f)
+	ctx := context.Background()
+	if _, err := m.Token(ctx, e.sv, false); err != nil {
+		t.Fatal(err)
+	}
+	m.setIndex(e.sv.ID, e.sv.URL)
+	f.deleteFails.Store(true)
+	if err := m.Disconnect(ctx, e.sv.ID); err == nil {
+		t.Fatal("no error")
+	}
+	m.mu.Lock()
+	_, cached := m.cached[e.sv.ID]
+	m.mu.Unlock()
+	if !cached || !m.HasCredentials(e.sv.ID, e.sv.URL) {
+		t.Fatal("state dropped although nothing was deleted")
+	}
+	f.deleteFails.Store(false)
+	if err := m.Disconnect(ctx, e.sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.HasCredentials(e.sv.ID, e.sv.URL) {
+		t.Fatal("still indexed after a successful disconnect")
 	}
 }

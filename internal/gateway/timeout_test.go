@@ -168,6 +168,8 @@ func TestProgressResetsTheTimeoutWithoutAClientToken(t *testing.T) {
 func TestSilentCallTimesOut(t *testing.T) {
 	e, pc := workEnv(t, false)
 	e.setToolTimeout("a", 1)
+	hb, _ := e.pool.Health(e.svIDs["a"])
+	time.Sleep(20 * time.Millisecond)
 	start := time.Now()
 	res, err := callWork(t, pc, false, map[string]any{"hang": true}, nil)
 	if err != nil {
@@ -179,9 +181,10 @@ func TestSilentCallTimesOut(t *testing.T) {
 	if d := time.Since(start); d < 900*time.Millisecond || d > 3*time.Second {
 		t.Fatalf("timed out after %s", d)
 	}
-	// Not retried, and the server is still fine.
-	if h, _ := e.pool.Health(e.svIDs["a"]); h.State != "ok" {
-		t.Fatalf("health after a timeout: %+v", h)
+	// Not retried, and the server is still fine. Giving up on a silent call
+	// is no success either: last_success is untouched.
+	if h, _ := e.pool.Health(e.svIDs["a"]); h.State != "ok" || !h.LastSuccess.Equal(hb.LastSuccess) {
+		t.Fatalf("health after a timeout: %+v (before %+v)", h, hb)
 	}
 	res, err = callWork(t, pc, false, map[string]any{"steps": 1, "gap_ms": 10}, nil)
 	if err != nil || text(res) != "done" {

@@ -81,4 +81,8 @@ var (
 	// ErrCallFailed wraps a call that failed in transport: the server did
 	// not answer it. The call may still have run upstream.
 	ErrCallFailed = errors.New("upstream: call failed")
+	// ErrCallTimeout is the cancellation cause of a call the gateway gave
+	// up on because the server stayed silent for its tool timeout. Such a
+	// call is neither a success nor a transport failure.
+	ErrCallTimeout = errors.New("upstream: call timed out")
 )
