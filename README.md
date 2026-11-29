@@ -20,6 +20,8 @@ export CENTRALMCP_ADMIN_PASSWORD=change-me
 docker compose -f compose.example.yml up --build
 ```
 
+Upstream servers that listen only on the host's loopback need host networking: see the commented `network_mode: host` variant in `compose.example.yml` and "Deployment" in [docs/design.md](docs/design.md). With host networking, bind `CENTRALMCP_ADDR` to `127.0.0.1:8080`.
+
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CENTRALMCP_ADDR` | `:8080` | Listen address |

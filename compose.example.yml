@@ -13,5 +13,14 @@ services:
       - centralmcp-data:/data
     mem_limit: 64m   # raise this and GOMEMLIMIT when enabling Tailscale
 
+    # Host networking: use it when upstream MCP servers listen on the host's
+    # loopback (for example http://127.0.0.1:8765/mcp). With
+    # network_mode: host, the "ports:" section above is ignored, so remove it
+    # and set the listen address here; keep it on loopback and reach the
+    # gateway through the built-in Tailscale listener or a local proxy.
+    # network_mode: host
+    # environment:
+    #   CENTRALMCP_ADDR: 127.0.0.1:8080
+
 volumes:
   centralmcp-data:

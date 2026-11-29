@@ -208,3 +208,20 @@ Distroless static image, `/data` volume, health check through the binary.
 Inbound access is expected over a private network (e.g. a VPN). OAuth
 providers need to reach `<CENTRALMCP_PUBLIC_URL>/oauth/callback`; when the
 gateway is private, expose only that path through a tunnel or reverse proxy.
+
+Host networking (`network_mode: host`) lets the gateway reach upstream
+servers that listen only on the host's loopback (for example
+`http://127.0.0.1:8765/mcp` with auth mode `none`). Consequences:
+
+- Compose `ports:` mappings are ignored; the gateway listens where
+  `CENTRALMCP_ADDR` says, directly on the host. Bind it to loopback
+  (`127.0.0.1:8080`); `:8080` would expose the admin UI and the keyed
+  endpoints on every host interface.
+- Reach it through the built-in Tailscale listener, which is independent of
+  `CENTRALMCP_ADDR`, or through a proxy on the same host. A same-host proxy
+  that forwards to `127.0.0.1:8080` with a non-local `Host` header is
+  refused by the MCP SDK's DNS rebinding protection (403); the Tailscale
+  listener is not affected because its requests do not arrive on loopback.
+- Upstream URLs on loopback are connected to as given; there is no
+  address filter on upstream connections (only on OAuth discovery and token
+  requests).
