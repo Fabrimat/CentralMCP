@@ -248,13 +248,23 @@ func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *sessio
 			"status", de.Response.StatusCode, "fields", de.fields, "detail", de.detail)
 	}
 	st := s.creds.Status
-	n := 1
+	n := 1 // consecutive failures after this one
 	if f.soft && st.LastErrorCode == f.code && st.ConsecutiveFailures > 0 {
 		n = st.ConsecutiveFailures + 1
 	}
 	now := time.Now()
 	st.LastRefreshAt, st.LastRefreshResult = now, sanitizeText(upstream.RedactURLs(oauthErrorText(err)), 200)
-	st.LastErrorCode, st.ConsecutiveFailures = f.code, n
+	transient := !f.soft && !f.immediate
+	switch {
+	case !transient:
+		st.LastErrorCode, st.ConsecutiveFailures = f.code, n
+	case st.ConsecutiveFailures == 0:
+		// A transient failure never touches the count or breaks a streak
+		// of strikes: with none running it is only recorded as the code.
+		st.LastErrorCode = f.code
+	default:
+		n = st.ConsecutiveFailures
+	}
 	c := *s.creds
 	c.Status = st
 	s.creds = &c

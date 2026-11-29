@@ -116,24 +116,47 @@ func TestBlankRefreshRejectionParksAfterThreeFailures(t *testing.T) {
 	}
 }
 
-// Transient failures in between do not count as strikes.
-func TestTransientFailuresDoNotAddStrikes(t *testing.T) {
+// A transient failure (503) never touches the count or breaks a streak of
+// strikes: 401, 503, 401, 503, 401 is three strikes.
+func TestTransientFailuresDoNotTouchTheStrikes(t *testing.T) {
 	e := newEnv(t, true)
 	e.connect()
 	ctx := context.Background()
-	for i := 0; i < 4; i++ {
+	soft := func() error {
 		e.as.blankRefresh401.Store(true)
+		defer e.as.blankRefresh401.Store(false)
 		_, err := e.mgr.Token(ctx, e.sv, true)
-		e.as.blankRefresh401.Store(false)
-		if errors.Is(err, upstream.ErrNeedsAuth) {
-			t.Fatalf("round %d parked", i)
-		}
+		return err
+	}
+	transient := func() {
 		e.as.failRefresh.Store(1)
-		if _, err := e.mgr.Token(ctx, e.sv, true); errors.Is(err, upstream.ErrNeedsAuth) {
-			t.Fatalf("round %d parked after a 503", i)
+		if _, err := e.mgr.Token(ctx, e.sv, true); err == nil || errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("503: %v", err)
 		}
 	}
-	if st := e.status(); st.ConsecutiveFailures != 1 {
+	for i := 1; i <= 2; i++ {
+		if err := soft(); err == nil || errors.Is(err, upstream.ErrNeedsAuth) {
+			t.Fatalf("strike %d: %v", i, err)
+		}
+		transient()
+		if st := e.status(); st.ConsecutiveFailures != i || st.LastErrorCode != "http_401" {
+			t.Fatalf("after a 503 in strike %d: %+v", i, st)
+		}
+	}
+	if err := soft(); !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatalf("third strike: %v", err)
+	}
+}
+
+// With no streak running, a transient failure is only recorded.
+func TestTransientFailureIsOnlyRecorded(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	e.as.failRefresh.Store(1)
+	if _, err := e.mgr.Token(context.Background(), e.sv, true); err == nil {
+		t.Fatal("no error")
+	}
+	if st := e.status(); st.ConsecutiveFailures != 0 || st.LastErrorCode != "http_503" || st.LastRefreshResult == "ok" {
 		t.Fatalf("status %+v", st)
 	}
 }

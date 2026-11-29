@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -213,5 +214,47 @@ func TestToolTimeoutEditAppliesToRegisteredTools(t *testing.T) {
 	res, err := callWork(t, pc, false, map[string]any{"hang": true}, nil)
 	if err != nil || !res.IsError || !strings.Contains(text(res), "did not answer within 1 s") {
 		t.Fatalf("%v %+v", err, res)
+	}
+}
+
+// Progress notifications that race with the result must neither panic (a
+// send on a closed queue would kill the process from an SDK goroutine) nor
+// leak goroutines.
+func TestProgressRacingTheResultIsSafe(t *testing.T) {
+	e, pc := workEnv(t, false)
+	e.setToolTimeout("a", 5)
+	call := func(i int) {
+		res, err := callWork(t, pc, false, map[string]any{"steps": 6, "gap_ms": 0}, "tok")
+		if err != nil || res.IsError {
+			t.Errorf("call %d: %v %+v", i, err, res)
+		}
+	}
+	batch := func() {
+		var wg sync.WaitGroup
+		for w := 0; w < 8; w++ {
+			wg.Go(func() {
+				for i := 0; i < 40; i++ {
+					call(i)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	settle := func(limit int) int {
+		deadline := time.Now().Add(3 * time.Second)
+		n := runtime.NumGoroutine()
+		for n > limit && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+			n = runtime.NumGoroutine()
+		}
+		return n
+	}
+	// The first batch opens the connections concurrency needs; a leak per
+	// call would show as growth over the second.
+	batch()
+	mid := settle(0)
+	batch()
+	if after := settle(mid + 3); after > mid+3 {
+		t.Fatalf("goroutines: %d after the first batch, %d after the second", mid, after)
 	}
 }

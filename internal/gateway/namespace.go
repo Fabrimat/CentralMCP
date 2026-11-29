@@ -567,17 +567,37 @@ func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest,
 	// Notifications are sent to the client in order from a goroutine of
 	// their own, so a slow client cannot stall the upstream connection.
 	// Progress is lossy by nature: when the queue is full one is dropped.
+	// The queue channel is never closed (the SDK may still call onProgress
+	// from its own goroutine after the call returned); the relay stops on
+	// done instead, after sending what is queued, and later notifications
+	// are dropped.
 	var queue chan *mcp.ProgressNotificationParams
 	var relayed sync.WaitGroup
+	done := make(chan struct{})
 	if relay {
 		queue = make(chan *mcp.ProgressNotificationParams, 32)
+		send := func(p *mcp.ProgressNotificationParams) {
+			out := *p
+			out.ProgressToken = clientToken
+			out.Meta = nil
+			if err := req.Session.NotifyProgress(ctx, &out); err != nil {
+				ns.g.log.Debug("could not relay a progress notification", "err", err)
+			}
+		}
 		relayed.Go(func() {
-			for p := range queue {
-				out := *p
-				out.ProgressToken = clientToken
-				out.Meta = nil
-				if err := req.Session.NotifyProgress(ctx, &out); err != nil {
-					ns.g.log.Debug("could not relay a progress notification", "err", err)
+			for {
+				select {
+				case p := <-queue:
+					send(p)
+				case <-done:
+					for {
+						select {
+						case p := <-queue:
+							send(p)
+						default:
+							return
+						}
+					}
 				}
 			}
 		})
@@ -586,20 +606,24 @@ func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest,
 		if timer != nil {
 			timer.Reset(timeout)
 		}
-		if queue != nil {
-			select {
-			case queue <- p:
-			default:
-			}
+		if queue == nil {
+			return
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+		select {
+		case queue <- p:
+		default:
 		}
 	}
 	res, err = ns.g.pool.CallToolProgress(cctx, serverID, params, onProgress)
-	if queue != nil {
-		// Notifications for a call must not follow its result: send what
-		// is queued, then answer.
-		close(queue)
-		relayed.Wait()
-	}
+	// Notifications for a call must not follow its result: send what is
+	// queued, then answer.
+	close(done)
+	relayed.Wait()
 	if err == nil {
 		return res, nil, nil
 	}
