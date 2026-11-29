@@ -85,6 +85,7 @@ func newEnv(t *testing.T) *env {
 	gw := New(st, pool, Options{Logger: quiet(), ListTimeout: 2 * time.Second, TouchInterval: 50 * time.Millisecond})
 	mux := http.NewServeMux()
 	mux.Handle("/n/{slug}/mcp", gw)
+	mux.Handle("/mcp", gw)
 	srv := httptest.NewServer(mux)
 	e := &env{t: t, st: st, pool: pool, gw: gw, srv: srv,
 		nsIDs: map[string]int64{}, keys: map[string]string{}, svIDs: map[string]int64{}}
@@ -163,12 +164,21 @@ type client struct {
 }
 
 func (e *env) connect(slug, key, protocol string) (*client, error) {
+	return e.connectURL(e.url(slug), key, protocol)
+}
+
+// connectKey connects to the single endpoint, /mcp.
+func (e *env) connectKey(key, protocol string) (*client, error) {
+	return e.connectURL(e.srv.URL+"/mcp", key, protocol)
+}
+
+func (e *env) connectURL(endpoint, key, protocol string) (*client, error) {
 	c := &client{}
 	mc := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, &mcp.ClientOptions{
 		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { c.changes.Add(1) },
 	})
 	tr := &mcp.StreamableClientTransport{
-		Endpoint:   e.url(slug),
+		Endpoint:   endpoint,
 		HTTPClient: &http.Client{Transport: headerTransport{key: key, base: http.DefaultTransport}},
 		MaxRetries: -1,
 	}

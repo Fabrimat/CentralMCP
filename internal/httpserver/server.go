@@ -28,7 +28,7 @@ type Deps struct {
 	DB Pinger
 	// Upstreams is optional.
 	Upstreams UpstreamSummary
-	// Gateway serves /n/{slug}/mcp. Optional; it reads the {slug} path
+	// Gateway serves /mcp and /n/{slug}/mcp. Optional; on the alias it reads the {slug} path
 	// value.
 	Gateway http.Handler
 	// Admin serves /admin/. Optional.
@@ -67,6 +67,7 @@ func New(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz(d))
 	if d.Gateway != nil {
+		mux.Handle("/mcp", d.Gateway)
 		mux.Handle("/n/{slug}/mcp", d.Gateway)
 	}
 	if d.OAuthCallback != nil {
