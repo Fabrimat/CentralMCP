@@ -1014,3 +1014,34 @@ func TestOAuthCardShowsTokenHealth(t *testing.T) {
 		t.Error("card shows the old wording or unescaped provider text")
 	}
 }
+
+func TestNamespaceDescriptionForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	_, body := e.get("/admin/namespaces/new")
+	if !strings.Contains(body, `name="description"`) || !strings.Contains(body, "first 512") {
+		t.Fatalf("new form lacks the description field or its guidance: %s", body)
+	}
+	e.post("/admin/namespaces", url.Values{"slug": {"dd"}, "name": {"DD"}, "description": {"Line one.\r\nLine two."}})
+	ns, err := e.store().GetNamespaceBySlug(ctx, "dd")
+	if err != nil || ns.Description != "Line one.\nLine two." {
+		t.Fatalf("stored %+v, %v", ns, err)
+	}
+	path := "/admin/namespaces/" + itoa(ns.ID)
+	_, body = e.get(path)
+	if !strings.Contains(body, "Line one.") {
+		t.Fatal("edit form does not show the description")
+	}
+	e.post(path, url.Values{"slug": {"dd"}, "name": {"DD"}, "description": {"New."}})
+	if ns, _ = e.store().GetNamespaceBySlug(ctx, "dd"); ns.Description != "New." {
+		t.Fatalf("after edit %q", ns.Description)
+	}
+	resp, body := e.post(path, url.Values{"slug": {"dd"}, "name": {"DD"}, "description": {strings.Repeat("x", store.MaxDescriptionChars+1)}})
+	if resp.StatusCode < 400 || !strings.Contains(body, "4096") {
+		t.Fatalf("too long: %d %s", resp.StatusCode, body)
+	}
+	if ns, _ = e.store().GetNamespaceBySlug(ctx, "dd"); ns.Description != "New." {
+		t.Fatal("an over-long description was stored")
+	}
+}

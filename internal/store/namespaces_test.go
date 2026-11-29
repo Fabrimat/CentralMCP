@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -241,4 +242,32 @@ func TestNamespaceLazyTools(t *testing.T) {
 			t.Fatalf("%s: lazy = %v", ns.Slug, ns.LazyTools)
 		}
 	}
+}
+
+func TestNamespaceDescription(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	ns := &Namespace{Slug: "d", Name: "D", Description: "Use me for notes."}
+	if err := s.CreateNamespace(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetNamespaceBySlug(ctx, "d")
+	if got.Description != "Use me for notes." {
+		t.Fatalf("got %q", got.Description)
+	}
+	got.Description = "Changed."
+	if err := s.UpdateNamespace(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.GetNamespace(ctx, got.ID); got.Description != "Changed." {
+		t.Fatalf("after update %q", got.Description)
+	}
+	// The limit counts characters, not bytes.
+	got.Description = strings.Repeat("é", MaxDescriptionChars)
+	if err := s.UpdateNamespace(ctx, got); err != nil {
+		t.Fatalf("exactly the limit: %v", err)
+	}
+	got.Description += "é"
+	isErr(t, s.UpdateNamespace(ctx, got), ErrInvalid)
+	isErr(t, s.CreateNamespace(ctx, &Namespace{Slug: "e", Name: "E", Description: strings.Repeat("x", MaxDescriptionChars+1)}), ErrInvalid)
 }

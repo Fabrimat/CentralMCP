@@ -54,6 +54,8 @@ type Server struct {
 type Namespace struct {
 	UUID string `json:"uuid"`
 	Name string `json:"name"`
+	// Description is null for namespaces without one.
+	Description *string `json:"description"`
 }
 
 // Mapping is a row of namespace_server_mappings.
@@ -336,6 +338,14 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 		}
 		s := unique(base, takenSlugs, false)
 		ns := &store.Namespace{Slug: s, Name: n.Name, KeepUnavailableTools: true}
+		if n.Description != nil {
+			ns.Description = strings.TrimSpace(*n.Description)
+			if r := []rune(ns.Description); len(r) > store.MaxDescriptionChars {
+				// An over-long description must not abort the import.
+				ns.Description = string(r[:store.MaxDescriptionChars])
+				rep.add("namespace %q: description cut to %d characters", n.Name, store.MaxDescriptionChars)
+			}
+		}
 		ids := members[n.UUID]
 		if !dryRun {
 			if err := st.CreateNamespace(ctx, ns); err != nil {

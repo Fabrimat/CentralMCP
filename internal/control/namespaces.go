@@ -18,6 +18,10 @@ type NamespaceInput struct {
 	Keep *bool
 	// Lazy is the lazy tools mode flag.
 	Lazy *bool
+	// Description is served as the MCP instructions of the namespace.
+	// Clients that show only the start of it see the first
+	// store.DescriptionHeadChars characters.
+	Description *string
 	// Servers replaces the member list when non-nil (an empty list removes
 	// every member).
 	Servers *[]int64
@@ -53,6 +57,9 @@ func applyNamespace(ns *store.Namespace, in NamespaceInput) {
 	}
 	if in.Lazy != nil {
 		ns.LazyTools = *in.Lazy
+	}
+	if in.Description != nil {
+		ns.Description = strings.TrimSpace(strings.ReplaceAll(*in.Description, "\r\n", "\n"))
 	}
 }
 

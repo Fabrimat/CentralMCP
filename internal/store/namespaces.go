@@ -3,7 +3,15 @@ package store
 import (
 	"context"
 	"regexp"
+	"unicode/utf8"
 )
+
+// MaxDescriptionChars is the longest namespace description, in characters.
+const MaxDescriptionChars = 4096
+
+// DescriptionHeadChars is how much of the description some clients show:
+// the first part should be self-contained.
+const DescriptionHeadChars = 512
 
 // Namespace groups servers behind one MCP endpoint.
 type Namespace struct {
@@ -15,13 +23,15 @@ type Namespace struct {
 	KeepUnavailableTools bool
 	// LazyTools exposes search_tools and call_tool instead of every tool.
 	LazyTools bool
+	// Description is served as the MCP instructions of the namespace.
+	Description string
 }
 
-const namespaceColumns = "id, slug, name, keep_unavailable_tools, lazy_tools"
+const namespaceColumns = "id, slug, name, keep_unavailable_tools, lazy_tools, description"
 
 func (ns *Namespace) scan(row interface{ Scan(...any) error }) error {
 	var keep, lazy int
-	if err := row.Scan(&ns.ID, &ns.Slug, &ns.Name, &keep, &lazy); err != nil {
+	if err := row.Scan(&ns.ID, &ns.Slug, &ns.Name, &keep, &lazy, &ns.Description); err != nil {
 		return err
 	}
 	ns.KeepUnavailableTools = keep != 0
@@ -45,6 +55,9 @@ func (ns *Namespace) validate() error {
 	if ns.Name == "" {
 		return invalid("namespace name is required")
 	}
+	if n := utf8.RuneCountInString(ns.Description); n > MaxDescriptionChars {
+		return invalid("namespace description is %d characters, at most %d are allowed", n, MaxDescriptionChars)
+	}
 	return nil
 }
 
@@ -54,8 +67,8 @@ func (s *Store) CreateNamespace(ctx context.Context, ns *Namespace) error {
 		return err
 	}
 	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO namespaces (slug, name, keep_unavailable_tools, lazy_tools) VALUES (?, ?, ?, ?)",
-		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), boolInt(ns.LazyTools))
+		"INSERT INTO namespaces (slug, name, keep_unavailable_tools, lazy_tools, description) VALUES (?, ?, ?, ?, ?)",
+		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), boolInt(ns.LazyTools), ns.Description)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -69,8 +82,8 @@ func (s *Store) UpdateNamespace(ctx context.Context, ns *Namespace) error {
 		return err
 	}
 	return affected(s.db.ExecContext(ctx,
-		"UPDATE namespaces SET slug = ?, name = ?, keep_unavailable_tools = ?, lazy_tools = ? WHERE id = ?",
-		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), boolInt(ns.LazyTools), ns.ID))
+		"UPDATE namespaces SET slug = ?, name = ?, keep_unavailable_tools = ?, lazy_tools = ?, description = ? WHERE id = ?",
+		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), boolInt(ns.LazyTools), ns.Description, ns.ID))
 }
 
 // DeleteNamespace removes a namespace together with its server mappings and

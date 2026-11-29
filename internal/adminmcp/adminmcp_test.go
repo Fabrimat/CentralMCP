@@ -671,3 +671,29 @@ func TestOAuthStatusInServerTools(t *testing.T) {
 		t.Fatalf("oauth = %+v", got.Server.OAuth)
 	}
 }
+
+func TestNamespaceDescriptionThroughMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var nso namespaceOut
+	ok(t, cs, "create_namespace", map[string]any{"slug": "dd", "name": "DD", "description": "  What it is for.  "}, &nso)
+	if nso.Namespace.Description != "What it is for." {
+		t.Fatalf("created = %+v", nso.Namespace)
+	}
+	ok(t, cs, "update_namespace", map[string]any{"slug": "dd", "name": "Renamed"}, &nso)
+	if nso.Namespace.Description != "What it is for." {
+		t.Fatalf("a partial update lost the description: %+v", nso.Namespace)
+	}
+	ok(t, cs, "update_namespace", map[string]any{"slug": "dd", "description": "Changed."}, &nso)
+	if nso.Namespace.Description != "Changed." {
+		t.Fatalf("updated = %+v", nso.Namespace)
+	}
+	if msg := fails(t, cs, "update_namespace", map[string]any{"slug": "dd", "description": strings.Repeat("x", store.MaxDescriptionChars+1)}); !strings.Contains(msg, "4096") {
+		t.Fatalf("limit message = %q", msg)
+	}
+	var list namespacesOut
+	ok(t, cs, "list_namespaces", nil, &list)
+	if len(list.Namespaces) != 1 || list.Namespaces[0].Description != "Changed." {
+		t.Fatalf("list = %+v", list)
+	}
+}

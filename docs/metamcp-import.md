@@ -19,7 +19,7 @@ select json_build_object(
       'uuid', s.uuid, 'name', s.name, 'type', s.type, 'url', s.url,
       'bearer_token', s.bearer_token, 'headers', s.headers)), '[]') from mcp_servers s),
   'namespaces', (select coalesce(json_agg(json_build_object(
-      'uuid', n.uuid, 'name', n.name)), '[]') from namespaces n),
+      'uuid', n.uuid, 'name', n.name, 'description', n.description)), '[]') from namespaces n),
   'namespace_server_mappings', (select coalesce(json_agg(json_build_object(
       'namespace_uuid', m.namespace_uuid, 'mcp_server_uuid', m.mcp_server_uuid,
       'status', m.status)), '[]') from namespace_server_mappings m),
@@ -30,6 +30,12 @@ select json_build_object(
 
 MetaMCP's server list format (`{"mcpServers": {"name": {"type": ..., "url": ...}}}`)
 is accepted too; it carries servers only, no namespaces.
+
+A namespace's `description` becomes its description in CentralMCP, which is served
+to clients as the MCP instructions. A missing or null description stays empty; one
+longer than 4096 characters is cut to that length and the report says so. An export
+made with an older version of the query, without the `description` column, still
+imports.
 
 ## 2. Import
 

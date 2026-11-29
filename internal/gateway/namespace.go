@@ -49,6 +49,9 @@ type namespace struct {
 	members []member
 	keep    bool // keep listing the tools of unavailable members
 	lazy    bool // expose search_tools and call_tool instead of every tool
+	// instructions is the namespace description, served as the MCP
+	// instructions to sessions that initialize from now on.
+	instructions string
 
 	// table is the namespace's current tool table, "<server>__<tool>" to
 	// entry, kept in lazy mode only (see lazy.go).
@@ -63,7 +66,7 @@ type namespace struct {
 	owners map[string]int64
 }
 
-func (g *Gateway) newNamespace(id int64) *namespace {
+func (g *Gateway) newNamespace(id int64, instructions string) *namespace {
 	ctx, cancel := context.WithCancel(context.Background())
 	ns := &namespace{
 		g:      g,
@@ -74,9 +77,12 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 		done:   make(chan struct{}),
 		items:  map[string]registered{},
 		owners: map[string]int64{},
+
+		instructions: instructions,
 	}
 	ns.server = mcp.NewServer(&mcp.Implementation{Name: "centralmcp", Version: g.opts.Version},
 		&mcp.ServerOptions{
+			Instructions: instructions,
 			// Advertised explicitly: the tool set starts empty and fills
 			// as upstream sessions come up, and clients only subscribe to
 			// list changes when the capability is present.
@@ -86,7 +92,7 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 				Resources: &mcp.ResourceCapabilities{ListChanged: true},
 			},
 		})
-	ns.server.AddReceivingMiddleware(ns.warmBeforeList)
+	ns.server.AddReceivingMiddleware(ns.warmBeforeList, ns.currentInstructions)
 	ns.handler = mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return ns.server },
 		&mcp.StreamableHTTPOptions{SessionTimeout: g.opts.SessionTimeout},
@@ -99,6 +105,42 @@ func (ns *namespace) setConfig(slug string, members []member, keep, lazy bool) {
 	ns.cfgMu.Lock()
 	ns.slug, ns.members, ns.keep, ns.lazy = slug, members, keep, lazy
 	ns.cfgMu.Unlock()
+}
+
+// setInstructions changes the instructions for sessions that initialize
+// from now on. The SDK reads ServerOptions.Instructions when the server is
+// built and offers no way to change it, so currentInstructions replaces the
+// text in each initialize answer instead of rebuilding the server (which
+// would orphan its open sessions and their tool list updates). Open
+// sessions keep the text they were given.
+func (ns *namespace) setInstructions(text string) {
+	ns.cfgMu.Lock()
+	ns.instructions = text
+	ns.cfgMu.Unlock()
+}
+
+func (ns *namespace) getInstructions() string {
+	ns.cfgMu.Lock()
+	defer ns.cfgMu.Unlock()
+	return ns.instructions
+}
+
+// currentInstructions puts the namespace's current description into the
+// initialize and discover answers.
+func (ns *namespace) currentInstructions(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if err != nil {
+			return res, err
+		}
+		switch r := res.(type) {
+		case *mcp.InitializeResult:
+			r.Instructions = ns.getInstructions()
+		case *mcp.DiscoverResult:
+			r.Instructions = ns.getInstructions()
+		}
+		return res, nil
+	}
 }
 
 func (ns *namespace) config() (slug string, members []member, keep, lazy bool) {
