@@ -230,7 +230,7 @@ func TestEmbeddedSchemaHasEveryTable(t *testing.T) {
 	s := newTestStore(t)
 	for _, table := range []string{
 		"servers", "oauth_credentials", "oauth_pending",
-		"namespaces", "namespace_servers", "api_keys", "server_catalogs", "schema_migrations",
+		"namespaces", "namespace_servers", "namespace_identities", "api_keys", "server_catalogs", "schema_migrations",
 	} {
 		var n int
 		if err := s.db.QueryRow(
