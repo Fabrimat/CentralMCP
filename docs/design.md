@@ -94,6 +94,7 @@ Rules:
 - Health per server: `ok`, `degraded` (last call failed, retrying), `down`, `needs_auth`, `disabled`, with last error and last success time. Kept in memory, shown in the admin UI and in `/healthz` summary.
 - Tool lists are cached per server, refreshed on connect, on `notifications/tools/list_changed`, and by a slow periodic refresh. A namespace `tools/list` is the union of its healthy servers' cached lists; unavailable servers are skipped and logged, not fatal.
 - Tool names are exposed as `<server>__<tool>` (compatible with existing clients). `tools/call` splits on the first `__`.
+  Server names are therefore restricted to letters, digits and single `-` or `_` (no `__`), at most 64 characters.
 - OAuth tokens are refreshed shortly before expiry with one in-flight refresh per server (a mutex is enough in a single process). A refresh rejected by the provider moves the server to `needs_auth`.
 
 ## Memory budget
