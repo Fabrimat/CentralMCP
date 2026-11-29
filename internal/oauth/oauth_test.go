@@ -339,7 +339,7 @@ func newEnv(t *testing.T, dcr bool) *env {
 // does: index loaded before the first Sync.
 func (e *env) newRuntime() (*Manager, *upstream.Pool) {
 	mgr := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
-	pool := upstream.New(upstream.Options{Logger: quiet(), Tokens: mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
+	pool := upstream.New(upstream.Options{Logger: quiet(), LazyConnect: true, Tokens: mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
 	mgr.SetOnChange(pool.Restart)
 	servers, err := e.st.ListServers(context.Background())
 	if err != nil {

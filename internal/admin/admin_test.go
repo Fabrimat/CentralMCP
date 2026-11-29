@@ -58,7 +58,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := upstream.New(upstream.Options{Logger: quiet(), MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
+	pool := upstream.New(upstream.Options{Logger: quiet(), LazyConnect: true, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
 	gw := gateway.New(st, pool, gateway.Options{Logger: quiet()})
 	if err := gw.Reload(context.Background()); err != nil {
 		t.Fatal(err)

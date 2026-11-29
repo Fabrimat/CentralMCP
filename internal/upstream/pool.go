@@ -38,6 +38,10 @@ type Options struct {
 	// DownAfter is how many consecutive failed reconnects turn a degraded
 	// server into down. Default 3.
 	DownAfter int
+	// LazyConnect opens sessions only on first use. By default every enabled
+	// server is connected as soon as it is added or changed, so an outage of
+	// a server nobody used yet is noticed too.
+	LazyConnect bool
 	// Version is reported to upstream servers as the client version.
 	Version string
 	// Tokens supplies OAuth access tokens for oauth servers. Without it,
@@ -69,6 +73,11 @@ type Pool struct {
 	tokens TokenProvider
 
 	onChange atomic.Pointer[func(int64)]
+	onTools  atomic.Pointer[func(int64, string, []*mcp.Tool)]
+
+	events *eventLog
+	subMu  sync.Mutex
+	subs   []chan<- Event
 
 	mu     sync.Mutex
 	ups    map[int64]*upstream
@@ -108,6 +117,7 @@ func New(opts Options) *Pool {
 		impl:   &mcp.Implementation{Name: "centralmcp", Version: opts.Version},
 		tokens: opts.Tokens,
 		ups:    map[int64]*upstream{},
+		events: newEventLog(eventLogSize),
 	}
 }
 
@@ -127,6 +137,19 @@ func (p *Pool) changed(serverID int64) {
 // the pool, such as the gateway, subscribe to changes.
 func (p *Pool) SetOnChange(f func(serverID int64)) {
 	p.onChange.Store(&f)
+}
+
+// SetOnTools registers f, called with a server's ID, URL and tool list
+// whenever the list was loaded or changed. It runs on the server's
+// supervisor, so it must not block.
+func (p *Pool) SetOnTools(f func(serverID int64, url string, tools []*mcp.Tool)) {
+	p.onTools.Store(&f)
+}
+
+func (p *Pool) toolsLoaded(u *upstream, tools []*mcp.Tool) {
+	if f := p.onTools.Load(); f != nil {
+		(*f)(u.cfg.ID, u.cfg.URL, append([]*mcp.Tool(nil), tools...))
+	}
 }
 
 // CachedCatalog returns the cached prompts, resources and templates of a
@@ -214,21 +237,32 @@ func (p *Pool) Sync(servers []*store.Server) {
 		p.mu.Unlock()
 		return
 	}
-	var stale []*upstream
+	var stale, fresh []*upstream
+	var removed []*upstream
 	seen := make(map[int64]bool, len(servers))
 	for _, sv := range servers {
 		seen[sv.ID] = true
-		if old, ok := p.ups[sv.ID]; ok {
-			if sameConfig(old.cfg, sv) {
+		var old *upstream
+		if o, ok := p.ups[sv.ID]; ok {
+			if sameConfig(o.cfg, sv) {
 				continue
 			}
+			old = o
 			stale = append(stale, old)
 		}
-		p.ups[sv.ID] = newUpstream(p, cloneServer(sv))
+		u := newUpstream(p, cloneServer(sv))
+		p.ups[sv.ID] = u
+		fresh = append(fresh, u)
+		from, msg := State(""), "added"
+		if old != nil {
+			from, msg = old.health().State, "configuration changed"
+		}
+		p.emit(Event{ServerID: u.cfg.ID, Name: u.cfg.Name, Kind: EventState, From: from, To: u.state, Message: msg})
 	}
 	for id, u := range p.ups {
 		if !seen[id] {
 			stale = append(stale, u)
+			removed = append(removed, u)
 			delete(p.ups, id)
 		}
 	}
@@ -237,6 +271,26 @@ func (p *Pool) Sync(servers []*store.Server) {
 	for _, u := range stale {
 		u.stop()
 		p.changed(u.cfg.ID)
+	}
+	for _, u := range removed {
+		p.emit(Event{ServerID: u.cfg.ID, Name: u.cfg.Name, Kind: EventState, From: u.health().State, To: StateDisabled, Message: "removed"})
+	}
+	for _, u := range fresh {
+		p.preconnect(u)
+	}
+}
+
+// preconnect starts connecting u now, unless sessions are lazy or u cannot
+// connect (disabled, or an oauth server waiting for an authorization).
+func (p *Pool) preconnect(u *upstream) {
+	if p.opts.LazyConnect {
+		return
+	}
+	u.mu.Lock()
+	idle := u.state == StateIdle
+	u.mu.Unlock()
+	if idle {
+		u.start.Do(func() { go u.run() })
 	}
 }
 
@@ -249,10 +303,14 @@ func (p *Pool) Restart(serverID int64) {
 		p.mu.Unlock()
 		return
 	}
-	p.ups[serverID] = newUpstream(p, old.cfg)
+	fresh := newUpstream(p, old.cfg)
+	p.ups[serverID] = fresh
+	from := old.health().State
+	p.emit(Event{ServerID: serverID, Name: fresh.cfg.Name, Kind: EventState, From: from, To: fresh.state, Message: "restarted"})
 	p.mu.Unlock()
 	old.stop()
 	p.changed(serverID)
+	p.preconnect(fresh)
 }
 
 // Close stops every session and waits for the supervisors to exit.

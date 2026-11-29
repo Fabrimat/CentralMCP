@@ -40,6 +40,7 @@ type upstream struct {
 	mu          sync.Mutex
 	state       State
 	since       time.Time
+	downSince   time.Time
 	lastErr     string
 	lastErrAt   time.Time
 	lastSuccess time.Time
@@ -71,6 +72,9 @@ func newUpstream(p *Pool, cfg *store.Server) *upstream {
 	default:
 		u.state = StateIdle
 	}
+	if u.state == StateNeedsAuth {
+		u.downSince = u.since
+	}
 	return u
 }
 
@@ -92,6 +96,7 @@ func (u *upstream) health() Health {
 		LastErrorAt: u.lastErrAt,
 		LastSuccess: u.lastSuccess,
 		Since:       u.since,
+		DownSince:   u.downSince,
 		Tools:       len(u.tools),
 	}
 }
@@ -399,6 +404,7 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 	u.attempt = make(chan struct{})
 	u.mu.Unlock()
 	u.pool.log.Info("upstream connected", "server", u.cfg.Name, "tools", len(tools))
+	u.pool.toolsLoaded(u, tools)
 	u.pool.changed(u.cfg.ID)
 	return cs, closeSession, nil
 }
@@ -488,6 +494,7 @@ func (u *upstream) serve(cs *mcp.ClientSession) error {
 		u.mu.Unlock()
 		if changed {
 			u.pool.log.Info("upstream tools changed", "server", u.cfg.Name, "tools", len(tools))
+			u.pool.toolsLoaded(u, tools)
 			u.pool.changed(u.cfg.ID)
 		}
 	}
@@ -565,13 +572,31 @@ func (u *upstream) setLost(reason error, delay time.Duration) {
 func (u *upstream) recordErrorLocked(err error) {
 	u.lastErr = redactURLs(err.Error())
 	u.lastErrAt = time.Now()
+	u.pool.emit(Event{Time: u.lastErrAt, ServerID: u.cfg.ID, Name: u.cfg.Name, Kind: EventError, Message: u.lastErr})
 }
 
 func (u *upstream) setStateLocked(s State) {
-	if u.state != s {
-		u.state = s
-		u.since = time.Now()
+	if u.state == s {
+		return
 	}
+	from := u.state
+	u.state = s
+	u.since = time.Now()
+	switch s {
+	case StateDegraded, StateDown, StateNeedsAuth:
+		// The outage starts when a working (or never tried) server first
+		// goes bad, and lasts through every further bad state.
+		if u.downSince.IsZero() {
+			u.downSince = u.since
+		}
+	default:
+		u.downSince = time.Time{}
+	}
+	msg := ""
+	if s == StateDegraded || s == StateDown || s == StateNeedsAuth {
+		msg = u.lastErr
+	}
+	u.pool.emit(Event{Time: u.since, ServerID: u.cfg.ID, Name: u.cfg.Name, Kind: EventState, From: from, To: s, Message: msg})
 }
 
 // backoff returns the delay before attempt number failures+1: exponential

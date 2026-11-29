@@ -77,9 +77,10 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	pool := upstream.New(upstream.Options{
-		Logger:     quiet(),
-		MinBackoff: 20 * time.Millisecond,
-		MaxBackoff: 50 * time.Millisecond,
+		Logger:      quiet(),
+		LazyConnect: true,
+		MinBackoff:  20 * time.Millisecond,
+		MaxBackoff:  50 * time.Millisecond,
 	})
 	gw := New(st, pool, Options{Logger: quiet(), ListTimeout: 2 * time.Second, TouchInterval: 50 * time.Millisecond})
 	mux := http.NewServeMux()

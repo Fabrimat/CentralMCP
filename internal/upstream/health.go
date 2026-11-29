@@ -10,8 +10,9 @@ type State string
 
 // Health states. See docs/design.md, "Runtime behaviour".
 const (
-	// StateIdle: enabled, but no session was opened yet. Sessions are opened
-	// lazily on first use, so an unused server stays idle.
+	// StateIdle: enabled, but no connection was attempted yet. It is the
+	// state before the first attempt, and with lazy connecting (Options.
+	// LazyConnect) an unused server stays idle.
 	StateIdle State = "idle"
 	// StateOK: a session is open and the last call or refresh succeeded.
 	StateOK State = "ok"
@@ -43,6 +44,10 @@ type Health struct {
 	LastSuccess time.Time
 	// Since is when State last changed.
 	Since time.Time
+	// DownSince is when the current outage began: set when a server leaves
+	// ok or idle for degraded, down or needs_auth, kept through further bad
+	// states and cleared when it is ok again. Zero while there is no outage.
+	DownSince time.Time
 	// Tools is the number of cached tools.
 	Tools int
 }
