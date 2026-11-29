@@ -542,6 +542,12 @@ func terminal(err error) bool {
 	switch re.ErrorCode {
 	case "invalid_grant", "invalid_client", "unauthorized_client":
 		return true
+	case "":
+		// No usable error body (blank or not JSON): judge by the status.
+		// 400 and 401 mean the grant or the client was refused; anything
+		// else (429, 5xx) is worth retrying.
+		return re.Response != nil &&
+			(re.Response.StatusCode == http.StatusBadRequest || re.Response.StatusCode == http.StatusUnauthorized)
 	}
 	return false
 }

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/oauth2"
 
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
@@ -40,16 +41,17 @@ type fakeAS struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	dcr           bool
-	resource      string // expected resource parameter
-	firstTTL      int    // expires_in of the first access token of a grant
-	ttl           int    // expires_in of later tokens
-	rejectRefresh atomic.Bool
-	failRefresh   atomic.Int32 // answer 503 to this many refreshes
-	refreshDelay  time.Duration
-	lastScope     atomic.Value
-	refreshCalls  atomic.Int32
-	registrations atomic.Int32
+	dcr             bool
+	resource        string // expected resource parameter
+	firstTTL        int    // expires_in of the first access token of a grant
+	ttl             int    // expires_in of later tokens
+	rejectRefresh   atomic.Bool
+	blankRefresh401 atomic.Bool  // answer refreshes with an empty 401
+	failRefresh     atomic.Int32 // answer 503 to this many refreshes
+	refreshDelay    time.Duration
+	lastScope       atomic.Value
+	refreshCalls    atomic.Int32
+	registrations   atomic.Int32
 
 	mu      sync.Mutex
 	clients map[string]fakeClient
@@ -201,6 +203,10 @@ func (a *fakeAS) token(w http.ResponseWriter, r *http.Request) {
 		a.issue(w, client, a.firstTTL)
 	case "refresh_token":
 		a.refreshCalls.Add(1)
+		if a.blankRefresh401.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		time.Sleep(a.refreshDelay)
 		if a.failRefresh.Load() > 0 {
 			a.failRefresh.Add(-1)
@@ -769,5 +775,29 @@ func TestRefreshSurvivesCallerCancel(t *testing.T) {
 	fresh := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
 	if _, err := fresh.Token(context.Background(), e.sv, true); err != nil {
 		t.Fatalf("stored token after a cancelled refresh: %v", err)
+	}
+}
+
+func TestTerminalByStatusWithoutErrorBody(t *testing.T) {
+	for status, want := range map[int]bool{400: true, 401: true, 403: false, 429: false, 500: false, 503: false} {
+		err := &oauth2.RetrieveError{Response: &http.Response{StatusCode: status, Status: http.StatusText(status)}}
+		if got := terminal(err); got != want {
+			t.Errorf("status %d without error code: terminal = %v, want %v", status, got, want)
+		}
+	}
+	if !terminal(&oauth2.RetrieveError{ErrorCode: "invalid_grant", Response: &http.Response{StatusCode: 500}}) {
+		t.Error("invalid_grant not terminal")
+	}
+}
+
+// A provider answering a refresh with a blank 401 (no JSON) parks the
+// server instead of retrying forever.
+func TestBlankRefreshRejectionParks(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	e.as.blankRefresh401.Store(true)
+	_, err := e.mgr.Token(context.Background(), e.sv, true)
+	if !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatalf("err = %v, want ErrNeedsAuth", err)
 	}
 }
