@@ -47,7 +47,13 @@ Upstream servers that listen only on the host's loopback need host networking: s
 2. Add your remote MCP servers, choosing an auth mode for each.
 3. Create a namespace, tick the servers it should expose, and create an API key (shown once).
 4. Point an MCP client at `<CENTRALMCP_PUBLIC_URL>/mcp` with the header `Authorization: Bearer <key>`. The key selects the namespace, so every client uses the same URL. Tools appear as `<server>__<tool>`. `<CENTRALMCP_PUBLIC_URL>/n/<slug>/mcp` works as an alias; it also requires a key of that namespace.
-5. Optional: tick "Lazy tools" on a namespace to expose only `search_tools` and `call_tool` instead of every tool. A model finds a tool with `search_tools` (by name, description or server name) and runs it with `call_tool`.
+5. Optional: give a namespace a description (up to 4096 characters). Clients receive it as the MCP server instructions when a session starts, so say what the namespace is for; some clients show only the first 512 characters, so make those self-contained. Sessions that are already open keep the text they got.
+6. Optional: tick "Lazy tools" on a namespace to expose only `search_tools` and `call_tool` instead of every tool. A model finds a tool with `search_tools` (by name, description or server name) and runs it with `call_tool`.
+7. Optional: set a "Tool call timeout" (seconds, default 0 for none) on a server. A call that gets neither an answer nor a progress notification for that long fails with `upstream server <name> did not answer within <N> s` and is not retried; every progress notification starts the time again and, when the client sent a progress token, is passed on to it.
+
+## OAuth servers
+
+The server page shows the health of the tokens of an OAuth server: when the access token expires (or "expiry unknown" when the provider gave no expiry), the last refresh and its result, the last error code, the granted scope and a warning when the provider issued no refresh token ("No refresh token was issued: reconnect when the access token expires"; some providers issue one only with the `offline_access` scope or the authorize parameter `prompt=consent`). The same is in the admin MCP (`list_servers`, `get_server`, `check_server`). The gateway refreshes connected servers in the background at about 80% of the access token lifetime, so grants that expire when unused stay alive. A rejected grant (`invalid_grant` and similar) needs a reconnect at once; an answer without a usable error code (blank, or JSON without `error`) needs one after three consecutive failures. Refreshed tokens are never lost: if the database cannot be written they are kept in memory and written at the next use. See `docs/design.md`.
 
 ## Tailscale
 
