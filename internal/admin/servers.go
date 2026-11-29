@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Fabrimat/CentralMCP/internal/control"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
@@ -130,7 +130,7 @@ func viewOf(sv *store.Server) serverView {
 		OAuthClientID:    sv.OAuthClientID,
 		OAuthScopes:      sv.OAuthScopes,
 		LoopbackRedirect: sv.OAuthRedirectURI,
-		AuthorizeParams:  formatParams(sv.OAuthAuthorizeParams),
+		AuthorizeParams:  control.FormatParams(sv.OAuthAuthorizeParams),
 		HasBearer:        sv.StaticBearer != "",
 		HasClientSecret:  sv.OAuthClientSecret != "",
 	}
@@ -205,19 +205,11 @@ func (a *Admin) oauthConnect(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
 	p := page{Title: sv.Name, Nav: "servers"}
 	v := a.viewWithHealth(sv)
-	if sv.AuthMode != store.AuthOAuth {
-		p.Error = "Could not start the authorization: " + oauth.ErrNotOAuth.Error()
-		p.Data = v
-		a.render(w, r, http.StatusOK, "server_form", p)
-		return
-	}
-	res, err := a.opts.OAuth.Start(ctx, sv.ID)
+	res, err := a.svc().OAuthStart(r.Context(), sv.ID)
 	if err != nil {
-		p.Error = "Could not start the authorization: " + upstream.RedactURLs(err.Error())
+		p.Error = "Could not start the authorization: " + formMessage(err)
 	} else {
 		v.OAuthURL, v.ManualCompletion = res.AuthURL, res.ManualCompletion
 		p.Notice = "Authorization started. Open the provider link below within 10 minutes."
@@ -238,25 +230,14 @@ func (a *Admin) oauthComplete(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	var err error
-	if sv.AuthMode != store.AuthOAuth {
-		err = oauth.ErrNotOAuth
-	} else {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
-		err = a.opts.OAuth.CompleteManual(ctx, sv.ID, r.PostFormValue("redirect_url"))
-	}
+	err := a.svc().OAuthCompleteManual(r.Context(), sv.ID, r.PostFormValue("redirect_url"))
 	if err == nil {
 		http.Redirect(w, r, fmt.Sprintf("/admin/servers/%d?connected=1", sv.ID), http.StatusSeeOther)
 		return
 	}
-	var ce *oauth.CallbackError
 	msg := "Could not complete the authorization."
-	switch {
-	case errors.As(err, &ce), errors.Is(err, oauth.ErrInvalidState), errors.Is(err, oauth.ErrNotOAuth):
-		msg += " " + upstream.RedactURLs(err.Error())
-	default:
-		a.log.Error("completing an oauth authorization", "server", sv.Name, "err", upstream.RedactURLs(err.Error()))
+	if control.Is(err, control.KindInvalid) {
+		msg += " " + formMessage(err)
 	}
 	v := a.viewWithHealth(sv)
 	v.ManualCompletion = sv.OAuthRedirectURI != ""
@@ -272,7 +253,7 @@ func (a *Admin) oauthDisconnect(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err := a.opts.OAuth.Disconnect(r.Context(), sv.ID); err != nil {
+	if err := a.svc().OAuthDisconnect(r.Context(), sv.ID); err != nil {
 		a.fail(w, r, err)
 		return
 	}
@@ -280,50 +261,60 @@ func (a *Admin) oauthDisconnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) createServer(w http.ResponseWriter, r *http.Request) {
-	sv, formErr := applyServerForm(&store.Server{}, r)
+	in, formErr := serverInputFromForm(r)
+	var sv *store.Server
 	if formErr == nil {
-		formErr = a.store.CreateServer(r.Context(), sv)
+		sv, formErr = a.svc().CreateServer(r.Context(), in)
+	} else {
+		sv, _ = control.ApplyServer(&store.Server{}, in)
 	}
-	if formErr != nil {
+	if formErr != nil && !control.Is(formErr, control.KindReload) {
 		v := failedView(sv, &store.Server{})
 		v.New = true
 		a.render(w, r, formStatus(formErr), "server_form",
 			page{Title: "New server", Nav: "servers", Data: v, Error: formMessage(formErr) + secretsNote(r)})
 		return
 	}
-	if msg := a.reload(r.Context()); msg != "" {
-		a.render(w, r, http.StatusOK, "server_form", page{Title: sv.Name, Nav: "servers", Data: a.viewWithHealth(sv), Error: msg})
+	if formErr != nil {
+		a.render(w, r, http.StatusOK, "server_form", page{Title: sv.Name, Nav: "servers", Data: a.viewWithHealth(sv), Error: formMessage(formErr)})
 		return
 	}
 	http.Redirect(w, r, fmt.Sprintf("/admin/servers/%d?saved=1", sv.ID), http.StatusSeeOther)
 }
 
 func (a *Admin) updateServer(w http.ResponseWriter, r *http.Request) {
-	existing, ok := a.serverFromPath(w, r)
-	if !ok {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
 		return
 	}
-	// Start from the stored row: secret fields left blank keep their value.
-	sv, formErr := applyServerForm(existing, r)
+	// The service starts from the stored row: secret fields left blank keep
+	// their value.
+	in, formErr := serverInputFromForm(r)
+	var sv, existing *store.Server
 	if formErr == nil {
-		formErr = a.store.UpdateServer(r.Context(), sv)
+		sv, existing, formErr = a.svc().UpdateServer(r.Context(), id, in)
+	} else {
+		existing, err = a.store.GetServer(r.Context(), id)
+		if err == nil {
+			sv, _ = control.ApplyServer(existing, in)
+		}
 	}
-	if formErr != nil {
+	if existing == nil {
+		if control.Is(formErr, control.KindNotFound) || errors.Is(err, store.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		a.fail(w, r, errors.Join(formErr, err))
+		return
+	}
+	if formErr != nil && !control.Is(formErr, control.KindReload) {
 		a.render(w, r, formStatus(formErr), "server_form",
 			page{Title: existing.Name, Nav: "servers", Data: failedView(sv, existing), Error: formMessage(formErr) + secretsNote(r)})
 		return
 	}
-	// OAuth tokens belong to one URL and one client: drop them when either
-	// changes, or when the server stops using OAuth.
-	if a.opts.OAuth != nil && existing.AuthMode == store.AuthOAuth &&
-		(sv.AuthMode != store.AuthOAuth || sv.URL != existing.URL ||
-			sv.OAuthClientID != existing.OAuthClientID || sv.OAuthClientSecret != existing.OAuthClientSecret) {
-		if err := a.opts.OAuth.Disconnect(r.Context(), sv.ID); err != nil {
-			a.log.Error("removing oauth credentials after an edit", "server", sv.Name, "err", err)
-		}
-	}
-	if msg := a.reload(r.Context()); msg != "" {
-		a.render(w, r, http.StatusOK, "server_form", page{Title: sv.Name, Nav: "servers", Data: a.viewWithHealth(sv), Error: msg})
+	if formErr != nil {
+		a.render(w, r, http.StatusOK, "server_form", page{Title: sv.Name, Nav: "servers", Data: a.viewWithHealth(sv), Error: formMessage(formErr)})
 		return
 	}
 	http.Redirect(w, r, fmt.Sprintf("/admin/servers/%d?saved=1", sv.ID), http.StatusSeeOther)
@@ -334,15 +325,11 @@ func (a *Admin) deleteServer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth {
-		// Also clears the in-memory copy of its tokens.
-		_ = a.opts.OAuth.Disconnect(r.Context(), sv.ID)
-	}
-	if err := a.store.DeleteServer(r.Context(), sv.ID); err != nil {
+	// A failed reload is logged by the service; the delete itself is done.
+	if err := a.svc().DeleteServer(r.Context(), sv.ID); err != nil && !control.Is(err, control.KindReload) {
 		a.fail(w, r, err)
 		return
 	}
-	a.reload(r.Context())
 	http.Redirect(w, r, "/admin/servers?deleted=1", http.StatusSeeOther)
 }
 
@@ -353,12 +340,10 @@ func (a *Admin) checkServer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	tools, err := a.upstreams.Tools(ctx, sv.ID)
+	tools, err := a.svc().CheckServer(r.Context(), sv.ID)
 	p := page{Title: sv.Name, Nav: "servers"}
 	if err != nil {
-		p.Error = "Check failed: " + upstream.RedactURLs(err.Error())
+		p.Error = "Check failed: " + formMessage(err)
 	} else {
 		names := make([]string, 0, len(tools))
 		for _, t := range tools {
@@ -389,156 +374,57 @@ func (a *Admin) serverFromPath(w http.ResponseWriter, r *http.Request) (*store.S
 	return sv, true
 }
 
-// formError is a problem with the submitted form, shown to the admin.
-type formError string
-
-func (e formError) Error() string { return string(e) }
-
 func formStatus(err error) int {
-	if errors.Is(err, store.ErrConflict) {
+	if control.Is(err, control.KindConflict) {
 		return http.StatusConflict
 	}
 	return http.StatusBadRequest
 }
 
+// formMessage is the text shown for an error of the control layer.
 func formMessage(err error) string {
-	var fe formError
-	switch {
-	case errors.As(err, &fe):
-		return string(fe)
-	case errors.Is(err, store.ErrConflict):
-		return "That name is already taken."
-	case errors.Is(err, store.ErrInvalid):
-		return strings.TrimPrefix(err.Error(), store.ErrInvalid.Error()+": ")
-	default:
-		return "Could not save: " + err.Error()
+	var ce *control.Error
+	if errors.As(err, &ce) {
+		return ce.Msg
 	}
+	return "Could not save: " + err.Error()
 }
 
-var headerNameRE = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
-
-// Headers the transport sets itself; overriding them would break MCP.
-var reservedHeaders = map[string]bool{
-	"host": true, "content-length": true, "content-type": true, "accept": true,
-	"connection": true, "transfer-encoding": true, "mcp-session-id": true,
-	"mcp-protocol-version": true, "last-event-id": true,
-}
-
-var paramNameRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
-
-// parseParams reads extra authorize parameters, one Name=value per line.
-func parseParams(text string) (map[string]string, error) {
-	out := map[string]string{}
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		name, value, ok := strings.Cut(line, "=")
-		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
-		if !ok || !paramNameRE.MatchString(name) {
-			return nil, formError("Each authorize parameter must be on its own line as Name=value.")
-		}
-		if store.ReservedAuthorizeParams[name] {
-			return nil, formError(fmt.Sprintf("The %s parameter is set by the gateway and cannot be overridden.", name))
-		}
-		if _, dup := out[name]; dup {
-			return nil, formError(fmt.Sprintf("The %s parameter is listed twice.", name))
-		}
-		out[name] = value
+// serverInputFromForm reads the server form. Every plain field is taken
+// from the form; secret fields left blank keep their stored value and their
+// "clear" boxes empty them. On a malformed line the input read so far is
+// returned with the error.
+func serverInputFromForm(r *http.Request) (control.ServerInput, error) {
+	field := func(name string) *string { v := r.PostFormValue(name); return &v }
+	transport := store.Transport(r.PostFormValue("transport"))
+	mode := store.AuthMode(r.PostFormValue("auth_mode"))
+	enabled := r.PostFormValue("enabled") == "on"
+	in := control.ServerInput{
+		Name:              field("name"),
+		URL:               field("url"),
+		Transport:         &transport,
+		AuthMode:          &mode,
+		Enabled:           &enabled,
+		OAuthClientID:     field("oauth_client_id"),
+		OAuthScopes:       field("oauth_scopes"),
+		OAuthRedirectURI:  field("oauth_redirect_uri"),
+		StaticBearer:      r.PostFormValue("static_bearer"),
+		ClearBearer:       r.PostFormValue("clear_bearer") == "on",
+		ClearHeaders:      r.PostFormValue("clear_headers") == "on",
+		OAuthClientSecret: r.PostFormValue("oauth_client_secret"),
+		ClearClientSecret: r.PostFormValue("clear_client_secret") == "on",
 	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	return out, nil
-}
-
-func formatParams(p map[string]string) string {
-	names := make([]string, 0, len(p))
-	for n := range p {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	lines := make([]string, 0, len(names))
-	for _, n := range names {
-		lines = append(lines, n+"="+p[n])
-	}
-	return strings.Join(lines, "\n")
-}
-
-func parseHeaders(text string) (map[string]string, error) {
-	out := map[string]string{}
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		name, value, ok := strings.Cut(line, ":")
-		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
-		if !ok || !headerNameRE.MatchString(name) {
-			return nil, formError("Each header must be on its own line as Name: value.")
-		}
-		if reservedHeaders[strings.ToLower(name)] {
-			return nil, formError(fmt.Sprintf("The %s header is set by the gateway and cannot be overridden.", name))
-		}
-		out[name] = value
-	}
-	return out, nil
-}
-
-// applyServerForm returns a copy of base updated from the form. Secret
-// fields left blank keep base's value; their "clear" boxes empty them.
-// Secrets of an auth mode the server no longer uses are dropped, so none
-// are kept around unused.
-func applyServerForm(base *store.Server, r *http.Request) (*store.Server, error) {
-	sv := *base
-	sv.Name = strings.TrimSpace(r.PostFormValue("name"))
-	sv.URL = strings.TrimSpace(r.PostFormValue("url"))
-	sv.Transport = store.Transport(r.PostFormValue("transport"))
-	sv.AuthMode = store.AuthMode(r.PostFormValue("auth_mode"))
-	sv.Enabled = r.PostFormValue("enabled") == "on"
-	sv.OAuthClientID = strings.TrimSpace(r.PostFormValue("oauth_client_id"))
-	sv.OAuthScopes = strings.TrimSpace(r.PostFormValue("oauth_scopes"))
-	sv.OAuthRedirectURI = strings.TrimSpace(r.PostFormValue("oauth_redirect_uri"))
-	params, err := parseParams(r.PostFormValue("oauth_authorize_params"))
+	params, err := control.ParseParamLines(r.PostFormValue("oauth_authorize_params"))
 	if err != nil {
-		return &sv, err
+		return in, err
 	}
-	sv.OAuthAuthorizeParams = params
-
-	switch {
-	case r.PostFormValue("clear_bearer") == "on":
-		sv.StaticBearer = ""
-	case strings.TrimSpace(r.PostFormValue("static_bearer")) != "":
-		sv.StaticBearer = strings.TrimSpace(r.PostFormValue("static_bearer"))
-	}
-	switch {
-	case r.PostFormValue("clear_headers") == "on":
-		sv.StaticHeaders = nil
-	case strings.TrimSpace(r.PostFormValue("static_headers")) != "":
-		h, err := parseHeaders(r.PostFormValue("static_headers"))
-		if err != nil {
-			return &sv, err
+	in.OAuthAuthorizeParams = params
+	if !in.ClearHeaders && strings.TrimSpace(r.PostFormValue("static_headers")) != "" {
+		if in.StaticHeaders, err = control.ParseHeaderLines(r.PostFormValue("static_headers")); err != nil {
+			return in, err
 		}
-		sv.StaticHeaders = h
 	}
-	switch {
-	case r.PostFormValue("clear_client_secret") == "on":
-		sv.OAuthClientSecret = ""
-	case strings.TrimSpace(r.PostFormValue("oauth_client_secret")) != "":
-		sv.OAuthClientSecret = strings.TrimSpace(r.PostFormValue("oauth_client_secret"))
-	}
-
-	if sv.AuthMode != store.AuthStatic {
-		sv.StaticBearer, sv.StaticHeaders = "", nil
-	}
-	if sv.AuthMode != store.AuthOAuth {
-		sv.OAuthClientSecret = ""
-	}
-	if sv.AuthMode == store.AuthStatic && sv.StaticBearer == "" && len(sv.StaticHeaders) == 0 {
-		return &sv, formError("Static auth needs a bearer token or at least one header.")
-	}
-	return &sv, nil
+	return in, nil
 }
 
 func (a *Admin) fail(w http.ResponseWriter, r *http.Request, err error) {

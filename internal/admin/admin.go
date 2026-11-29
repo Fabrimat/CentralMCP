@@ -20,9 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
-	"github.com/Fabrimat/CentralMCP/internal/oauth"
+	"github.com/Fabrimat/CentralMCP/internal/control"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
@@ -35,45 +33,21 @@ var staticFS embed.FS
 
 // Store is the part of the store the admin uses.
 type Store interface {
-	CreateServer(ctx context.Context, sv *store.Server) error
-	UpdateServer(ctx context.Context, sv *store.Server) error
-	DeleteServer(ctx context.Context, id int64) error
-	GetServer(ctx context.Context, id int64) (*store.Server, error)
-	ListServers(ctx context.Context) ([]*store.Server, error)
+	control.Store
 
-	CreateNamespace(ctx context.Context, ns *store.Namespace) error
-	UpdateNamespace(ctx context.Context, ns *store.Namespace) error
-	DeleteNamespace(ctx context.Context, id int64) error
-	GetNamespace(ctx context.Context, id int64) (*store.Namespace, error)
-	ListNamespaces(ctx context.Context) ([]*store.Namespace, error)
-	SetNamespaceServers(ctx context.Context, namespaceID int64, serverIDs []int64) error
-	ListNamespaceServers(ctx context.Context, namespaceID int64) ([]*store.Server, error)
-
-	CreateAPIKey(ctx context.Context, namespaceID int64, name string) (*store.APIKey, string, error)
-	GetAPIKey(ctx context.Context, id int64) (*store.APIKey, error)
-	ListAPIKeys(ctx context.Context, namespaceID int64) ([]*store.APIKey, error)
-	DeleteAPIKey(ctx context.Context, id int64) error
+	CreateAdminKey(ctx context.Context, name string) (*store.AdminKey, string, error)
+	ListAdminKeys(ctx context.Context) ([]*store.AdminKey, error)
+	DeleteAdminKey(ctx context.Context, id int64) error
 }
 
-// Upstreams reports health and can check a server on demand.
-type Upstreams interface {
-	HealthAll() map[int64]upstream.Health
-	Events(limit int) []upstream.Event
-	Tools(ctx context.Context, serverID int64) ([]*mcp.Tool, error)
-}
+// Upstreams reports health, checks servers on demand and calls tools.
+type Upstreams = control.Upstreams
 
 // OAuth connects oauth servers. Optional.
-type OAuth interface {
-	Start(ctx context.Context, serverID int64) (*oauth.StartResult, error)
-	CompleteManual(ctx context.Context, serverID int64, pastedURL string) error
-	Disconnect(ctx context.Context, serverID int64) error
-	Status(ctx context.Context, sv *store.Server) oauth.Status
-}
+type OAuth = control.OAuth
 
 // Reloader applies the stored configuration to the running gateway.
-type Reloader interface {
-	Reload(ctx context.Context) error
-}
+type Reloader = control.Reloader
 
 // Options configures the admin UI.
 type Options struct {
@@ -242,14 +216,13 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// reload applies the configuration after a write. A failure is logged and
-// shown, but the write itself has succeeded.
-func (a *Admin) reload(ctx context.Context) string {
-	if err := a.reloader.Reload(ctx); err != nil {
-		a.log.Error("reload after admin change failed", "err", err)
-		return "Saved, but applying the change failed: " + err.Error()
+// svc returns the write layer over the admin's current collaborators.
+func (a *Admin) svc() *control.Service {
+	s := &control.Service{Store: a.store, Upstreams: a.upstreams, Reloader: a.reloader, Log: a.log}
+	if a.opts.OAuth != nil {
+		s.OAuth = a.opts.OAuth
 	}
-	return ""
+	return s
 }
 
 // page is the data every template gets.
