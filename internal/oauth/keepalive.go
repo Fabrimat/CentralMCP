@@ -130,7 +130,9 @@ func (m *Manager) Close() {
 }
 
 // flushPending stores the tokens of every session marked persist pending,
-// one attempt each, within a few seconds in all.
+// one attempt each. It is bounded but not instant: each write has its own
+// timeout (see persist), so with the store unreachable shutdown can take
+// that long per pending server.
 func (m *Manager) flushPending() {
 	m.mu.Lock()
 	ids := make([]int64, 0, len(m.pending))
