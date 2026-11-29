@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -51,6 +52,8 @@ type Pool struct {
 	log  *slog.Logger
 	base http.RoundTripper
 	impl *mcp.Implementation
+
+	onChange atomic.Pointer[func(int64)]
 
 	mu     sync.Mutex
 	ups    map[int64]*upstream
@@ -97,9 +100,32 @@ func (p *Pool) backoff(failures int) time.Duration {
 }
 
 func (p *Pool) changed(serverID int64) {
-	if p.opts.OnChange != nil {
+	if f := p.onChange.Load(); f != nil {
+		(*f)(serverID)
+	} else if p.opts.OnChange != nil {
 		p.opts.OnChange(serverID)
 	}
+}
+
+// SetOnChange replaces Options.OnChange. It lets a component created after
+// the pool, such as the gateway, subscribe to changes.
+func (p *Pool) SetOnChange(f func(serverID int64)) {
+	p.onChange.Store(&f)
+}
+
+// CachedTools returns the cached tools of a server whose session is open,
+// without connecting. ok is false when the server is not healthy.
+func (p *Pool) CachedTools(serverID int64) (tools []*mcp.Tool, ok bool) {
+	u, err := p.get(serverID)
+	if err != nil {
+		return nil, false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.session == nil || u.state != StateOK {
+		return nil, false
+	}
+	return append([]*mcp.Tool(nil), u.tools...), true
 }
 
 // Sync makes the pool match servers. Unchanged servers keep their session;

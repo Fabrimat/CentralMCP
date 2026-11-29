@@ -28,6 +28,9 @@ type Deps struct {
 	DB Pinger
 	// Upstreams is optional.
 	Upstreams UpstreamSummary
+	// Gateway serves /n/{slug}/mcp. Optional; it reads the {slug} path
+	// value.
+	Gateway http.Handler
 }
 
 // New returns the root handler. Later milestones mount the MCP namespace
@@ -35,6 +38,9 @@ type Deps struct {
 func New(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz(d))
+	if d.Gateway != nil {
+		mux.Handle("/n/{slug}/mcp", d.Gateway)
+	}
 	return mux
 }
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Fabrimat/CentralMCP/internal/config"
+	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
@@ -77,19 +78,20 @@ func run() error {
 	}()
 	slog.Info("database ready", "path", filepath.Join(cfg.DataDir, store.FileName))
 
-	servers, err := db.ListServers(ctx)
-	if err != nil {
+	// Deferred after the database close, so these run before it: the
+	// gateway first (it flushes API key use to the store), then the pool.
+	pool := upstream.New(upstream.Options{})
+	defer pool.Close()
+	gw := gateway.New(db, pool, gateway.Options{})
+	defer gw.Close()
+	if err := gw.Reload(ctx); err != nil {
 		return err
 	}
-	pool := upstream.New(upstream.Options{})
-	// Deferred after the database close, so it runs before it.
-	defer pool.Close()
-	pool.Sync(servers)
-	slog.Info("upstream servers loaded", "count", len(servers))
+	slog.Info("configuration loaded")
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           httpserver.New(httpserver.Deps{DB: db, Upstreams: pool}),
+		Handler:           httpserver.New(httpserver.Deps{DB: db, Upstreams: pool, Gateway: gw}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -106,6 +108,9 @@ func run() error {
 		}
 		return err
 	case <-ctx.Done():
+		// End the MCP sessions first: their event streams would otherwise
+		// keep Shutdown waiting until its timeout.
+		gw.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)

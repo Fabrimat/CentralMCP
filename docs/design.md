@@ -55,9 +55,9 @@ Single Go binary:
 | `internal/secrets` | AES-256-GCM sealing of secrets with `CENTRALMCP_SECRET_KEY` |
 | `internal/upstream` | client sessions to remote servers, auth injection, reconnect with backoff, health tracking, tool list cache |
 | `internal/oauth` | upstream OAuth: discovery, DCR, PKCE, callback, refresh (built on `go-sdk/auth` and `go-sdk/oauthex`) |
-| `internal/gateway` | per-namespace MCP server: aggregated `tools/list`, routed `tools/call`, list-changed notifications |
+| `internal/gateway` | per-namespace MCP server: aggregated `tools/list`, routed `tools/call`, list-changed notifications, API key check |
 | `internal/admin` | admin UI handlers, templates and static assets via `go:embed` |
-| `internal/httpserver` | route wiring, API key middleware |
+| `internal/httpserver` | route wiring, `/healthz` |
 
 MCP protocol: official SDK `github.com/modelcontextprotocol/go-sdk` (v1.8+):
 `mcp.StreamableHTTPHandler` for the inbound side, `mcp.StreamableClientTransport`
@@ -98,8 +98,12 @@ Rules:
 - Static credentials are sent only when `auth_mode` is `static`, and only to the server's own scheme and host, never to a redirect target on another origin.
 - Some MCP servers carry a secret in their URL. URLs in stored and logged error text are reduced to scheme and host; server URLs may not contain `user:password`.
 - Tool lists are cached per server, refreshed on connect, on `notifications/tools/list_changed`, and by a slow periodic refresh. A namespace `tools/list` is the union of its healthy servers' cached lists; unavailable servers are skipped and logged, not fatal.
-- Tool names are exposed as `<server>__<tool>` (compatible with existing clients). `tools/call` splits on the first `__`.
+- Tool names are exposed as `<server>__<tool>` (compatible with existing clients). `tools/call` is routed by the registered name; a name that is not registered is split on the first `__` to tell the client which member server is unavailable.
   Server names are therefore restricted to letters, digits and single `-` or `_` (no `__`), at most 64 characters.
+- Each namespace has its own `mcp.Server` and its own `StreamableHTTPHandler`, so a session ID from one namespace is unknown to every other. The namespace server's tools mirror the healthy members' cached lists, applied as diffs, so the SDK sends list-changed notifications only when something really changed, on every protocol version.
+- A `tools/list` first gives members without a session up to 3 s to connect; slower ones join later through list-changed. Upstream tools with a schema the SDK rejects are skipped and logged.
+- A call to an unreachable upstream returns a tool result with `isError` and a redacted reason; a JSON-RPC error from the upstream is passed through unchanged.
+- Namespace endpoints check the API key (`Authorization: Bearer`) before the slug and answer every failure with the same 401. `last_used_at` is written in the background, at most once a minute per key. Client sessions that send no request for 2 hours are closed; the client then starts a new one.
 - OAuth tokens are refreshed shortly before expiry with one in-flight refresh per server (a mutex is enough in a single process). A refresh rejected by the provider moves the server to `needs_auth`.
 
 ## Memory budget
