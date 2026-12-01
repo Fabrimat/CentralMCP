@@ -1,0 +1,71 @@
+{{define "content"}}
+{{$v := .Data}}
+<div class="heading">
+  <h1>{{$v.NS.Name}}</h1>
+  <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/delete" hx-confirm="Delete {{$v.NS.Name}}? Its endpoint and all its API keys stop working.">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <button type="submit" class="danger">Delete</button>
+  </form>
+</div>
+<p>Endpoint: <code>{{$v.Endpoint}}</code></p>
+
+{{if $v.NewKey}}
+<section class="card newkey">
+  <h2>New API key</h2>
+  <p>Copy it now: it is not stored and will not be shown again.</p>
+  <input class="key" value="{{$v.NewKey}}" readonly aria-label="New API key">
+  <p class="hint">Clients send it as <code>Authorization: Bearer &lt;key&gt;</code> to the endpoint above.</p>
+</section>
+{{end}}
+
+<form method="post" action="/admin/namespaces/{{$v.NS.ID}}" class="card form">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <label for="name">Name</label>
+  <input id="name" name="name" value="{{$v.NS.Name}}" required>
+  <label for="slug">Slug</label>
+  <input id="slug" name="slug" value="{{$v.NS.Slug}}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*">
+  <fieldset>
+    <legend>Servers</legend>
+    {{range $v.Servers}}
+    <label class="check"><input type="checkbox" name="server" value="{{.ID}}"{{if .Checked}} checked{{end}}>
+      {{.Name}} <span class="badge state-{{.State}}">{{stateText .State}}</span></label>
+    {{else}}
+    <p class="hint">No servers yet. <a href="/admin/servers/new">Add one</a> first.</p>
+    {{end}}
+  </fieldset>
+  <div class="buttons"><button type="submit">Save</button></div>
+</form>
+
+<section class="card">
+  <h2>API keys</h2>
+  {{if $v.Keys}}
+  <table class="list">
+    <thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+    <tbody>
+    {{range $v.Keys}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td><code>{{.Prefix}}...</code></td>
+        <td>{{ago .CreatedAt}}</td>
+        <td>{{ago .LastUsedAt}}</td>
+        <td>
+          <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/keys/{{.ID}}/delete" hx-confirm="Revoke {{.Name}}? Clients using it are refused from their next request.">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <button type="submit" class="danger small">Revoke</button>
+          </form>
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No keys yet. Clients need a key to use this namespace.</p>
+  {{end}}
+  <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/keys" class="inline">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="key_name">New key name</label>
+    <input id="key_name" name="key_name" required placeholder="laptop">
+    <button type="submit">Create key</button>
+  </form>
+</section>
+{{end}}

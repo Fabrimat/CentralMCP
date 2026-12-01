@@ -14,12 +14,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Fabrimat/CentralMCP/internal/admin"
 	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -80,18 +84,27 @@ func run() error {
 
 	// Deferred after the database close, so these run before it: the
 	// gateway first (it flushes API key use to the store), then the pool.
-	pool := upstream.New(upstream.Options{})
+	pool := upstream.New(upstream.Options{Version: version})
 	defer pool.Close()
-	gw := gateway.New(db, pool, gateway.Options{})
+	gw := gateway.New(db, pool, gateway.Options{Version: version})
 	defer gw.Close()
 	if err := gw.Reload(ctx); err != nil {
 		return err
 	}
 	slog.Info("configuration loaded")
 
+	adminUI, err := admin.New(db, pool, gw, admin.Options{
+		Password:  cfg.AdminPassword,
+		PublicURL: cfg.PublicURL.String(),
+		Version:   version,
+	})
+	if err != nil {
+		return err
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           httpserver.New(httpserver.Deps{DB: db, Upstreams: pool, Gateway: gw}),
+		Handler:           httpserver.New(httpserver.Deps{DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

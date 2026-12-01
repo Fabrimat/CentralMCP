@@ -106,11 +106,21 @@ Rules:
 - Namespace endpoints check the API key (`Authorization: Bearer`) before the slug and answer every failure with the same 401. `last_used_at` is written in the background, at most once a minute per key. Client sessions that send no request for 2 hours are closed; the client then starts a new one.
 - OAuth tokens are refreshed shortly before expiry with one in-flight refresh per server (a mutex is enough in a single process). A refresh rejected by the provider moves the server to `needs_auth`.
 
+## Admin UI
+
+- One admin, password from `CENTRALMCP_ADMIN_PASSWORD`. The session cookie is HMAC-signed with a key generated at start, so a restart (needed to change the password) signs the admin out and old cookies, including logged-out ones, stop working. Cookies are `HttpOnly`, `SameSite=Lax`, scoped to `/admin`, and `Secure` when the request came over HTTPS (directly or with `X-Forwarded-Proto: https`); this is decided per request because the admin is often reached over plain HTTP on a private network while the public URL is HTTPS.
+- Every non-GET request needs a CSRF token bound to the session, and passes Go's cross-origin check. Every route except the login page and static files needs a session; one wrapper applies both, so a route cannot be added without them.
+- Logins are limited to 10 attempts per minute per client address (a client over its limit only locks itself out until the minute ends), with 0.5 s added to each failure. Addresses that never signed in successfully also share a hard cap of 100 attempts per minute, which bounds guessing from many addresses; addresses that signed in successfully in the last 30 days (remembered in memory, at most 64) are exempt from that cap, so a flood from elsewhere cannot lock the admin out. Proxy headers are not trusted for the address, so behind a reverse proxy all clients share one address.
+- Strict CSP (`script-src 'self'`, no inline script or style); htmx runs with eval and injected styles disabled.
+- Stored secrets are never sent back to the browser: forms show whether a secret is set, a blank field keeps it, and a checkbox removes it. Changing `auth_mode` deletes the secrets of the mode left behind.
+- Every change to servers, namespaces or mappings ends with a gateway reload. API keys are checked against the store per request, so creating or revoking one needs no reload; an event stream already open with a revoked key stays open until it ends.
+- New servers stay `idle` until used; "Check now" on a server connects it on demand.
+
 ## Memory budget
 
 - No CGO, pure Go SQLite, `GOMEMLIMIT=40MiB` in the image.
 - No per-request buffering of whole upstream responses beyond what the SDK needs.
-- Admin UI is server rendered; htmx (~15 KB) is the only JS, embedded.
+- Admin UI is server rendered; htmx (about 16 KB gzipped) is the only JS, embedded.
 - Target is measured with ~15 upstream servers and a few hundred tools.
 
 ## Deployment

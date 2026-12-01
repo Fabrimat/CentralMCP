@@ -1,0 +1,622 @@
+package admin
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/Fabrimat/CentralMCP/internal/gateway"
+	"github.com/Fabrimat/CentralMCP/internal/httpserver"
+	"github.com/Fabrimat/CentralMCP/internal/store"
+	"github.com/Fabrimat/CentralMCP/internal/upstream"
+)
+
+func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+type countingReloader struct {
+	gw *gateway.Gateway
+	n  atomic.Int32
+}
+
+func (c *countingReloader) Reload(ctx context.Context) error {
+	c.n.Add(1)
+	return c.gw.Reload(ctx)
+}
+
+type env struct {
+	t        *testing.T
+	st       *store.Store
+	pool     *upstream.Pool
+	adm      *Admin
+	reloads  *countingReloader
+	srv      *httptest.Server
+	client   *http.Client // follows redirects, keeps cookies
+	noFollow *http.Client // same jar, does not follow redirects
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	st, err := store.Open(context.Background(), t.TempDir(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := upstream.New(upstream.Options{Logger: quiet(), MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
+	gw := gateway.New(st, pool, gateway.Options{Logger: quiet()})
+	if err := gw.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rl := &countingReloader{gw: gw}
+	adm, err := New(st, pool, rl, Options{Password: "correct horse", PublicURL: "https://mcp.example.test", Logger: quiet()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm.loginDelay = 0
+	srv := httptest.NewServer(httpserver.New(httpserver.Deps{DB: st, Upstreams: pool, Gateway: gw, Admin: adm}))
+	jar, _ := cookiejar.New(nil)
+	e := &env{t: t, st: st, pool: pool, adm: adm, reloads: rl, srv: srv,
+		client: &http.Client{Jar: jar},
+		noFollow: &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+	}
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+		gw.Close()
+		pool.Close()
+		st.Close()
+	})
+	return e
+}
+
+func (e *env) do(c *http.Client, method, path string, form url.Values, header map[string]string) (*http.Response, string) {
+	e.t.Helper()
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequest(method, e.srv.URL+path, body)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp, string(b)
+}
+
+func (e *env) get(path string) (*http.Response, string) { return e.do(e.client, "GET", path, nil, nil) }
+
+func (e *env) login() {
+	e.t.Helper()
+	resp, body := e.do(e.client, "POST", "/admin/login", url.Values{"password": {"correct horse"}}, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "<h1>Servers</h1>") {
+		e.t.Fatalf("login: %d %s", resp.StatusCode, body)
+	}
+}
+
+var csrfRE = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
+
+func (e *env) csrf() string {
+	e.t.Helper()
+	_, body := e.get("/admin/servers")
+	m := csrfRE.FindStringSubmatch(body)
+	if m == nil {
+		e.t.Fatal("no csrf token on the page")
+	}
+	return m[1]
+}
+
+// post submits a form with the CSRF token, following redirects.
+func (e *env) post(path string, form url.Values) (*http.Response, string) {
+	e.t.Helper()
+	if form == nil {
+		form = url.Values{}
+	}
+	form.Set("csrf", e.csrf())
+	return e.do(e.client, "POST", path, form, nil)
+}
+
+var allRoutes = []struct{ method, path string }{
+	{"GET", "/admin/"},
+	{"GET", "/admin/servers"},
+	{"GET", "/admin/servers/rows"},
+	{"GET", "/admin/servers/new"},
+	{"POST", "/admin/servers"},
+	{"GET", "/admin/servers/1"},
+	{"POST", "/admin/servers/1"},
+	{"POST", "/admin/servers/1/delete"},
+	{"POST", "/admin/servers/1/check"},
+	{"GET", "/admin/namespaces"},
+	{"GET", "/admin/namespaces/new"},
+	{"POST", "/admin/namespaces"},
+	{"GET", "/admin/namespaces/1"},
+	{"POST", "/admin/namespaces/1"},
+	{"POST", "/admin/namespaces/1/delete"},
+	{"POST", "/admin/namespaces/1/keys"},
+	{"POST", "/admin/namespaces/1/keys/1/delete"},
+	{"POST", "/admin/logout"},
+}
+
+func TestEveryRouteNeedsASession(t *testing.T) {
+	e := newEnv(t)
+	for _, rt := range allRoutes {
+		resp, _ := e.do(e.noFollow, rt.method, rt.path, url.Values{}, nil)
+		if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/admin/login" {
+			t.Errorf("%s %s: %d %q, want a redirect to login", rt.method, rt.path, resp.StatusCode, resp.Header.Get("Location"))
+		}
+		// htmx requests get a 401 and an HX-Redirect instead of a page to swap in.
+		resp, _ = e.do(e.noFollow, rt.method, rt.path, url.Values{}, map[string]string{"HX-Request": "true"})
+		if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("HX-Redirect") != "/admin/login" {
+			t.Errorf("%s %s (htmx): %d %q", rt.method, rt.path, resp.StatusCode, resp.Header.Get("HX-Redirect"))
+		}
+	}
+	// The login page and static files are public.
+	for _, p := range []string{"/admin/login", "/admin/static/style.css", "/admin/static/htmx.min.js"} {
+		if resp, _ := e.get(p); resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: %d", p, resp.StatusCode)
+		}
+	}
+}
+
+func TestEveryPostNeedsTheCSRFToken(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	for _, rt := range allRoutes {
+		if rt.method != "POST" {
+			continue
+		}
+		for name, token := range map[string]string{"missing": "", "wrong": "bm9wZQ"} {
+			form := url.Values{}
+			if token != "" {
+				form.Set("csrf", token)
+			}
+			resp, _ := e.do(e.noFollow, "POST", rt.path, form, nil)
+			if resp.StatusCode != http.StatusForbidden {
+				t.Errorf("POST %s with %s token: %d, want 403", rt.path, name, resp.StatusCode)
+			}
+		}
+	}
+	if n := e.reloads.n.Load(); n != 0 {
+		t.Fatalf("rejected posts caused %d reloads", n)
+	}
+}
+
+func TestCrossOriginPostIsRejected(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	form := url.Values{"csrf": {e.csrf()}, "slug": {"x"}, "name": {"X"}}
+	resp, _ := e.do(e.noFollow, "POST", "/admin/namespaces", form, map[string]string{"Origin": "http://evil.example"})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin POST: %d, want 403", resp.StatusCode)
+	}
+	if nss, _ := e.st.ListNamespaces(context.Background()); len(nss) != 0 {
+		t.Fatal("cross-origin POST created a namespace")
+	}
+}
+
+func TestLoginLogoutAndCookies(t *testing.T) {
+	e := newEnv(t)
+
+	resp, body := e.do(e.client, "POST", "/admin/login", url.Values{"password": {"wrong"}}, nil)
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(body, "Wrong password.") {
+		t.Fatalf("wrong password: %d", resp.StatusCode)
+	}
+
+	resp, _ = e.do(e.noFollow, "POST", "/admin/login", url.Values{"password": {"correct horse"}}, nil)
+	var session *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == cookieName {
+			session = c
+		}
+	}
+	if session == nil || !session.HttpOnly || session.Secure || session.SameSite != http.SameSiteLaxMode || session.Path != "/admin" {
+		t.Fatalf("session cookie = %+v", session)
+	}
+	// Behind an HTTPS proxy the cookie is Secure.
+	resp, _ = e.do(&http.Client{CheckRedirect: e.noFollow.CheckRedirect}, "POST", "/admin/login",
+		url.Values{"password": {"correct horse"}}, map[string]string{"X-Forwarded-Proto": "https"})
+	if c := resp.Cookies(); len(c) != 1 || !c[0].Secure {
+		t.Fatalf("cookie behind https proxy = %+v", c)
+	}
+
+	if resp, _ := e.get("/admin/servers"); resp.Request.URL.Path != "/admin/servers" {
+		t.Fatalf("logged in, but got %s", resp.Request.URL.Path)
+	}
+
+	// Logging out revokes the cookie, even if it is replayed.
+	e.post("/admin/logout", nil)
+	replay := func(adm http.Handler) int {
+		req := httptest.NewRequest("GET", "/admin/servers", nil)
+		req.AddCookie(session)
+		rec := httptest.NewRecorder()
+		adm.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := replay(e.adm); code != http.StatusSeeOther {
+		t.Fatalf("replayed cookie after logout: %d", code)
+	}
+
+	// A restart (new Admin, new signing key) invalidates old cookies.
+	fresh, _ := e.adm.sessions.issue()
+	restarted, err := New(e.st, e.pool, e.reloads, Options{Password: "correct horse", Logger: quiet()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/admin/servers", nil)
+	req.AddCookie(&http.Cookie{Name: cookieName, Value: fresh})
+	rec := httptest.NewRecorder()
+	restarted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("cookie from before a restart: %d", rec.Code)
+	}
+}
+
+func TestLoginThrottle(t *testing.T) {
+	e := newEnv(t)
+	for range 10 {
+		e.do(e.client, "POST", "/admin/login", url.Values{"password": {"guess"}}, nil)
+	}
+	resp, _ := e.do(e.client, "POST", "/admin/login", url.Values{"password": {"correct horse"}}, nil)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("after 10 failures: %d, want 429", resp.StatusCode)
+	}
+	// The lock is short: it ends with the window.
+	e.adm.throttle.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	e.login()
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	e := newEnv(t)
+	resp, _ := e.get("/admin/login")
+	for k, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          "no-store",
+		"X-Frame-Options":        "DENY",
+	} {
+		if got := resp.Header.Get(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe") {
+		t.Errorf("CSP = %q", csp)
+	}
+}
+
+const (
+	markerBearer = "MARKER-BEARER-1f2e3d"
+	markerHeader = "MARKER-HEADER-9a8b7c"
+	markerSecret = "MARKER-CLIENT-5d6e7f"
+)
+
+func noMarkers(t *testing.T, where, body string) {
+	t.Helper()
+	for _, m := range []string{markerBearer, markerHeader, markerSecret} {
+		if strings.Contains(body, m) {
+			t.Fatalf("%s shows a stored secret (%s)", where, m)
+		}
+	}
+}
+
+func TestServerLifecycle(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+
+	resp, body := e.post("/admin/servers", url.Values{
+		"name": {"github"}, "url": {"https://mcp.example.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"static"}, "enabled": {"on"},
+		"static_bearer": {markerBearer}, "static_headers": {"X-Key: " + markerHeader},
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Saved.") {
+		t.Fatalf("create: %d %s", resp.StatusCode, body)
+	}
+	if n := e.reloads.n.Load(); n != 1 {
+		t.Fatalf("create caused %d reloads, want 1", n)
+	}
+	noMarkers(t, "edit page", body)
+	if !strings.Contains(body, "<code>X-Key</code>") {
+		t.Fatal("stored header names not shown")
+	}
+	sv, err := e.store().GetServerByName(ctx, "github")
+	if err != nil || sv.StaticBearer != markerBearer || sv.StaticHeaders["X-Key"] != markerHeader {
+		t.Fatalf("stored = %+v, %v", sv, err)
+	}
+	for _, p := range []string{"/admin/servers", "/admin/servers/rows", "/admin/namespaces"} {
+		_, b := e.get(p)
+		noMarkers(t, p, b)
+	}
+
+	// Editing only the name keeps every secret.
+	path := "/admin/servers/" + itoa(sv.ID)
+	e.post(path, url.Values{"name": {"gh"}, "url": {sv.URL}, "transport": {"streamable_http"},
+		"auth_mode": {"static"}, "enabled": {"on"}})
+	sv, _ = e.store().GetServer(ctx, sv.ID)
+	if sv.Name != "gh" || sv.StaticBearer != markerBearer || sv.StaticHeaders["X-Key"] != markerHeader {
+		t.Fatalf("blank secret fields did not keep the stored values: %+v", sv)
+	}
+
+	// Clearing the bearer keeps the headers.
+	e.post(path, url.Values{"name": {"gh"}, "url": {sv.URL}, "transport": {"streamable_http"},
+		"auth_mode": {"static"}, "enabled": {"on"}, "clear_bearer": {"on"}})
+	sv, _ = e.store().GetServer(ctx, sv.ID)
+	if sv.StaticBearer != "" || sv.StaticHeaders["X-Key"] != markerHeader {
+		t.Fatalf("after clearing the bearer: %+v", sv)
+	}
+
+	// Switching to oauth drops the static secrets and keeps the new client secret.
+	_, body = e.post(path, url.Values{"name": {"gh"}, "url": {sv.URL}, "transport": {"sse"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}, "oauth_client_id": {"cid"}, "oauth_client_secret": {markerSecret}})
+	noMarkers(t, "edit page after oauth", body)
+	sv, _ = e.store().GetServer(ctx, sv.ID)
+	if sv.StaticBearer != "" || sv.StaticHeaders != nil || sv.OAuthClientSecret != markerSecret || sv.Transport != store.TransportSSE {
+		t.Fatalf("after switching to oauth: %+v", sv)
+	}
+	if !strings.Contains(body, "needs authorization") {
+		t.Fatal("oauth server health not shown")
+	}
+
+	// Form errors.
+	for name, tc := range map[string]struct {
+		form url.Values
+		code int
+		msg  string
+	}{
+		"bad name":        {url.Values{"name": {"a b"}, "url": {"https://x.test"}, "transport": {"sse"}, "auth_mode": {"none"}}, 400, "server name"},
+		"taken name":      {url.Values{"name": {"gh"}, "url": {"https://x.test"}, "transport": {"sse"}, "auth_mode": {"none"}}, 409, "already taken"},
+		"reserved header": {url.Values{"name": {"x"}, "url": {"https://x.test"}, "transport": {"sse"}, "auth_mode": {"static"}, "static_headers": {"Host: evil"}}, 400, "cannot be overridden"},
+		"empty static":    {url.Values{"name": {"x"}, "url": {"https://x.test"}, "transport": {"sse"}, "auth_mode": {"static"}}, 400, "needs a bearer token"},
+		"bad mode":        {url.Values{"name": {"x"}, "url": {"https://x.test"}, "transport": {"sse"}, "auth_mode": {"auto"}}, 400, "auth_mode"},
+	} {
+		resp, body := e.post("/admin/servers", tc.form)
+		if resp.StatusCode != tc.code || !strings.Contains(body, tc.msg) {
+			t.Errorf("%s: %d, missing %q", name, resp.StatusCode, tc.msg)
+		}
+	}
+
+	before := e.reloads.n.Load()
+	e.post(path+"/delete", nil)
+	if _, err := e.store().GetServer(ctx, sv.ID); err == nil {
+		t.Fatal("server not deleted")
+	}
+	if e.reloads.n.Load() != before+1 {
+		t.Fatal("delete did not reload once")
+	}
+	if resp, _ := e.get(path); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("deleted server page: %d", resp.StatusCode)
+	}
+}
+
+func TestCheckServer(t *testing.T) {
+	up := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "1"}, nil)
+	mcp.AddTool(up, &mcp.Tool{Name: "echo"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{}, nil, nil
+	})
+	upSrv := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return up }, nil))
+	t.Cleanup(func() { // registered before newEnv, so it runs after the pool closed
+		upSrv.CloseClientConnections()
+		upSrv.Close()
+	})
+
+	e := newEnv(t)
+	e.login()
+	e.post("/admin/servers", url.Values{"name": {"fake"}, "url": {upSrv.URL}, "transport": {"streamable_http"},
+		"auth_mode": {"none"}, "enabled": {"on"}})
+	sv, err := e.store().GetServerByName(context.Background(), "fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body := e.get("/admin/servers")
+	if !strings.Contains(body, "idle (not used yet)") {
+		t.Fatal("new server not shown as idle")
+	}
+	_, body = e.post("/admin/servers/"+itoa(sv.ID)+"/check", nil)
+	if !strings.Contains(body, "Connected. 1 tools: echo") {
+		t.Fatalf("check: %s", body)
+	}
+	_, body = e.get("/admin/servers/rows")
+	if strings.Contains(body, "<html") || !strings.Contains(body, `state-ok`) {
+		t.Fatalf("rows fragment: %s", body)
+	}
+}
+
+func TestNamespacesAndKeys(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	e.post("/admin/servers", url.Values{"name": {"one"}, "url": {"https://one.test/mcp"}, "transport": {"sse"},
+		"auth_mode": {"none"}, "enabled": {"on"}})
+	sv, _ := e.store().GetServerByName(ctx, "one")
+
+	before := e.reloads.n.Load()
+	resp, body := e.post("/admin/namespaces", url.Values{"slug": {"dev"}, "name": {"Dev"}})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "https://mcp.example.test/n/dev/mcp") {
+		t.Fatalf("create namespace: %d", resp.StatusCode)
+	}
+	ns, err := e.store().GetNamespaceBySlug(ctx, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/admin/namespaces/" + itoa(ns.ID)
+	e.post(path, url.Values{"slug": {"dev"}, "name": {"Dev"}, "server": {itoa(sv.ID)}})
+	if got := e.reloads.n.Load() - before; got != 2 {
+		t.Fatalf("namespace writes caused %d reloads, want 2", got)
+	}
+	members, _ := e.store().ListNamespaceServers(ctx, ns.ID)
+	if len(members) != 1 || members[0].ID != sv.ID {
+		t.Fatalf("members = %v", members)
+	}
+
+	// A new key is shown once.
+	_, body = e.post(path+"/keys", url.Values{"key_name": {"laptop"}})
+	m := regexp.MustCompile(`value="(cmcp_[A-Za-z0-9_-]+)"`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatal("new key not shown")
+	}
+	plain := m[1]
+	if _, again := e.get(path); strings.Contains(again, plain) {
+		t.Fatal("key shown again")
+	}
+
+	// It opens the namespace endpoint, and stops working once revoked.
+	mcpStatus := func() int {
+		req, _ := http.NewRequest("POST", e.srv.URL+"/n/dev/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := mcpStatus(); code == http.StatusUnauthorized {
+		t.Fatal("new key rejected by the gateway")
+	}
+	keys, _ := e.store().ListAPIKeys(ctx, ns.ID)
+	e.post(path+"/keys/"+itoa(keys[0].ID)+"/delete", nil)
+	if code := mcpStatus(); code != http.StatusUnauthorized {
+		t.Fatalf("revoked key: %d, want 401", code)
+	}
+
+	// A key can only be revoked through its own namespace.
+	other := &store.Namespace{Slug: "other", Name: "Other"}
+	_ = e.store().CreateNamespace(ctx, other)
+	k2, _, _ := e.store().CreateAPIKey(ctx, other.ID, "x")
+	resp, _ = e.post(path+"/keys/"+itoa(k2.ID)+"/delete", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-namespace revoke: %d", resp.StatusCode)
+	}
+
+	before = e.reloads.n.Load()
+	e.post(path+"/delete", nil)
+	if _, err := e.store().GetNamespace(ctx, ns.ID); err == nil {
+		t.Fatal("namespace not deleted")
+	}
+	if e.reloads.n.Load() != before+1 {
+		t.Fatal("namespace delete did not reload once")
+	}
+}
+
+func (e *env) store() *store.Store { return e.st }
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+func TestThrottleIsPerClientAndAtomic(t *testing.T) {
+	th := newLoginThrottle(time.Now)
+	var wg sync.WaitGroup
+	var granted atomic.Int32
+	for range 50 {
+		wg.Go(func() {
+			if th.acquire("10.0.0.1") {
+				granted.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if n := granted.Load(); n != 10 {
+		t.Fatalf("granted %d concurrent attempts, want 10", n)
+	}
+	if !th.acquire("10.0.0.2") {
+		t.Fatal("another client is locked out by the first one")
+	}
+
+	// Guessing from many addresses hits the global cap...
+	flood := newLoginThrottle(time.Now)
+	flood.succeeded("192.0.2.9") // the admin logged in from here before
+	refused := 0
+	for i := range 500 {
+		if !flood.acquire(fmt.Sprintf("198.51.100.%d", i)) {
+			refused++
+		}
+	}
+	if refused != 400 {
+		t.Fatalf("refused %d of 500 attempts from many addresses, want 400", refused)
+	}
+	// ...which a recently successful address is exempt from.
+	if !flood.acquire("192.0.2.9") {
+		t.Fatal("trusted address locked out by a flood from elsewhere")
+	}
+	if len(flood.clients) > flood.global+1 {
+		t.Fatalf("tracking %d addresses", len(flood.clients))
+	}
+
+	e := newEnv(t)
+	login := func(addr, pw string) int {
+		req := httptest.NewRequest("POST", "/admin/login", strings.NewReader(url.Values{"password": {pw}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.RemoteAddr = addr
+		rec := httptest.NewRecorder()
+		e.adm.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for range 10 {
+		login("192.0.2.1:1000", "guess")
+	}
+	if code := login("192.0.2.1:1001", "correct horse"); code != http.StatusTooManyRequests {
+		t.Fatalf("locked client: %d, want 429", code)
+	}
+	if code := login("192.0.2.2:1000", "correct horse"); code != http.StatusSeeOther {
+		t.Fatalf("other client: %d, want a successful login", code)
+	}
+}
+
+func TestFailedSaveDoesNotClaimSecrets(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	resp, body := e.post("/admin/servers", url.Values{"name": {"bad name"}, "url": {"https://x.test"},
+		"transport": {"sse"}, "auth_mode": {"static"}, "static_bearer": {markerBearer}})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	noMarkers(t, "failed create", body)
+	if strings.Contains(body, "set (leave blank to keep)") || !strings.Contains(body, "enter them again") {
+		t.Fatal("failed save claims an unsaved secret is stored")
+	}
+	if resp.Header.Get("HX-Push-Url") != "false" {
+		t.Fatal("POST render without HX-Push-Url: false")
+	}
+}
+
+func TestPartialNamespaceSaveStillReloads(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	e.post("/admin/namespaces", url.Values{"slug": {"dev"}, "name": {"Dev"}})
+	ns, _ := e.store().GetNamespaceBySlug(context.Background(), "dev")
+	before := e.reloads.n.Load()
+	resp, _ := e.post("/admin/namespaces/"+itoa(ns.ID), url.Values{"slug": {"renamed"}, "name": {"Dev"}, "server": {"999"}})
+	if resp.StatusCode == http.StatusOK {
+		t.Fatal("expected an error for a missing server")
+	}
+	if e.reloads.n.Load() != before+1 {
+		t.Fatal("stored rename was not applied with a reload")
+	}
+}
