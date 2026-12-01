@@ -347,7 +347,13 @@ func (s *Store) scanServer(row rowScanner) (*Server, error) {
 			continue
 		}
 		if err := json.Unmarshal([]byte(f.text), f.dst); err != nil {
-			return nil, fmt.Errorf("server %d %s: %w", sv.ID, f.col, err)
+			// One corrupt column must not break listing every server. The
+			// filter fails closed (a pattern validation refuses hides
+			// every tool); corrupt extra keys leave the built-ins.
+			*f.dst = nil
+			if f.col != "redact_keys" {
+				*f.dst = []string{CorruptToolPattern}
+			}
 		}
 	}
 	sv.CreatedAt, sv.UpdatedAt = fromUnix(created), fromUnix(updated)

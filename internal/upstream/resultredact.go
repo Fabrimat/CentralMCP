@@ -19,7 +19,7 @@ const Redacted = "[redacted]"
 const maxRedactJSON = 8 << 20
 
 // builtinRedactKeys are the key names whose values are always redacted when
-// redaction is on. Matching ignores case and treats '-' and '_' alike.
+// redaction is on. Matching ignores case and ignores '-' and '_' (camelCase matches too).
 var builtinRedactKeys = []string{
 	"access_token", "refresh_token", "id_token", "token", "account_token",
 	"api_key", "apikey", "secret", "client_secret", "password",
@@ -36,15 +36,17 @@ type resultRedactor struct {
 	keys map[string]struct{}
 }
 
+// normalizeKey lowercases a key and drops '-' and '_', so access_token,
+// Access-Token and accessToken are one key.
 func normalizeKey(k string) string {
-	return strings.ReplaceAll(strings.ToLower(k), "-", "_")
+	return strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(k))
 }
 
 // newResultRedactor returns a redactor for the built-in keys plus extra.
 func newResultRedactor(extra []string) *resultRedactor {
 	r := &resultRedactor{keys: make(map[string]struct{}, len(builtinRedactKeys)+len(extra))}
 	for _, k := range builtinRedactKeys {
-		r.keys[k] = struct{}{}
+		r.keys[normalizeKey(k)] = struct{}{}
 	}
 	for _, k := range extra {
 		r.keys[normalizeKey(k)] = struct{}{}

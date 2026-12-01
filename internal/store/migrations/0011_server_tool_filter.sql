@@ -1,6 +1,6 @@
 -- Per-server tool filter and result redaction.
 --
--- tools_allow:    a JSON array of glob patterns (path.Match) over upstream
+-- tools_allow:    a JSON array of glob patterns over upstream
 --                 tool names; empty means every tool is allowed.
 -- tools_deny:     a JSON array of glob patterns, applied after tools_allow.
 -- redact_results: 1 replaces the values of sensitive keys (tokens, secrets,

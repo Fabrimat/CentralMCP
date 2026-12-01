@@ -148,3 +148,25 @@ func TestRedactMalformedDoesNotPanic(t *testing.T) {
 	r.result(res)
 	noLeak(t, res.Content[0].(*mcp.TextContent).Text, "tok-fake-1")
 }
+
+func TestRedactCamelCaseKeys(t *testing.T) {
+	r := newResultRedactor([]string{"sessionKey"})
+	in := `{"accessToken":"c1","refreshToken":"c2","apiKey":"c3","clientSecret":"c4","idToken":"c5","accountToken":"c6",
+ "icalendarFeed":"c7","sessionKey":"c8","max_tokens":9,"token_type":"Bearer","tokens":3}`
+	res := textResult(in)
+	r.result(res)
+	got := res.Content[0].(*mcp.TextContent).Text
+	noLeak(t, got, "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8")
+	for _, want := range []string{`"max_tokens":9`, `"token_type":"Bearer"`, `"tokens":3`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s", want, got)
+		}
+	}
+	prose := textResult(`user: {"accessToken": "c1", "x": 1} and {"Client-Secret":"c2"} {"tokenType": "Bearer"}`)
+	r.result(prose)
+	got = prose.Content[0].(*mcp.TextContent).Text
+	noLeak(t, got, "c1", "c2")
+	if !strings.Contains(got, `"tokenType": "Bearer"`) {
+		t.Fatalf("tokenType changed: %s", got)
+	}
+}

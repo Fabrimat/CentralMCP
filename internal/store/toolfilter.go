@@ -5,6 +5,11 @@ import (
 	"unicode"
 )
 
+// CorruptToolPattern stands in for a tool filter list that could not be
+// decoded from the database. It is an invalid pattern, so the filter fails
+// closed, and saving the server is refused until the list is replaced.
+const CorruptToolPattern = "["
+
 // ValidateToolPatterns checks a tool filter list: at most MaxToolPatterns
 // glob patterns (see MatchTool), each non-empty, without whitespace and at
 // most MaxToolPatternLen bytes. Brackets and backslashes are refused: the

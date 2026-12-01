@@ -295,6 +295,7 @@ func (p *Pool) Sync(servers []*store.Server) {
 			stale = append(stale, u)
 			removed = append(removed, u)
 			delete(p.ups, id)
+			delete(p.policy, id)
 		}
 	}
 	p.mu.Unlock()
@@ -449,6 +450,16 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	pol := p.toolPolicy(serverID)
 	if pol != nil && !store.ToolAllowed(pol.allow, pol.deny, params.Name) {
 		return nil, ErrToolDisabled
+	}
+	if pol != nil && pol.redactor != nil && onProgress != nil {
+		// The message of a progress notification is upstream text that
+		// reaches the client too.
+		inner, red := onProgress, pol.redactor
+		onProgress = func(n *mcp.ProgressNotificationParams) {
+			c := *n
+			c.Message = red.pairs(c.Message)
+			inner(&c)
+		}
 	}
 	cs, err := u.ensure(ctx)
 	if err != nil {

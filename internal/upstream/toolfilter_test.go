@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -143,5 +144,49 @@ func TestPoolRefusesEveryToolOnInvalidFilter(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatal("a call reached the upstream")
+	}
+}
+
+// The message of a progress notification is redacted like a result.
+func TestPoolRedactsProgressMessages(t *testing.T) {
+	f := newFake(t, fakeOptions{})
+	mcp.AddTool(f.server, &mcp.Tool{Name: "slow", Description: "slow"},
+		func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+				ProgressToken: req.Params.GetProgressToken(), Progress: 1,
+				Message: `refreshing {"access_token": "ya29.fake-5", "step": 1}`})
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil, nil
+		})
+	for _, redact := range []bool{true, false} {
+		p := newTestPool(t, Options{})
+		sv := server(1, f)
+		sv.RedactResults = redact
+		p.Sync([]*store.Server{sv})
+		var mu sync.Mutex
+		var msgs []string
+		_, err := p.CallToolProgress(context.Background(), 1, &mcp.CallToolParams{Name: "slow"}, func(n *mcp.ProgressNotificationParams) {
+			mu.Lock()
+			msgs = append(msgs, n.Message)
+			mu.Unlock()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		if len(msgs) != 1 || strings.Contains(msgs[0], "ya29.fake-5") == redact || !strings.Contains(msgs[0], `"step": 1`) {
+			t.Fatalf("redact=%v: messages = %q", redact, msgs)
+		}
+		mu.Unlock()
+	}
+}
+
+// A removed server leaves no policy behind.
+func TestSyncDropsThePolicyOfRemovedServers(t *testing.T) {
+	f := newFake(t, fakeOptions{})
+	p := newTestPool(t, Options{})
+	p.Sync([]*store.Server{server(1, f)})
+	p.Sync(nil)
+	if p.toolPolicy(1) != nil {
+		t.Fatal("policy of a removed server is kept")
 	}
 }

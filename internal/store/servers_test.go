@@ -342,3 +342,41 @@ func TestServerToolFilterRoundTrip(t *testing.T) {
 	sv.ToolsDeny, sv.RedactKeys = nil, []string{""}
 	isErr(t, s.UpdateServer(ctx, sv), ErrInvalid)
 }
+
+// Corrupt list columns do not break listing; the filter fails closed.
+func TestCorruptToolFilterColumnsFailClosed(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	good := staticServer("good")
+	bad := staticServer("bad")
+	for _, sv := range []*Server{good, bad} {
+		sv.RedactResults = true
+		if err := s.CreateServer(ctx, sv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE servers SET tools_allow = 'not json', tools_deny = '{"a":1}', redact_keys = '[1,' WHERE id = ?`, bad.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.ListServers(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListServers: %v, %d servers", err, len(list))
+	}
+	for _, sv := range list {
+		switch sv.Name {
+		case "good":
+			if !sv.ToolAllowed("anything") {
+				t.Fatal("the healthy server was affected")
+			}
+		case "bad":
+			for _, tool := range []string{"get_me", "list_x", "["} {
+				if sv.ToolAllowed(tool) {
+					t.Fatalf("corrupt filter exposed %q", tool)
+				}
+			}
+			if !sv.RedactResults || len(sv.RedactKeys) != 0 {
+				t.Fatalf("redaction = %v %v", sv.RedactResults, sv.RedactKeys)
+			}
+		}
+	}
+}
