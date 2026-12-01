@@ -1,0 +1,150 @@
+package upstream
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func textResult(s string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: s}}}
+}
+
+var fakeSecrets = []string{"tok-fake-1", "acct-fake-2", "owner-fake-3", "fake-4", "ya29.fake-5", "1//fake-6"}
+
+func noLeak(t *testing.T, got string, leaks ...string) {
+	t.Helper()
+	for _, l := range leaks {
+		if strings.Contains(got, l) {
+			t.Fatalf("%q leaked in %s", l, got)
+		}
+	}
+}
+
+func TestRedactJSONText(t *testing.T) {
+	r := newResultRedactor(nil)
+	res := textResult(fakeMe)
+	if !r.result(res) {
+		t.Fatal("nothing redacted")
+	}
+	got := res.Content[0].(*mcp.TextContent).Text
+	noLeak(t, got, fakeSecrets...)
+	var v map[string]any
+	if err := json.Unmarshal([]byte(got), &v); err != nil {
+		t.Fatalf("result is not JSON: %v: %s", err, got)
+	}
+	if v["token"] != Redacted || v["account_token"] != Redacted || v["icalendar_feed"] != Redacted {
+		t.Fatalf("top level: %v", v)
+	}
+	if v["account_owner"].(map[string]any)["token"] != Redacted {
+		t.Fatalf("account_owner: %v", v["account_owner"])
+	}
+	in := v["apps"].([]any)[0].(map[string]any)["integrations"].([]any)[0].(map[string]any)
+	if in["access_token"] != Redacted || in["refresh_token"] != Redacted || in["email"] != "a@example.test" {
+		t.Fatalf("integration: %v", in)
+	}
+}
+
+func TestRedactKeepsOtherValuesExact(t *testing.T) {
+	r := newResultRedactor(nil)
+	in := `{"big": 12345678901234567890, "f": 1.10, "max_tokens": 5, "token_type": "Bearer", "tokens": 3,
+ "ok": true, "token": null, "secret": false, "html": "<a&b>", "password": 12345}`
+	res := textResult(in)
+	if !r.result(res) {
+		t.Fatal("nothing redacted")
+	}
+	got := res.Content[0].(*mcp.TextContent).Text
+	for _, want := range []string{`"big":12345678901234567890`, `"f":1.10`, `"max_tokens":5`, `"token_type":"Bearer"`,
+		`"tokens":3`, `"ok":true`, `"token":null`, `"secret":false`, `"html":"<a&b>"`, `"password":"[redacted]"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s", want, got)
+		}
+	}
+}
+
+func TestRedactKeyVariants(t *testing.T) {
+	r := newResultRedactor([]string{"Session-Key"})
+	res := textResult(`{"Access-Token":"a1","REFRESH_TOKEN":"a2","Api-Key":"a3","apiKey":"a4","API_KEY":"a5",
+ "Client-Secret":"a6","Authorization":"Bearer a7","id_token":"a8","session_key":"a9","list":[{"Secret":["a10"]}]}`)
+	r.result(res)
+	got := res.Content[0].(*mcp.TextContent).Text
+	noLeak(t, got, "a1\"", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10")
+}
+
+func TestRedactStructuredAndEmbedded(t *testing.T) {
+	r := newResultRedactor(nil)
+	var sc any
+	_ = json.Unmarshal([]byte(fakeMe), &sc)
+	res := &mcp.CallToolResult{
+		StructuredContent: sc,
+		Content: []mcp.Content{
+			&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "x://y", Text: `{"token":"tok-fake-1"}`}},
+			&mcp.ImageContent{Data: []byte("tok-fake-1"), MIMEType: "image/png"},
+		},
+	}
+	if !r.result(res) {
+		t.Fatal("nothing redacted")
+	}
+	b, _ := json.Marshal(res.StructuredContent)
+	noLeak(t, string(b), fakeSecrets...)
+	noLeak(t, res.Content[0].(*mcp.EmbeddedResource).Resource.Text, "tok-fake-1")
+}
+
+func TestRedactJSONInProse(t *testing.T) {
+	r := newResultRedactor([]string{"session_key"})
+	for _, in := range []string{
+		`The user is {"id": 1, "token": "tok-fake-1", "name": "x"} as requested.`,
+		`profile: {"access_token":"tok-fake-1", "n": 2`,                       // truncated
+		`{"token": "tok-fake-1"} {"other": 1}`,                                // trailing data
+		`[ {"Refresh-Token" : "tok-fake-1"} oops`,                             // malformed, starts with [
+		`{"a": "has \"quote\" inside", "client_secret": "tok-fake-1\\\"x"}  x`, // escaped quotes in the value
+		`{"note": "{\"token\": \"tok-fake-1\"}"}`,                             // JSON inside a JSON string
+		`{"session_key": "tok-fake-1"} then more`,                             // extra key
+	} {
+		res := textResult(in)
+		if !r.result(res) {
+			t.Fatalf("not redacted: %s", in)
+		}
+		got := res.Content[0].(*mcp.TextContent).Text
+		noLeak(t, got, "tok-fake-1")
+		if !strings.Contains(got, Redacted) {
+			t.Fatalf("no marker in %s", got)
+		}
+	}
+}
+
+func TestRedactLeavesCleanOutputUntouched(t *testing.T) {
+	r := newResultRedactor(nil)
+	for _, in := range []string{
+		``, `plain text`, `{"a": 1.0, "b":   [1,2],"max_tokens": 3}`, `[1, 2, 3]`, `{"a": 1`, `{"token_type": "x"}`,
+		`not json {"nothing": "here"}`, `{"token": null, "secret": true}`,
+	} {
+		res := textResult(in)
+		if r.result(res) {
+			t.Fatalf("reported a change for %q", in)
+		}
+		if got := res.Content[0].(*mcp.TextContent).Text; got != in {
+			t.Fatalf("text changed: %q -> %q", in, got)
+		}
+	}
+	if r.result(nil) {
+		t.Fatal("nil result")
+	}
+	if r.result(&mcp.CallToolResult{Content: []mcp.Content{nil, &mcp.EmbeddedResource{}, (*mcp.TextContent)(nil)}}) {
+		t.Fatal("empty contents")
+	}
+}
+
+func TestRedactMalformedDoesNotPanic(t *testing.T) {
+	r := newResultRedactor(nil)
+	deep := strings.Repeat("[", 50000) + strings.Repeat("]", 50000)
+	for _, in := range []string{"{", "}", `{"token":`, `{"token": "a`, deep, `{"a":{"b":[{"token":"x"}]}`, "\x00\xff{\"token\":\"x\"}", `"token": "x"`} {
+		res := textResult(in)
+		r.result(res)
+	}
+	res := textResult(`{"token": "tok-fake-1"`)
+	r.result(res)
+	noLeak(t, res.Content[0].(*mcp.TextContent).Text, "tok-fake-1")
+}

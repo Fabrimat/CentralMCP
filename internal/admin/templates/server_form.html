@@ -95,7 +95,7 @@
     <legend>Tool filter and redaction</legend>
     <label for="tools_allow">Allowed tools</label>
     <textarea id="tools_allow" name="tools_allow" rows="4" autocomplete="off" placeholder="list_*&#10;get_*">{{$s.ToolsAllow}}</textarea>
-    <p class="hint">One pattern per line, matched against the upstream tool name (<code>*</code>, <code>?</code> and <code>[a-z]</code> work). Empty allows every tool.</p>
+    <p class="hint">One pattern per line, matched against the upstream tool name (<code>*</code> matches any run of characters, <code>?</code> one character, everything else is literal). Empty allows every tool.</p>
     <label for="tools_deny">Denied tools</label>
     <textarea id="tools_deny" name="tools_deny" rows="3" autocomplete="off" placeholder="get_me">{{$s.ToolsDeny}}</textarea>
     <p class="hint">Applied after the allowed list. A hidden tool is absent from tool lists and search, and calls to it fail.</p>

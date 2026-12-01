@@ -73,10 +73,11 @@ type Server struct {
 	// server's session.
 	ToolTimeout int
 
-	// ToolsAllow and ToolsDeny are glob patterns (path.Match) over upstream
-	// tool names. A tool is exposed when ToolsAllow is empty or matches it,
-	// and ToolsDeny does not. They are read at exposure and call time, so
-	// changing them never restarts the server's session.
+	// ToolsAllow and ToolsDeny are glob patterns over upstream tool names
+	// ('*' any run of characters, '/' included; '?' one character; the rest
+	// literal, see MatchTool). A tool is exposed when ToolsAllow is empty or
+	// matches it, and ToolsDeny does not. They are read at exposure and call
+	// time, so changing them never restarts the server's session.
 	ToolsAllow []string
 	ToolsDeny  []string
 	// RedactResults replaces the values of sensitive keys in tool results

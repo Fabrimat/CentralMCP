@@ -1,14 +1,15 @@
 package store
 
 import (
-	"path"
 	"strings"
 	"unicode"
 )
 
 // ValidateToolPatterns checks a tool filter list: at most MaxToolPatterns
-// glob patterns (path.Match syntax), each non-empty, without whitespace and
-// at most MaxToolPatternLen bytes. which names the list in the message.
+// glob patterns (see MatchTool), each non-empty, without whitespace and at
+// most MaxToolPatternLen bytes. Brackets and backslashes are refused: the
+// patterns have no character classes or escapes, so they stay unambiguous.
+// which names the list in the message.
 func ValidateToolPatterns(which string, patterns []string) error {
 	if len(patterns) > MaxToolPatterns {
 		return invalid("tool %s list has %d patterns, at most %d are allowed", which, len(patterns), MaxToolPatterns)
@@ -21,9 +22,8 @@ func ValidateToolPatterns(which string, patterns []string) error {
 			return invalid("tool %s pattern is %d bytes, at most %d are allowed", which, len(p), MaxToolPatternLen)
 		case strings.IndexFunc(p, unicode.IsSpace) >= 0 || strings.IndexFunc(p, unicode.IsControl) >= 0:
 			return invalid("tool %s pattern %q contains whitespace or control characters", which, p)
-		}
-		if _, err := path.Match(p, ""); err != nil {
-			return invalid("tool %s pattern %q is not a valid glob", which, p)
+		case strings.ContainsAny(p, `[]\`):
+			return invalid("tool %s pattern %q: character classes and escapes are not supported, use * and ?", which, p)
 		}
 	}
 	return nil
@@ -49,15 +49,44 @@ func ValidateRedactKeys(keys []string) error {
 	return nil
 }
 
+// MatchTool reports whether name matches the glob pattern: '*' matches any
+// run of characters, '/' included, '?' matches any one character, and
+// everything else matches itself (so '[' and '.' are literal). The whole
+// name must match. Unlike path.Match, a '/' in a tool name cannot slip past
+// a '*'.
+func MatchTool(pattern, name string) bool {
+	p, n := []rune(pattern), []rune(name)
+	pi, ni := 0, 0
+	star, mark := -1, 0
+	for ni < len(n) {
+		switch {
+		case pi < len(p) && p[pi] == '*':
+			star, mark = pi, ni
+			pi++
+		case pi < len(p) && (p[pi] == '?' || p[pi] == n[ni]):
+			pi++
+			ni++
+		case star >= 0:
+			mark++
+			pi, ni = star+1, mark
+		default:
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
 // ToolAllowed reports whether a tool with the given upstream name is
-// exposed: allow is empty or matches it, and deny does not. A pattern that
-// cannot be evaluated never allows and always denies, so a corrupt row
-// fails closed.
+// exposed: allow is empty or has a pattern matching it, and no pattern of
+// deny matches it. See MatchTool for the pattern syntax.
 func ToolAllowed(allow, deny []string, name string) bool {
 	if len(allow) > 0 {
 		ok := false
 		for _, p := range allow {
-			if m, err := path.Match(p, name); err == nil && m {
+			if MatchTool(p, name) {
 				ok = true
 				break
 			}
@@ -67,7 +96,7 @@ func ToolAllowed(allow, deny []string, name string) bool {
 		}
 	}
 	for _, p := range deny {
-		if m, err := path.Match(p, name); err != nil || m {
+		if MatchTool(p, name) {
 			return false
 		}
 	}

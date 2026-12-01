@@ -22,7 +22,7 @@ type createServerIn struct {
 	OAuthRedirectURI     string            `json:"oauth_redirect_uri,omitempty" jsonschema:"oauth: loopback redirect URI (http on 127.0.0.1, localhost or [::1]) for providers that accept only those"`
 	OAuthAuthorizeParams map[string]string `json:"oauth_authorize_params,omitempty" jsonschema:"oauth: extra authorization request parameters, for example prompt=consent"`
 	ToolTimeout          *int              `json:"tool_timeout_seconds,omitempty" jsonschema:"seconds a tool call may go without an answer or a progress notification before it fails (default 0, no timeout)"`
-	ToolsAllow           []string          `json:"tools_allow,omitempty" jsonschema:"glob patterns (path.Match: *, ?, [a-z]) over upstream tool names; only matching tools are exposed. Empty or omitted allows every tool. Example: [\"list_*\", \"get_*\", \"track_task\"]"`
+	ToolsAllow           []string          `json:"tools_allow,omitempty" jsonschema:"glob patterns (* matches any run of characters including "/", ? any one character, all else literal) over upstream tool names; only matching tools are exposed. Empty or omitted allows every tool. Example: [\"list_*\", \"get_*\", \"track_task\"]"`
 	ToolsDeny            []string          `json:"tools_deny,omitempty" jsonschema:"glob patterns over upstream tool names, applied after tools_allow: a matching tool is hidden from tool lists and search, and calls to it fail. Example: [\"get_me\"]"`
 	RedactResults        *bool             `json:"redact_results,omitempty" jsonschema:"replace the values of sensitive keys (access_token, refresh_token, id_token, token, account_token, api_key, apikey, secret, client_secret, password, authorization, icalendar_feed) in tool results with [redacted] (default true)"`
 	RedactKeys           []string          `json:"redact_keys,omitempty" jsonschema:"extra key names to redact besides the built-in ones; case and '-' versus '_' do not matter"`
@@ -46,7 +46,7 @@ type updateServerIn struct {
 	OAuthRedirectURI     *string           `json:"oauth_redirect_uri,omitempty" jsonschema:"loopback redirect URI; an empty string removes it"`
 	OAuthAuthorizeParams map[string]string `json:"oauth_authorize_params,omitempty" jsonschema:"replace the extra authorization parameters; an empty object removes them. Omit to keep them"`
 	ToolTimeout          *int              `json:"tool_timeout_seconds,omitempty" jsonschema:"seconds a tool call may go without an answer or a progress notification before it fails; 0 removes the timeout. Omit to keep it"`
-	ToolsAllow           []string          `json:"tools_allow,omitempty" jsonschema:"replace the allowed tool patterns (path.Match globs over upstream tool names; empty allows every tool); an empty array removes them. Omit to keep them"`
+	ToolsAllow           []string          `json:"tools_allow,omitempty" jsonschema:"replace the allowed tool patterns (globs over upstream tool names (* any run, ? one character); empty allows every tool); an empty array removes them. Omit to keep them"`
 	ToolsDeny            []string          `json:"tools_deny,omitempty" jsonschema:"replace the denied tool patterns, applied after tools_allow; an empty array removes them. Omit to keep them"`
 	RedactResults        *bool             `json:"redact_results,omitempty" jsonschema:"switch the redaction of sensitive keys in tool results. Omit to keep it"`
 	RedactKeys           []string          `json:"redact_keys,omitempty" jsonschema:"replace the extra key names to redact; an empty array removes them. Omit to keep them"`

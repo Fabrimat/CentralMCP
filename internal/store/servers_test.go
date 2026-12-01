@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/Fabrimat/CentralMCP/internal/secrets"
@@ -287,4 +288,57 @@ func TestServerToolTimeout(t *testing.T) {
 		sv.ToolTimeout = bad
 		isErr(t, s.UpdateServer(ctx, sv), ErrInvalid)
 	}
+}
+
+// A row written before migration 0011 (it names none of its columns) reads
+// back with redaction on and empty lists.
+func TestToolFilterMigrationDefaults(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	res, err := s.db.ExecContext(ctx, `INSERT INTO servers (name, url, transport, auth_mode, enabled, created_at, updated_at)
+		VALUES ('old', 'https://old.example.test/mcp', 'streamable_http', 'none', 1, 1, 1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := res.LastInsertId()
+	got, err := s.GetServer(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.RedactResults || len(got.ToolsAllow) != 0 || len(got.ToolsDeny) != 0 || len(got.RedactKeys) != 0 {
+		t.Fatalf("defaults = %+v", got)
+	}
+}
+
+func TestServerToolFilterRoundTrip(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	sv := staticServer("tt")
+	sv.ToolsAllow = []string{"list_*", "get_*", "track_task"}
+	sv.ToolsDeny = []string{"get_me"}
+	sv.RedactResults = true
+	sv.RedactKeys = []string{"session_key"}
+	if err := s.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetServer(ctx, sv.ID)
+	if !slices.Equal(got.ToolsAllow, sv.ToolsAllow) || !slices.Equal(got.ToolsDeny, sv.ToolsDeny) ||
+		!got.RedactResults || !slices.Equal(got.RedactKeys, sv.RedactKeys) {
+		t.Fatalf("got %+v", got)
+	}
+	if got.ToolAllowed("get_me") || !got.ToolAllowed("get_task") {
+		t.Fatal("filter not applied")
+	}
+	sv.ToolsAllow, sv.ToolsDeny, sv.RedactResults, sv.RedactKeys = nil, nil, false, nil
+	if err := s.UpdateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetServer(ctx, sv.ID)
+	if len(got.ToolsAllow) != 0 || len(got.ToolsDeny) != 0 || got.RedactResults || len(got.RedactKeys) != 0 {
+		t.Fatalf("cleared = %+v", got)
+	}
+	sv.ToolsDeny = []string{"a b"}
+	isErr(t, s.UpdateServer(ctx, sv), ErrInvalid)
+	sv.ToolsDeny, sv.RedactKeys = nil, []string{""}
+	isErr(t, s.UpdateServer(ctx, sv), ErrInvalid)
 }
