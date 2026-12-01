@@ -282,3 +282,31 @@ func TestCheckServerRedactsErrors(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestNamespaceIdentities(t *testing.T) {
+	s, rl, _ := newService(t)
+	ctx := context.Background()
+	ns, err := s.CreateNamespace(ctx, NamespaceInput{Slug: ptr("dev"), Name: ptr("Dev")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := rl.n.Load()
+	if err := s.AddNamespaceIdentity(ctx, ns.ID, "Alice@Example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddNamespaceIdentity(ctx, ns.ID, "bad"); !Is(err, KindInvalid) {
+		t.Fatalf("invalid: %v", err)
+	}
+	if err := s.AddNamespaceIdentity(ctx, 999, "a@example.com"); !Is(err, KindNotFound) {
+		t.Fatalf("unknown namespace: %v", err)
+	}
+	if err := s.RemoveNamespaceIdentity(ctx, ns.ID, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveNamespaceIdentity(ctx, ns.ID, "alice@example.com"); !Is(err, KindNotFound) {
+		t.Fatalf("second remove: %v", err)
+	}
+	if rl.n.Load() != before {
+		t.Fatal("identity changes reloaded the gateway")
+	}
+}

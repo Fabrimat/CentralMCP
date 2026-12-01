@@ -170,3 +170,89 @@ func TestPrivateHandlerMountsTheGatewayOnBothPaths(t *testing.T) {
 		}
 	}
 }
+
+func marked(name string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(name)) })
+}
+
+func setDeps() Deps {
+	return Deps{
+		DB:                  pingerFunc(func(context.Context) error { return nil }),
+		Gateway:             marked("gateway"),
+		Admin:               marked("admin"),
+		AdminMCP:            marked("adminmcp"),
+		OAuthCallback:       marked("callback"),
+		OAuthClientMetadata: marked("cimd"),
+	}
+}
+
+func get(h http.Handler, method, path string) (int, string) {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	return rec.Code, strings.TrimSpace(rec.Body.String())
+}
+
+func TestSetWithTailscaleOffIsUnchanged(t *testing.T) {
+	set := NewSet(setDeps(), Tailscale{})
+	if set.Tailnet != nil || set.Funnel != nil {
+		t.Fatal("extra listeners without Tailscale")
+	}
+	for path, want := range map[string]string{"/admin/mcp": "adminmcp", "/mcp": "gateway", "/oauth/callback": "callback"} {
+		if code, body := get(set.Plain, "GET", path); code != 200 || body != want {
+			t.Errorf("plain %s: %d %q, want %q", path, code, body, want)
+		}
+	}
+}
+
+func TestSetWithTailscaleOn(t *testing.T) {
+	set := NewSet(setDeps(), Tailscale{Enabled: true, Funnel: true, Hosts: func() []string { return nil }})
+
+	// The admin MCP is tailnet-only: the plain listener answers 404.
+	if code, _ := get(set.Plain, "POST", "/admin/mcp"); code != http.StatusNotFound {
+		t.Errorf("plain /admin/mcp: %d, want 404", code)
+	}
+	if code, body := get(set.Tailnet, "POST", "/admin/mcp"); code != 200 || body != "adminmcp" {
+		t.Errorf("tailnet /admin/mcp: %d %q", code, body)
+	}
+	// The rest of the plain listener is unchanged.
+	for path, want := range map[string]string{"/mcp": "gateway", "/admin/": "admin"} {
+		if code, body := get(set.Plain, "GET", path); code != 200 || body != want {
+			t.Errorf("plain %s: %d %q", path, code, body)
+		}
+		if code, body := get(set.Tailnet, "GET", path); code != 200 || body != want {
+			t.Errorf("tailnet %s: %d %q", path, code, body)
+		}
+	}
+
+	// Funnel: the two public routes only.
+	for path, want := range map[string]string{"/oauth/callback": "callback", "/oauth/client-metadata.json": "cimd"} {
+		if code, body := get(set.Funnel, "GET", path); code != 200 || body != want {
+			t.Errorf("funnel %s: %d %q", path, code, body)
+		}
+	}
+	for _, path := range []string{"/mcp", "/n/a/mcp", "/admin/", "/admin/mcp", "/healthz", "/"} {
+		for _, method := range []string{"GET", "POST", "HEAD"} {
+			if code, _ := get(set.Funnel, method, path); code != http.StatusNotFound {
+				t.Errorf("funnel %s %s: %d, want 404", method, path, code)
+			}
+		}
+	}
+	// The public routes take GET only: POST is refused. HEAD matches the GET
+	// pattern and reaches the public handler itself (which refuses it, see the
+	// oauth tests), never another one.
+	for _, path := range []string{"/oauth/callback", "/oauth/client-metadata.json"} {
+		if code, _ := get(set.Funnel, "POST", path); code != http.StatusMethodNotAllowed {
+			t.Errorf("funnel POST %s: %d, want 405", path, code)
+		}
+		if _, body := get(set.Funnel, "HEAD", path); body != "" && body != "callback" && body != "cimd" {
+			t.Errorf("funnel HEAD %s reached %q", path, body)
+		}
+	}
+}
+
+func TestSetWithoutFunnel(t *testing.T) {
+	set := NewSet(setDeps(), Tailscale{Enabled: true})
+	if set.Funnel != nil || set.Tailnet == nil {
+		t.Fatalf("set = %+v", set)
+	}
+}

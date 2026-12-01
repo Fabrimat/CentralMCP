@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -118,6 +119,25 @@ func (s *Service) RevokeAPIKey(ctx context.Context, namespaceID, keyID int64) er
 		return &Error{Kind: KindNotFound, Msg: "No such key in this namespace.", Err: err}
 	}
 	if err := s.Store.DeleteAPIKey(ctx, keyID); err != nil && !Is(fromStore(err), KindNotFound) {
+		return fromStore(err)
+	}
+	return nil
+}
+
+// AddNamespaceIdentity lets a tailnet identity (a login name or a tag) use
+// the namespace without a key, on the tailnet listener. The gateway reads
+// the mappings per request, so no reload is needed.
+func (s *Service) AddNamespaceIdentity(ctx context.Context, namespaceID int64, identity string) error {
+	return fromStore(s.Store.AddNamespaceIdentity(ctx, namespaceID, identity))
+}
+
+// RemoveNamespaceIdentity removes a mapping. Callers identified by it are
+// refused from their next request.
+func (s *Service) RemoveNamespaceIdentity(ctx context.Context, namespaceID int64, identity string) error {
+	if err := s.Store.RemoveNamespaceIdentity(ctx, namespaceID, identity); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &Error{Kind: KindNotFound, Msg: "That identity is not mapped to this namespace.", Err: err}
+		}
 		return fromStore(err)
 	}
 	return nil

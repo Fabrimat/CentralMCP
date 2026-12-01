@@ -87,6 +87,9 @@ type namespaceView struct {
 	Alias    string
 	Servers  []memberView
 	Keys     []*store.APIKey
+	// Identities are the tailnet logins and tags that may use the namespace
+	// without a key.
+	Identities []string
 	// NewKey is the plaintext of a key just created. It is shown once.
 	NewKey string
 }
@@ -111,6 +114,9 @@ func (a *Admin) namespaceView(r *http.Request, ns *store.Namespace) (*namespaceV
 		v.Servers = append(v.Servers, memberView{ID: sv.ID, Name: sv.Name, Checked: in[sv.ID], State: health[sv.ID].State})
 	}
 	if v.Keys, err = a.store.ListAPIKeys(ctx, ns.ID); err != nil {
+		return nil, err
+	}
+	if v.Identities, err = a.store.ListNamespaceIdentities(ctx, ns.ID); err != nil {
 		return nil, err
 	}
 	return v, nil
@@ -229,6 +235,42 @@ func (a *Admin) deleteKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, fmt.Sprintf("/admin/namespaces/%d", ns.ID), http.StatusSeeOther)
+}
+
+// addIdentity maps a tailnet login or tag to the namespace. The gateway
+// reads mappings per request, so no reload is needed.
+func (a *Admin) addIdentity(w http.ResponseWriter, r *http.Request) {
+	ns, ok := a.namespaceFromPath(w, r)
+	if !ok {
+		return
+	}
+	if err := a.svc().AddNamespaceIdentity(r.Context(), ns.ID, r.PostFormValue("identity")); err != nil {
+		v, verr := a.namespaceView(r, ns)
+		if verr != nil {
+			a.fail(w, r, verr)
+			return
+		}
+		a.render(w, r, formStatus(err), "namespace", page{Title: ns.Name, Nav: "namespaces", Data: v, Error: formMessage(err)})
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/admin/namespaces/%d?saved=1", ns.ID), http.StatusSeeOther)
+}
+
+// removeIdentity removes a mapping at once.
+func (a *Admin) removeIdentity(w http.ResponseWriter, r *http.Request) {
+	ns, ok := a.namespaceFromPath(w, r)
+	if !ok {
+		return
+	}
+	if err := a.svc().RemoveNamespaceIdentity(r.Context(), ns.ID, r.PostFormValue("identity")); err != nil {
+		if control.Is(err, control.KindNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		a.fail(w, r, err)
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/admin/namespaces/%d?saved=1", ns.ID), http.StatusSeeOther)
 }
 
 func (a *Admin) namespaceFromPath(w http.ResponseWriter, r *http.Request) (*store.Namespace, bool) {

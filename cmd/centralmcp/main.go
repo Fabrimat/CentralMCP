@@ -23,6 +23,7 @@ import (
 	"github.com/Fabrimat/CentralMCP/internal/notify"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
+	"github.com/Fabrimat/CentralMCP/internal/tailnet"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
@@ -154,20 +155,46 @@ func run() error {
 		slog.Info("admin MCP endpoint enabled", "path", "/admin/mcp")
 	}
 
-	srv := &http.Server{
-		Addr: cfg.Addr,
-		Handler: httpserver.New(httpserver.Deps{
-			DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, AdminMCP: adminMCPHandler(adminMCP), OAuthCallback: tokens.CallbackHandler(),
-			OAuthClientMetadata: tokens.ClientMetadataHandler(),
-		}),
-		ReadHeaderTimeout: 10 * time.Second,
+	deps := httpserver.Deps{
+		DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, AdminMCP: adminMCPHandler(adminMCP), OAuthCallback: tokens.CallbackHandler(),
+		OAuthClientMetadata: tokens.ClientMetadataHandler(),
 	}
+	// The Tailscale node is created (and its state directory made) only when
+	// enabled. Creating it does not touch the network.
+	var node *tailnet.Node
+	ts := httpserver.Tailscale{Enabled: cfg.TSEnable, Funnel: cfg.TSFunnel}
+	if cfg.TSEnable {
+		node, err = tailnet.New(tailnet.Options{
+			StateDir: cfg.TSStateDir(), Hostname: cfg.TSHostname, AuthKey: cfg.TSAuthKey, ControlURL: cfg.TSControlURL, LogUpload: cfg.TSLogUpload, Logger: slog.Default(),
+		})
+		if err != nil {
+			return err
+		}
+		ts.WhoIs, ts.Hosts = node.WhoIs, node.Hosts
+	}
+	set := httpserver.NewSet(deps, ts)
+
+	group := &serverGroup{}
+	srv := newServer(cfg.Addr, set.Plain)
+	group.add(srv)
 
 	errCh := make(chan error, 1)
 	go func() {
 		slog.Info("listening", "addr", cfg.Addr, "public_url", cfg.PublicURL.String())
 		errCh <- srv.ListenAndServe()
 	}()
+
+	if node != nil {
+		// The plain listener is already up: bringing the node up may wait for
+		// a login, and must not hold it back. A failure here is logged and
+		// leaves the plain listener running.
+		defer node.Close()
+		go func() {
+			if err := serveTailnet(ctx, nodeListeners(node), group, set, cfg.TSFunnel); err != nil && ctx.Err() == nil {
+				slog.Error("tailscale listeners failed", "err", err)
+			}
+		}()
+	}
 
 	select {
 	case err := <-errCh:
@@ -184,7 +211,7 @@ func run() error {
 		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		return group.shutdown(shutdownCtx)
 	}
 }
 

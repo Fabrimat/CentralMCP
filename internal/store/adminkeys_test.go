@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -79,7 +80,7 @@ func TestAdminKeysMigrationAppliesOutOfOrder(t *testing.T) {
 		}
 	}
 	got := appliedVersions(t, s)
-	if len(got) < 2 || got[len(got)-1] != 6 {
+	if len(got) < 2 || !slices.Contains(got, 6) {
 		t.Fatalf("setup: versions %v", got)
 	}
 	for _, v := range got {

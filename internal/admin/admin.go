@@ -148,6 +148,8 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/namespaces/{id}/delete", a.deleteNamespace)
 	mux.HandleFunc("POST /admin/namespaces/{id}/keys", a.createKey)
 	mux.HandleFunc("POST /admin/namespaces/{id}/keys/{kid}/delete", a.deleteKey)
+	mux.HandleFunc("POST /admin/namespaces/{id}/identities", a.addIdentity)
+	mux.HandleFunc("POST /admin/namespaces/{id}/identities/delete", a.removeIdentity)
 
 	mux.HandleFunc("GET /admin/settings", a.settings)
 	mux.HandleFunc("POST /admin/settings/keys", a.createAdminKey)

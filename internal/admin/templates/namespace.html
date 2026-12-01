@@ -75,4 +75,36 @@
     <button type="submit">Create key</button>
   </form>
 </section>
+
+<section class="card">
+  <h2>Tailnet access</h2>
+  <p class="hint">Without a key, a caller on the tailnet listener is served this namespace when its Tailscale login name or one of its tags is listed here. If an identity is listed on more than one namespace, or on none, the caller needs a key. A key sent with the request always wins. Never used on the plain or Funnel listeners.</p>
+  {{if $v.Identities}}
+  <table class="list">
+    <thead><tr><th>Identity</th><th></th></tr></thead>
+    <tbody>
+    {{range $v.Identities}}
+      <tr>
+        <td><code>{{.}}</code></td>
+        <td>
+          <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/identities/delete" hx-confirm="Remove {{.}}? Callers identified by it are refused from their next request.">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="identity" value="{{.}}">
+            <button type="submit" class="danger small">Remove</button>
+          </form>
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No identities yet.</p>
+  {{end}}
+  <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/identities" class="inline">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="identity">Login name or tag</label>
+    <input id="identity" name="identity" required placeholder="user@example.com or tag:example">
+    <button type="submit">Add</button>
+  </form>
+</section>
 {{end}}

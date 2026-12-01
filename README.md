@@ -20,6 +20,8 @@ export CENTRALMCP_ADMIN_PASSWORD=change-me
 docker compose -f compose.example.yml up --build
 ```
 
+Upstream servers that listen only on the host's loopback need host networking: see the commented `network_mode: host` variant in `compose.example.yml` and "Deployment" in [docs/design.md](docs/design.md). With host networking, bind `CENTRALMCP_ADDR` to `127.0.0.1:8080`.
+
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CENTRALMCP_ADDR` | `:8080` | Listen address |
@@ -30,6 +32,12 @@ docker compose -f compose.example.yml up --build
 | `CENTRALMCP_WEBHOOK_AFTER` | `5m` | How long a server must stay down before the webhook is called |
 | `CENTRALMCP_OAUTH_CIMD` | `false` | Use a client ID metadata document with providers that support it. Needs an https public URL and `<PUBLIC_URL>/oauth/client-metadata.json` reachable by the provider |
 | `CENTRALMCP_ADMIN_MCP` | `false` | `true` turns on the admin MCP endpoint at `/admin/mcp`, for MCP clients that manage the gateway. It needs an admin API key created in the admin UI under Settings. Off: the path answers 404 |
+| `CENTRALMCP_TS_ENABLE` | `false` | `true` starts a built-in Tailscale node (tsnet) next to the plain listener. See "Tailscale" below |
+| `CENTRALMCP_TS_HOSTNAME` | `centralmcp` | Name of the node on the tailnet |
+| `CENTRALMCP_TS_AUTHKEY` | unset | Auth key that registers the node on first start. Optional once `<DATA_DIR>/tsnet` holds the node state. Treated as a secret: never logged or shown |
+| `CENTRALMCP_TS_CONTROL_URL` | unset | Coordination server of a self-hosted control plane. Unset: Tailscale's own |
+| `CENTRALMCP_TS_LOG_UPLOAD` | `false` | `true` lets the Tailscale node upload its logs to Tailscale's log service. Off by default; a tailnet with network flow logs enabled refuses a node that does not upload, so set it to `true` there |
+| `CENTRALMCP_TS_FUNNEL` | `false` | `true` exposes only `/oauth/callback` and `/oauth/client-metadata.json` to the internet through Tailscale Funnel. Needs `CENTRALMCP_TS_ENABLE=true` |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
 
@@ -40,6 +48,19 @@ docker compose -f compose.example.yml up --build
 3. Create a namespace, tick the servers it should expose, and create an API key (shown once).
 4. Point an MCP client at `<CENTRALMCP_PUBLIC_URL>/mcp` with the header `Authorization: Bearer <key>`. The key selects the namespace, so every client uses the same URL. Tools appear as `<server>__<tool>`. `<CENTRALMCP_PUBLIC_URL>/n/<slug>/mcp` works as an alias; it also requires a key of that namespace.
 5. Optional: tick "Lazy tools" on a namespace to expose only `search_tools` and `call_tool` instead of every tool. A model finds a tool with `search_tools` (by name, description or server name) and runs it with `call_tool`.
+
+## Tailscale
+
+With `CENTRALMCP_TS_ENABLE=true` the gateway joins your tailnet itself (tsnet), no sidecar needed. Give it `CENTRALMCP_TS_AUTHKEY` on first start (the only auth key source: `TS_AUTHKEY` and the other `TS_*` credential variables are ignored); the node state is kept in `<CENTRALMCP_DATA_DIR>/tsnet`, so keep that on the data volume.
+
+- The tailnet listener serves everything over HTTPS on `:443` (plain HTTP on `:80` with a warning when the tailnet has no HTTPS certificates). Set `CENTRALMCP_PUBLIC_URL` to the node's `https://<hostname>.<tailnet>.ts.net`.
+- The admin MCP endpoint is served there only. Bind `CENTRALMCP_ADDR` to loopback (for example `127.0.0.1:8080`) so the plain listener stays local; the health check keeps working.
+- On a namespace page, "Tailnet access" lists logins (`user@example.com`) and tags (`tag:example`) that may use `/mcp` without a key from the tailnet. An identity must map to exactly one namespace; a key always wins. Cross-site browser requests and unexpected Host headers are refused on that path.
+- `CENTRALMCP_TS_FUNNEL=true` exposes only the OAuth callback and the client metadata document to the internet.
+- Memory with the node running is not covered by the default `GOMEMLIMIT=40MiB` nor by the `mem_limit: 64m` of `compose.example.yml`, which will likely be too small (the node adds a userspace network stack): raise `mem_limit` and `GOMEMLIMIT` together when enabling Tailscale, and measure.
+- Tags of a node shared in from another tailnet are never matched.
+
+See `docs/design.md`.
 
 ## Admin MCP endpoint
 

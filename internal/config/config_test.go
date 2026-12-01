@@ -144,3 +144,92 @@ func TestLoadRejectsBadObservabilitySettingsWithoutEchoingTheWebhook(t *testing.
 		}
 	}
 }
+
+func tsEnv(extra map[string]string) func(string) string {
+	m := map[string]string{"CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw"}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return env(m)
+}
+
+func TestLoadTailscaleDefaults(t *testing.T) {
+	cfg, err := load(tsEnv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TSLogUpload {
+		t.Fatal("log upload must default to off")
+	}
+	if cfg.TSEnable || cfg.TSFunnel || cfg.TSAuthKey != "" || cfg.TSHostname != "centralmcp" {
+		t.Fatalf("tailscale defaults: %+v", cfg)
+	}
+	if got := cfg.TSStateDir(); got != "/data/tsnet" {
+		t.Fatalf("state dir = %q", got)
+	}
+}
+
+func TestLoadTailscale(t *testing.T) {
+	cfg, err := load(tsEnv(map[string]string{
+		"CENTRALMCP_TS_ENABLE":   "true",
+		"CENTRALMCP_TS_HOSTNAME": "gw-1",
+		"CENTRALMCP_TS_AUTHKEY":  "tskey-auth-secret",
+		"CENTRALMCP_TS_FUNNEL":   "true",
+		"CENTRALMCP_DATA_DIR":    "/var/lib/c",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.TSEnable || !cfg.TSFunnel || cfg.TSHostname != "gw-1" || cfg.TSAuthKey != "tskey-auth-secret" {
+		t.Fatalf("tailscale config: %+v", cfg)
+	}
+	if got := cfg.TSStateDir(); got != "/var/lib/c/tsnet" {
+		t.Fatalf("state dir = %q", got)
+	}
+}
+
+func TestLoadTailscaleErrorsNeverShowTheAuthKey(t *testing.T) {
+	const secret = "tskey-auth-very-secret"
+	for name, extra := range map[string]map[string]string{
+		"bad enable":      {"CENTRALMCP_TS_ENABLE": "maybe", "CENTRALMCP_TS_AUTHKEY": secret},
+		"bad funnel":      {"CENTRALMCP_TS_ENABLE": "true", "CENTRALMCP_TS_FUNNEL": "x", "CENTRALMCP_TS_AUTHKEY": secret},
+		"funnel alone":    {"CENTRALMCP_TS_FUNNEL": "true", "CENTRALMCP_TS_AUTHKEY": secret},
+		"bad hostname":    {"CENTRALMCP_TS_ENABLE": "true", "CENTRALMCP_TS_HOSTNAME": "not a host", "CENTRALMCP_TS_AUTHKEY": secret},
+		"bad key and url": {"CENTRALMCP_PUBLIC_URL": "nope", "CENTRALMCP_TS_AUTHKEY": secret},
+	} {
+		_, err := load(tsEnv(extra))
+		if err == nil {
+			t.Errorf("%s: no error", name)
+			continue
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: the error shows the auth key: %v", name, err)
+		}
+	}
+}
+
+func TestLoadTailscaleLogUpload(t *testing.T) {
+	for v, want := range map[string]bool{"": false, "false": false, "true": true} {
+		cfg, err := load(tsEnv(map[string]string{"CENTRALMCP_TS_LOG_UPLOAD": v}))
+		if err != nil || cfg.TSLogUpload != want {
+			t.Errorf("CENTRALMCP_TS_LOG_UPLOAD=%q: %v, %v", v, cfg, err)
+		}
+	}
+	if _, err := load(tsEnv(map[string]string{"CENTRALMCP_TS_LOG_UPLOAD": "maybe"})); err == nil || !strings.Contains(err.Error(), "CENTRALMCP_TS_LOG_UPLOAD") {
+		t.Errorf("invalid value: %v", err)
+	}
+}
+
+func TestLoadTailscaleControlURL(t *testing.T) {
+	cfg, err := load(tsEnv(nil))
+	if err != nil || cfg.TSControlURL != "" {
+		t.Fatalf("default: %q, %v", cfg.TSControlURL, err)
+	}
+	cfg, err = load(tsEnv(map[string]string{"CENTRALMCP_TS_CONTROL_URL": "https://control.example.com"}))
+	if err != nil || cfg.TSControlURL != "https://control.example.com" {
+		t.Fatalf("set: %q, %v", cfg.TSControlURL, err)
+	}
+	if _, err := load(tsEnv(map[string]string{"CENTRALMCP_TS_CONTROL_URL": "control.example.com"})); err == nil {
+		t.Fatal("relative URL accepted")
+	}
+}

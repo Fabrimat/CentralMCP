@@ -17,6 +17,7 @@ type namespaceInfo struct {
 	KeepUnavailableTools bool     `json:"keep_unavailable_tools" jsonschema:"keep listing the last known tools of unavailable servers"`
 	LazyTools            bool     `json:"lazy_tools" jsonschema:"expose search_tools and call_tool instead of every tool"`
 	Keys                 int      `json:"keys" jsonschema:"number of API keys"`
+	Identities           []string `json:"identities" jsonschema:"tailnet logins and tags that use the namespace without a key, on the tailnet listener"`
 }
 
 type namespacesOut struct {
@@ -51,6 +52,17 @@ type setNamespaceServersIn struct {
 type deleteNamespaceIn struct {
 	Slug    string `json:"slug" jsonschema:"the namespace"`
 	Confirm bool   `json:"confirm" jsonschema:"must be true: the endpoint and all its API keys stop working"`
+}
+
+type identityIn struct {
+	Slug     string `json:"slug" jsonschema:"the namespace"`
+	Identity string `json:"identity" jsonschema:"a Tailscale login name (user@example.com) or a tag (tag:example)"`
+}
+
+type removeIdentityIn struct {
+	Slug     string `json:"slug" jsonschema:"the namespace"`
+	Identity string `json:"identity" jsonschema:"the login name or tag to remove"`
+	Confirm  bool   `json:"confirm" jsonschema:"must be true: callers identified by it are refused"`
 }
 
 type slugIn struct {
@@ -96,8 +108,16 @@ func (h *Handler) namespaceInfo(ctx context.Context, ns *store.Namespace) (names
 	if err != nil {
 		return namespaceInfo{}, err
 	}
+	identities, err := h.svc.Store.ListNamespaceIdentities(ctx, ns.ID)
+	if err != nil {
+		return namespaceInfo{}, err
+	}
+	if identities == nil {
+		identities = []string{}
+	}
 	info := namespaceInfo{
-		Slug: ns.Slug, Name: ns.Name, KeepUnavailableTools: ns.KeepUnavailableTools, LazyTools: ns.LazyTools, Keys: len(keys),
+		Identities: identities,
+		Slug:       ns.Slug, Name: ns.Name, KeepUnavailableTools: ns.KeepUnavailableTools, LazyTools: ns.LazyTools, Keys: len(keys),
 		Endpoint: strings.TrimRight(h.opts.PublicURL, "/") + "/mcp",
 		Servers:  []string{},
 	}
@@ -241,5 +261,36 @@ func (h *Handler) registerNamespaceTools() {
 				return ack{}, "", err
 			}
 			return ack{OK: true, Message: "Revoked."}, fmt.Sprintf("Revoked key %d.", in.KeyID), nil
+		})
+
+	tool(h, "add_namespace_identity",
+		"Let a tailnet identity (a Tailscale login name such as user@example.com, or a tag such as tag:example) use a namespace without an API key. Only honoured on the tailnet listener, and only when exactly one namespace maps the caller. A key sent with the request always wins.",
+		false, func(ctx context.Context, in identityIn) (namespaceOut, string, error) {
+			ns, err := h.svc.NamespaceBySlug(ctx, in.Slug)
+			if err != nil {
+				return namespaceOut{}, "", err
+			}
+			if err := h.svc.AddNamespaceIdentity(ctx, ns.ID, in.Identity); err != nil {
+				return namespaceOut{}, "", err
+			}
+			info, err := h.namespaceInfo(ctx, ns)
+			return namespaceOut{Namespace: info}, "Mapped the identity to " + ns.Slug + ".", err
+		})
+
+	tool(h, "remove_namespace_identity",
+		"Remove a tailnet identity from a namespace. Callers identified by it are refused from their next request. Irreversible: confirm must be true.",
+		false, func(ctx context.Context, in removeIdentityIn) (namespaceOut, string, error) {
+			ns, err := h.svc.NamespaceBySlug(ctx, in.Slug)
+			if err != nil {
+				return namespaceOut{}, "", err
+			}
+			if !in.Confirm {
+				return namespaceOut{}, "", invalid("Nothing was removed: confirm must be true.")
+			}
+			if err := h.svc.RemoveNamespaceIdentity(ctx, ns.ID, in.Identity); err != nil {
+				return namespaceOut{}, "", err
+			}
+			info, err := h.namespaceInfo(ctx, ns)
+			return namespaceOut{Namespace: info}, "Removed the identity from " + ns.Slug + ".", err
 		})
 }
