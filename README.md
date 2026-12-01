@@ -37,7 +37,8 @@ docker compose -f compose.example.yml up --build
 1. Open `http://<host>:8080/admin/` and sign in with the admin password.
 2. Add your remote MCP servers, choosing an auth mode for each.
 3. Create a namespace, tick the servers it should expose, and create an API key (shown once).
-4. Point an MCP client at `<CENTRALMCP_PUBLIC_URL>/n/<slug>/mcp` with the header `Authorization: Bearer <key>`. Tools appear as `<server>__<tool>`.
+4. Point an MCP client at `<CENTRALMCP_PUBLIC_URL>/mcp` with the header `Authorization: Bearer <key>`. The key selects the namespace, so every client uses the same URL. Tools appear as `<server>__<tool>`. `<CENTRALMCP_PUBLIC_URL>/n/<slug>/mcp` works as an alias; it also requires a key of that namespace.
+5. Optional: tick "Lazy tools" on a namespace to expose only `search_tools` and `call_tool` instead of every tool. A model finds a tool with `search_tools` (by name, description or server name) and runs it with `call_tool`.
 
 ## Develop
 

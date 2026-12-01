@@ -5,12 +5,12 @@
 </div>
 {{if .Data}}
 <table class="list">
-  <thead><tr><th>Name</th><th>Endpoint</th><th>Servers</th><th>Keys</th></tr></thead>
+  <thead><tr><th>Name</th><th>Alias URL</th><th>Servers</th><th>Keys</th></tr></thead>
   <tbody>
   {{range .Data}}
     <tr>
       <td><a href="/admin/namespaces/{{.ID}}">{{.Name}}</a></td>
-      <td><code>{{.Endpoint}}</code></td>
+      <td><code>{{.Alias}}</code></td>
       <td>{{.Servers}}</td>
       <td>{{.Keys}}</td>
     </tr>

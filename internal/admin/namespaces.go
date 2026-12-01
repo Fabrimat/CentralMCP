@@ -13,12 +13,18 @@ import (
 
 type namespaceRow struct {
 	*store.Namespace
-	Servers  int
-	Keys     int
-	Endpoint string
+	Servers int
+	Keys    int
+	Alias   string
 }
 
-func (a *Admin) endpoint(slug string) string {
+// endpoint is the single MCP endpoint: the API key selects the namespace.
+func (a *Admin) endpoint() string {
+	return strings.TrimRight(a.opts.PublicURL, "/") + "/mcp"
+}
+
+// alias is the per-namespace URL, which also requires a key of that namespace.
+func (a *Admin) alias(slug string) string {
 	return strings.TrimRight(a.opts.PublicURL, "/") + "/n/" + slug + "/mcp"
 }
 
@@ -41,7 +47,7 @@ func (a *Admin) listNamespaces(w http.ResponseWriter, r *http.Request) {
 			a.fail(w, r, err)
 			return
 		}
-		rows = append(rows, namespaceRow{Namespace: ns, Servers: len(svs), Keys: len(keys), Endpoint: a.endpoint(ns.Slug)})
+		rows = append(rows, namespaceRow{Namespace: ns, Servers: len(svs), Keys: len(keys), Alias: a.alias(ns.Slug)})
 	}
 	p := page{Title: "Namespaces", Nav: "namespaces", Data: rows}
 	if r.URL.Query().Get("deleted") != "" {
@@ -59,6 +65,7 @@ func (a *Admin) createNamespace(w http.ResponseWriter, r *http.Request) {
 		Slug:                 strings.TrimSpace(r.PostFormValue("slug")),
 		Name:                 strings.TrimSpace(r.PostFormValue("name")),
 		KeepUnavailableTools: r.PostFormValue("keep_unavailable_tools") != "",
+		LazyTools:            r.PostFormValue("lazy_tools") != "",
 	}
 	if err := a.store.CreateNamespace(r.Context(), ns); err != nil {
 		a.render(w, r, formStatus(err), "namespace_new",
@@ -79,6 +86,7 @@ type memberView struct {
 type namespaceView struct {
 	NS       *store.Namespace
 	Endpoint string
+	Alias    string
 	Servers  []memberView
 	Keys     []*store.APIKey
 	// NewKey is the plaintext of a key just created. It is shown once.
@@ -100,7 +108,7 @@ func (a *Admin) namespaceView(r *http.Request, ns *store.Namespace) (*namespaceV
 		in[m.ID] = true
 	}
 	health := a.upstreams.HealthAll()
-	v := &namespaceView{NS: ns, Endpoint: a.endpoint(ns.Slug)}
+	v := &namespaceView{NS: ns, Endpoint: a.endpoint(), Alias: a.alias(ns.Slug)}
 	for _, sv := range all {
 		v.Servers = append(v.Servers, memberView{ID: sv.ID, Name: sv.Name, Checked: in[sv.ID], State: health[sv.ID].State})
 	}
@@ -140,6 +148,7 @@ func (a *Admin) updateNamespace(w http.ResponseWriter, r *http.Request) {
 	updated.Slug = strings.TrimSpace(r.PostFormValue("slug"))
 	updated.Name = strings.TrimSpace(r.PostFormValue("name"))
 	updated.KeepUnavailableTools = r.PostFormValue("keep_unavailable_tools") != ""
+	updated.LazyTools = r.PostFormValue("lazy_tools") != ""
 	var ids []int64
 	for _, s := range r.PostForm["server"] {
 		id, err := strconv.ParseInt(s, 10, 64)

@@ -5,7 +5,7 @@ import (
 	"regexp"
 )
 
-// Namespace groups servers behind one MCP endpoint, /n/{slug}/mcp.
+// Namespace groups servers behind one MCP endpoint.
 type Namespace struct {
 	ID   int64
 	Slug string
@@ -13,16 +13,19 @@ type Namespace struct {
 	// KeepUnavailableTools keeps listing the tools of members that are
 	// unavailable, from their last-known-good lists.
 	KeepUnavailableTools bool
+	// LazyTools exposes search_tools and call_tool instead of every tool.
+	LazyTools bool
 }
 
-const namespaceColumns = "id, slug, name, keep_unavailable_tools"
+const namespaceColumns = "id, slug, name, keep_unavailable_tools, lazy_tools"
 
 func (ns *Namespace) scan(row interface{ Scan(...any) error }) error {
-	var keep int
-	if err := row.Scan(&ns.ID, &ns.Slug, &ns.Name, &keep); err != nil {
+	var keep, lazy int
+	if err := row.Scan(&ns.ID, &ns.Slug, &ns.Name, &keep, &lazy); err != nil {
 		return err
 	}
 	ns.KeepUnavailableTools = keep != 0
+	ns.LazyTools = lazy != 0
 	return nil
 }
 
@@ -51,8 +54,8 @@ func (s *Store) CreateNamespace(ctx context.Context, ns *Namespace) error {
 		return err
 	}
 	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO namespaces (slug, name, keep_unavailable_tools) VALUES (?, ?, ?)",
-		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools))
+		"INSERT INTO namespaces (slug, name, keep_unavailable_tools, lazy_tools) VALUES (?, ?, ?, ?)",
+		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), boolInt(ns.LazyTools))
 	if err != nil {
 		return mapErr(err)
 	}
@@ -60,14 +63,14 @@ func (s *Store) CreateNamespace(ctx context.Context, ns *Namespace) error {
 	return err
 }
 
-// UpdateNamespace writes the slug and name of the row with ns.ID.
+// UpdateNamespace writes the slug, name and options of the row with ns.ID.
 func (s *Store) UpdateNamespace(ctx context.Context, ns *Namespace) error {
 	if err := ns.validate(); err != nil {
 		return err
 	}
 	return affected(s.db.ExecContext(ctx,
-		"UPDATE namespaces SET slug = ?, name = ?, keep_unavailable_tools = ? WHERE id = ?",
-		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), ns.ID))
+		"UPDATE namespaces SET slug = ?, name = ?, keep_unavailable_tools = ?, lazy_tools = ? WHERE id = ?",
+		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), boolInt(ns.LazyTools), ns.ID))
 }
 
 // DeleteNamespace removes a namespace together with its server mappings and
