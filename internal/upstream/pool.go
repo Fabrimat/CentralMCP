@@ -81,7 +81,32 @@ type Pool struct {
 
 	mu     sync.Mutex
 	ups    map[int64]*upstream
+	policy map[int64]*policy // read per call, replaced by every Sync
 	closed bool
+}
+
+// policy is what the pool enforces on a server's calls: which tools may be
+// called and which keys of the results are redacted. It is kept apart from
+// the upstream's config because changing it must not restart the session.
+type policy struct {
+	allow, deny []string
+	redactor    *resultRedactor // nil: results are returned as they are
+}
+
+func newPolicy(sv *store.Server) *policy {
+	p := &policy{allow: append([]string(nil), sv.ToolsAllow...), deny: append([]string(nil), sv.ToolsDeny...)}
+	if sv.RedactResults {
+		p.redactor = newResultRedactor(sv.RedactKeys)
+	}
+	return p
+}
+
+// toolPolicy returns the current policy of a server. A server the pool does
+// not know has none, and then no call can be made anyway.
+func (p *Pool) toolPolicy(serverID int64) *policy {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.policy[serverID]
 }
 
 // New returns an empty pool; call Sync to load servers.
@@ -117,6 +142,7 @@ func New(opts Options) *Pool {
 		impl:   &mcp.Implementation{Name: "centralmcp", Version: opts.Version},
 		tokens: opts.Tokens,
 		ups:    map[int64]*upstream{},
+		policy: map[int64]*policy{},
 		events: newEventLog(eventLogSize),
 	}
 }
@@ -243,6 +269,7 @@ func (p *Pool) Sync(servers []*store.Server) {
 	seen := make(map[int64]bool, len(servers))
 	for _, sv := range servers {
 		seen[sv.ID] = true
+		p.policy[sv.ID] = newPolicy(sv)
 		var old *upstream
 		if o, ok := p.ups[sv.ID]; ok {
 			if sameConfig(o.cfg, sv) {
@@ -414,6 +441,12 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	if err != nil {
 		return nil, err
 	}
+	// The last line of defence of the tool filter: whatever registered the
+	// call, a tool the server's configuration hides is never forwarded.
+	pol := p.toolPolicy(serverID)
+	if pol != nil && !store.ToolAllowed(pol.allow, pol.deny, params.Name) {
+		return nil, ErrToolDisabled
+	}
 	cs, err := u.ensure(ctx)
 	if err != nil {
 		return nil, err
@@ -443,6 +476,9 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 		return nil, err
 	}
 	u.markSuccess()
+	if pol != nil && pol.redactor != nil {
+		pol.redactor.result(res)
+	}
 	return res, nil
 }
 
@@ -501,6 +537,12 @@ func sameConfig(a, b *store.Server) bool {
 	// The tool timeout is read per call; changing it must not restart the
 	// session.
 	ca.ToolTimeout, cb.ToolTimeout = 0, 0
+	// The tool filter and the redaction settings are enforced from the
+	// pool's policy, read per call, for the same reason.
+	ca.ToolsAllow, cb.ToolsAllow = nil, nil
+	ca.ToolsDeny, cb.ToolsDeny = nil, nil
+	ca.RedactResults, cb.RedactResults = false, false
+	ca.RedactKeys, cb.RedactKeys = nil, nil
 	if len(ca.StaticHeaders) == 0 {
 		ca.StaticHeaders = nil
 	}

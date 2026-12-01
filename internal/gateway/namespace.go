@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
@@ -27,7 +28,12 @@ type member struct {
 	enabled bool
 	// toolTimeout is the per-call timeout, 0 for none.
 	toolTimeout time.Duration
+	// allow and deny are the server's tool filter, over upstream names.
+	allow, deny []string
 }
+
+// exposes reports whether the tool filter lets the upstream tool through.
+func (m member) exposes(tool string) bool { return store.ToolAllowed(m.allow, m.deny, tool) }
 
 // registered is a tool currently exposed on the namespace server.
 type registered struct {
@@ -224,10 +230,16 @@ func (ns *namespace) unavailableTool(req mcp.Request) *mcp.CallToolResult {
 	return ns.unavailableByName(name)
 }
 
+// disabledResult is the tool error for a tool the server's tool filter
+// hides. It names the tool the caller asked for and nothing else.
+func disabledResult(serverName, tool string) *mcp.CallToolResult {
+	return toolError("tool %q of server %q is disabled by the gateway's configuration", tool, serverName)
+}
+
 // unavailableByName is the part of unavailableTool that needs no request:
 // the tool error for a name of a member server that is not available, or nil.
 func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
-	serverName, _, ok := strings.Cut(name, ToolSeparator)
+	serverName, tool, ok := strings.Cut(name, ToolSeparator)
 	if !ok {
 		return nil
 	}
@@ -235,6 +247,9 @@ func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
 	for _, m := range members {
 		if m.name != serverName {
 			continue
+		}
+		if !m.exposes(tool) {
+			return disabledResult(serverName, tool)
 		}
 		reason := "unavailable"
 		if h, ok := ns.g.pool.Health(m.id); ok {
@@ -314,6 +329,9 @@ func (ns *namespace) reconcile() {
 			tools, ok = ns.g.cats.tools(m.id, m.url)
 		}
 		for _, t := range tools {
+			if !m.exposes(t.Name) {
+				continue
+			}
 			exposed := *t // copy: the pool's values are shared
 			exposed.Name = m.name + ToolSeparator + t.Name
 			h := ns.callHandler(m.id, t.Name)
@@ -489,6 +507,11 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 				return outageResult(h), nil
 			}
 		}
+		// A registration that outlived a filter change: check the filter
+		// as it is now, not as it was when the tool was registered.
+		if m, ok := ns.member(serverID); ok && !m.exposes(toolName) {
+			return disabledResult(m.name, toolName), nil
+		}
 		params := &mcp.CallToolParams{Name: toolName}
 		if len(req.Params.Arguments) > 0 {
 			params.Arguments = json.RawMessage(req.Params.Arguments)
@@ -502,6 +525,10 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if errors.Is(err, upstream.ErrToolDisabled) {
+			name, _ := ns.member(serverID)
+			return disabledResult(name.name, toolName), nil
 		}
 		var rpcErr *jsonrpc.Error
 		if !unreachable(err) && errors.As(err, &rpcErr) {

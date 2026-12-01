@@ -73,10 +73,29 @@ type Server struct {
 	// server's session.
 	ToolTimeout int
 
+	// ToolsAllow and ToolsDeny are glob patterns (path.Match) over upstream
+	// tool names. A tool is exposed when ToolsAllow is empty or matches it,
+	// and ToolsDeny does not. They are read at exposure and call time, so
+	// changing them never restarts the server's session.
+	ToolsAllow []string
+	ToolsDeny  []string
+	// RedactResults replaces the values of sensitive keys in tool results
+	// with "[redacted]"; RedactKeys adds key names to the built-in ones.
+	RedactResults bool
+	RedactKeys    []string
+
 	Enabled   bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
+
+// Limits of the tool filter and the redaction keys.
+const (
+	MaxToolPatterns   = 100
+	MaxToolPatternLen = 128
+	MaxRedactKeys     = 50
+	MaxRedactKeyLen   = 64
+)
 
 // MaxToolTimeout is the largest tool timeout, in seconds (one day).
 const MaxToolTimeout = 86400
@@ -109,6 +128,15 @@ func (sv *Server) validate() error {
 	}
 	if sv.ToolTimeout < 0 || sv.ToolTimeout > MaxToolTimeout {
 		return invalid("tool timeout must be between 0 (none) and %d seconds", MaxToolTimeout)
+	}
+	if err := ValidateToolPatterns("allow", sv.ToolsAllow); err != nil {
+		return err
+	}
+	if err := ValidateToolPatterns("deny", sv.ToolsDeny); err != nil {
+		return err
+	}
+	if err := ValidateRedactKeys(sv.RedactKeys); err != nil {
+		return err
 	}
 	if sv.OAuthRedirectURI != "" {
 		if err := ValidateLoopbackRedirect(sv.OAuthRedirectURI); err != nil {
@@ -160,6 +188,15 @@ func encodeParams(p map[string]string) string {
 	return string(b)
 }
 
+// encodeList stores a list of strings as a JSON array, or "" when empty.
+func encodeList(l []string) string {
+	if len(l) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(l)
+	return string(b)
+}
+
 // sealedServer holds the sealed column values of a server.
 type sealedServer struct {
 	bearer, headers, clientSecret any
@@ -199,11 +236,13 @@ func (s *Store) CreateServer(ctx context.Context, sv *Server) error {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO servers
 		(name, url, transport, auth_mode, static_bearer_enc, static_headers_enc,
 		 oauth_client_id, oauth_client_secret_enc, oauth_scopes, enabled, created_at, updated_at,
-		 oauth_redirect_uri, oauth_authorize_params, tool_timeout)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 oauth_redirect_uri, oauth_authorize_params, tool_timeout,
+		 tools_allow, tools_deny, redact_results, redact_keys)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sv.Name, sv.URL, sv.Transport, sv.AuthMode, sealed.bearer, sealed.headers,
 		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts, ts,
-		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ToolTimeout)
+		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ToolTimeout,
+		encodeList(sv.ToolsAllow), encodeList(sv.ToolsDeny), sv.RedactResults, encodeList(sv.RedactKeys))
 	if err != nil {
 		return mapErr(err)
 	}
@@ -228,11 +267,13 @@ func (s *Store) UpdateServer(ctx context.Context, sv *Server) error {
 	err = affected(s.db.ExecContext(ctx, `UPDATE servers SET
 		name = ?, url = ?, transport = ?, auth_mode = ?, static_bearer_enc = ?, static_headers_enc = ?,
 		oauth_client_id = ?, oauth_client_secret_enc = ?, oauth_scopes = ?, enabled = ?, updated_at = ?,
-		oauth_redirect_uri = ?, oauth_authorize_params = ?, tool_timeout = ?
+		oauth_redirect_uri = ?, oauth_authorize_params = ?, tool_timeout = ?,
+		tools_allow = ?, tools_deny = ?, redact_results = ?, redact_keys = ?
 		WHERE id = ?`,
 		sv.Name, sv.URL, sv.Transport, sv.AuthMode, sealed.bearer, sealed.headers,
 		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts,
-		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ToolTimeout, sv.ID))
+		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ToolTimeout,
+		encodeList(sv.ToolsAllow), encodeList(sv.ToolsDeny), sv.RedactResults, encodeList(sv.RedactKeys), sv.ID))
 	if err != nil {
 		return err
 	}
@@ -248,7 +289,8 @@ func (s *Store) DeleteServer(ctx context.Context, id int64) error {
 
 const serverColumns = `s.id, s.name, s.url, s.transport, s.auth_mode, s.static_bearer_enc,
 	s.static_headers_enc, s.oauth_client_id, s.oauth_client_secret_enc, s.oauth_scopes,
-	s.enabled, s.created_at, s.updated_at, s.oauth_redirect_uri, s.oauth_authorize_params, s.tool_timeout`
+	s.enabled, s.created_at, s.updated_at, s.oauth_redirect_uri, s.oauth_authorize_params, s.tool_timeout,
+	s.tools_allow, s.tools_deny, s.redact_results, s.redact_keys`
 
 // GetServer returns the server with the given ID.
 func (s *Store) GetServer(ctx context.Context, id int64) (*Server, error) {
@@ -281,16 +323,30 @@ func (s *Store) scanServer(row rowScanner) (*Server, error) {
 		bearer, headers, clientSecret []byte
 		created, updated              int64
 		params                        string
+		allow, deny, redactKeys       string
 	)
 	err := row.Scan(&sv.ID, &sv.Name, &sv.URL, &sv.Transport, &sv.AuthMode, &bearer,
 		&headers, &sv.OAuthClientID, &clientSecret, &sv.OAuthScopes,
-		&sv.Enabled, &created, &updated, &sv.OAuthRedirectURI, &params, &sv.ToolTimeout)
+		&sv.Enabled, &created, &updated, &sv.OAuthRedirectURI, &params, &sv.ToolTimeout,
+		&allow, &deny, &sv.RedactResults, &redactKeys)
 	if err != nil {
 		return nil, mapErr(err)
 	}
 	if params != "" {
 		if err := json.Unmarshal([]byte(params), &sv.OAuthAuthorizeParams); err != nil {
 			return nil, fmt.Errorf("server %d oauth_authorize_params: %w", sv.ID, err)
+		}
+	}
+	for _, f := range []struct {
+		col  string
+		text string
+		dst  *[]string
+	}{{"tools_allow", allow, &sv.ToolsAllow}, {"tools_deny", deny, &sv.ToolsDeny}, {"redact_keys", redactKeys, &sv.RedactKeys}} {
+		if f.text == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(f.text), f.dst); err != nil {
+			return nil, fmt.Errorf("server %d %s: %w", sv.ID, f.col, err)
 		}
 	}
 	sv.CreatedAt, sv.UpdatedAt = fromUnix(created), fromUnix(updated)

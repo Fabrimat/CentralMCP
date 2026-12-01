@@ -71,6 +71,9 @@ var (
 	ErrUnknownServer = errors.New("upstream: unknown server")
 	// ErrDisabled is returned for a disabled server.
 	ErrDisabled = errors.New("upstream: server is disabled")
+	// ErrToolDisabled is returned for a call to a tool the server's tool
+	// filter hides. The call is never forwarded.
+	ErrToolDisabled = errors.New("upstream: tool is disabled by the gateway's configuration")
 	// ErrNeedsAuth is returned for an oauth server that is not connected.
 	ErrNeedsAuth = errors.New("upstream: server needs authorization")
 	// ErrUnavailable wraps the last error of a server that is waiting to

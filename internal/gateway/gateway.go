@@ -139,7 +139,8 @@ func (g *Gateway) Reload(ctx context.Context) error {
 		}
 		for _, sv := range svs {
 			members[ns.ID] = append(members[ns.ID], member{id: sv.ID, name: sv.Name, url: sv.URL, enabled: sv.Enabled,
-				toolTimeout: time.Duration(sv.ToolTimeout) * time.Second})
+				toolTimeout: time.Duration(sv.ToolTimeout) * time.Second,
+				allow:       sv.ToolsAllow, deny: sv.ToolsDeny})
 		}
 	}
 
