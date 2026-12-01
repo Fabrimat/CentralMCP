@@ -117,6 +117,7 @@ func TestServerValidation(t *testing.T) {
 		{"space in name", func(sv *Server) { sv.Name = "a b" }},
 		{"relative url", func(sv *Server) { sv.URL = "/mcp" }},
 		{"ftp url", func(sv *Server) { sv.URL = "ftp://host/mcp" }},
+		{"userinfo in url", func(sv *Server) { sv.URL = "https://user:pass@host/mcp" }},
 		{"unknown transport", func(sv *Server) { sv.Transport = "stdio" }},
 		{"empty transport", func(sv *Server) { sv.Transport = "" }},
 		{"unknown auth mode", func(sv *Server) { sv.AuthMode = "auto" }},

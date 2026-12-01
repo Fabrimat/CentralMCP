@@ -91,7 +91,12 @@ Rules:
 ## Runtime behaviour
 
 - Upstream sessions are opened lazily on first use and kept alive; on failure they reconnect with capped exponential backoff.
-- Health per server: `ok`, `degraded` (last call failed, retrying), `down`, `needs_auth`, `disabled`, with last error and last success time. Kept in memory, shown in the admin UI and in `/healthz` summary.
+- Health per server: `ok`, `degraded` (last call failed, retrying), `down`, `needs_auth`, `disabled`, and `idle` (enabled but never used yet: sessions are lazy, so neither `ok` nor `down` would be true), with last error and last success time. Kept in memory, shown in the admin UI and in `/healthz` summary.
+  - A lost session or a failed call makes a server `degraded`; it turns `down` after a few failed reconnects, and at once when the upstream answers 401/403. Reconnects continue in the background with capped backoff; while waiting, calls fail fast instead of blocking.
+  - Only transport failures change health. A tool returning an error, a JSON-RPC error and a caller cancelling are answers, not outages. A failed `tools/call` is never retried, since it may have run upstream.
+  - `/healthz` returns 503 only when the process or the database is unhealthy; upstream counts are informational, so an upstream outage never restarts the gateway.
+- Static credentials are sent only when `auth_mode` is `static`, and only to the server's own scheme and host, never to a redirect target on another origin.
+- Some MCP servers carry a secret in their URL. URLs in stored and logged error text are reduced to scheme and host; server URLs may not contain `user:password`.
 - Tool lists are cached per server, refreshed on connect, on `notifications/tools/list_changed`, and by a slow periodic refresh. A namespace `tools/list` is the union of its healthy servers' cached lists; unavailable servers are skipped and logged, not fatal.
 - Tool names are exposed as `<server>__<tool>` (compatible with existing clients). `tools/call` splits on the first `__`.
   Server names are therefore restricted to letters, digits and single `-` or `_` (no `__`), at most 64 characters.
