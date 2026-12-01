@@ -127,6 +127,38 @@ func TestPrivateHandlerMountsPublicRoutes(t *testing.T) {
 	}
 }
 
+func TestAdminMCPMounting(t *testing.T) {
+	db := pingerFunc(func(context.Context) error { return nil })
+	say := func(body string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) })
+	}
+	serve := func(h http.Handler, method, path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		return rec
+	}
+
+	// Off: 404, not the admin UI's redirect to the login page.
+	off := New(Deps{DB: db, Admin: say("admin")})
+	if rec := serve(off, "POST", "/admin/mcp"); rec.Code != http.StatusNotFound {
+		t.Fatalf("disabled: %d", rec.Code)
+	}
+	if rec := serve(off, "GET", "/admin/other"); rec.Body.String() != "admin" {
+		t.Fatalf("admin UI not mounted: %q", rec.Body.String())
+	}
+
+	// On: the endpoint, not the admin UI, answers /admin/mcp.
+	on := New(Deps{DB: db, Admin: say("admin"), AdminMCP: say("mcp")})
+	for _, m := range []string{"GET", "POST", "DELETE"} {
+		if rec := serve(on, m, "/admin/mcp"); rec.Body.String() != "mcp" {
+			t.Fatalf("%s /admin/mcp: %q", m, rec.Body.String())
+		}
+	}
+	if rec := serve(on, "GET", "/admin/servers"); rec.Body.String() != "admin" {
+		t.Fatalf("admin UI shadowed: %q", rec.Body.String())
+	}
+}
+
 func TestPrivateHandlerMountsTheGatewayOnBothPaths(t *testing.T) {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	h := New(Deps{DB: pingerFunc(func(context.Context) error { return nil }), Gateway: ok})

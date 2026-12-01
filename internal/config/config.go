@@ -41,6 +41,8 @@ type Config struct {
 	// provider fetches <PublicURL>/oauth/client-metadata.json itself, so
 	// that path must be reachable by it.
 	OAuthCIMD bool
+	// AdminMCP turns on the admin MCP endpoint at /admin/mcp. Default off.
+	AdminMCP bool
 }
 
 // Load reads the configuration from the environment.
@@ -63,6 +65,14 @@ func load(getenv func(string) string) (*Config, error) {
 			errs = append(errs, fmt.Errorf("CENTRALMCP_OAUTH_CIMD must be true or false, got %q", v))
 		}
 		cfg.OAuthCIMD = b
+	}
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_ADMIN_MCP")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_ADMIN_MCP must be true or false, got %q", v))
+		}
+		cfg.AdminMCP = b
 	}
 
 	rawURL := valueOr(getenv("CENTRALMCP_PUBLIC_URL"), "http://localhost:8080")

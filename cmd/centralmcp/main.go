@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/Fabrimat/CentralMCP/internal/admin"
+	"github.com/Fabrimat/CentralMCP/internal/adminmcp"
 	"github.com/Fabrimat/CentralMCP/internal/config"
+	"github.com/Fabrimat/CentralMCP/internal/control"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
 	"github.com/Fabrimat/CentralMCP/internal/notify"
@@ -136,15 +138,26 @@ func run() error {
 		Version:          version,
 		OAuth:            tokens,
 		OAuthRedirectURI: cfg.OAuthRedirectURI(),
+		AdminMCP:         cfg.AdminMCP,
 	})
 	if err != nil {
 		return err
 	}
 
+	// The admin MCP endpoint is off unless switched on. It writes through
+	// the same layer as the web admin.
+	var adminMCP *adminmcp.Handler
+	if cfg.AdminMCP {
+		svc := &control.Service{Store: db, Upstreams: pool, OAuth: tokens, Reloader: gw}
+		adminMCP = adminmcp.New(svc, db, adminmcp.Options{Version: version, PublicURL: cfg.PublicURL.String()})
+		defer adminMCP.Close()
+		slog.Info("admin MCP endpoint enabled", "path", "/admin/mcp")
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		Handler: httpserver.New(httpserver.Deps{
-			DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, OAuthCallback: tokens.CallbackHandler(),
+			DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, AdminMCP: adminMCPHandler(adminMCP), OAuthCallback: tokens.CallbackHandler(),
 			OAuthClientMetadata: tokens.ClientMetadataHandler(),
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -166,6 +179,9 @@ func run() error {
 		// End the MCP sessions first: their event streams would otherwise
 		// keep Shutdown waiting until its timeout.
 		gw.Close()
+		if adminMCP != nil {
+			adminMCP.Close()
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)
@@ -179,4 +195,13 @@ func cimdURL(cfg *config.Config) string {
 		return ""
 	}
 	return oauth.ClientMetadataURL(cfg.PublicURL.String())
+}
+
+// adminMCPHandler avoids a non-nil interface holding a nil pointer, which
+// would mount the endpoint when it is switched off.
+func adminMCPHandler(h *adminmcp.Handler) http.Handler {
+	if h == nil {
+		return nil
+	}
+	return h
 }

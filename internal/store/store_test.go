@@ -172,6 +172,7 @@ func TestMigrateConcurrent(t *testing.T) {
 func TestMigrateAppliesInOrderAndRollsBackFailures(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
+	setApplied(t, s, 1, 2, 3, 4, 6) // the fake tree below has no 0005
 	base := len(appliedVersions(t, s))
 
 	// The versions already applied must all be known to the binary.
@@ -323,8 +324,9 @@ func TestMigrateRefusesAnUnknownAppliedVersion(t *testing.T) {
 }
 
 func TestMigrateLateMigrationFailureRollsBackAndRetries(t *testing.T) {
-	s := newTestStore(t) // 1-4 and 6 recorded
+	s := newTestStore(t)
 	ctx := context.Background()
+	setApplied(t, s, 1, 2, 3, 4, 6) // a database that has 0006 but not 0005
 	// 0005 conflicts with the column 0006 already added: all of it rolls back.
 	bad := numberedFS(6, map[string]string{
 		"0005_m.sql": "CREATE TABLE half (id INTEGER); ALTER TABLE namespaces ADD COLUMN lazy_tools INTEGER;",

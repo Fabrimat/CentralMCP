@@ -33,6 +33,11 @@ type Deps struct {
 	Gateway http.Handler
 	// Admin serves /admin/. Optional.
 	Admin http.Handler
+	// AdminMCP serves /admin/mcp. Optional: when it is nil the path answers
+	// 404 (it would otherwise fall to the admin UI, which sends a redirect
+	// to the login page). It authenticates with an admin API key and must
+	// not sit behind the admin session wrapper.
+	AdminMCP http.Handler
 	// OAuthCallback serves /oauth/callback. Optional.
 	OAuthCallback http.Handler
 	// OAuthClientMetadata serves /oauth/client-metadata.json. Optional.
@@ -76,8 +81,15 @@ func New(d Deps) http.Handler {
 	if d.OAuthClientMetadata != nil {
 		mux.Handle("/oauth/client-metadata.json", d.OAuthClientMetadata)
 	}
+	if d.AdminMCP != nil {
+		// More specific than "/admin/", so the session wrapper never sees it.
+		mux.Handle("/admin/mcp", d.AdminMCP)
+	}
 	if d.Admin != nil {
 		mux.Handle("/admin/", d.Admin)
+		if d.AdminMCP == nil {
+			mux.Handle("/admin/mcp", http.NotFoundHandler())
+		}
 		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/admin/", http.StatusSeeOther)
 		})

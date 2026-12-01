@@ -1,0 +1,161 @@
+package adminmcp
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/Fabrimat/CentralMCP/internal/control"
+	"github.com/Fabrimat/CentralMCP/internal/store"
+)
+
+type createServerIn struct {
+	Name                 string            `json:"name" jsonschema:"server name: letters, digits, single '-' or '_', at most 64 characters. Tools are exposed as <name>__<tool>"`
+	URL                  string            `json:"url" jsonschema:"absolute http(s) URL of the upstream MCP endpoint, without user:password"`
+	AuthMode             string            `json:"auth_mode" jsonschema:"none, static (bearer token and/or headers) or oauth"`
+	Transport            string            `json:"transport,omitempty" jsonschema:"streamable_http (default) or sse"`
+	Enabled              *bool             `json:"enabled,omitempty" jsonschema:"default true"`
+	StaticBearer         string            `json:"static_bearer,omitempty" jsonschema:"static auth: bearer token (write-only)"`
+	StaticHeaders        map[string]string `json:"static_headers,omitempty" jsonschema:"static auth: extra request headers, name to value (write-only; reserved transport headers are refused)"`
+	OAuthClientID        string            `json:"oauth_client_id,omitempty" jsonschema:"oauth: client ID, for providers without dynamic registration"`
+	OAuthClientSecret    string            `json:"oauth_client_secret,omitempty" jsonschema:"oauth: client secret (write-only)"`
+	OAuthScopes          string            `json:"oauth_scopes,omitempty" jsonschema:"oauth: space separated scopes"`
+	OAuthRedirectURI     string            `json:"oauth_redirect_uri,omitempty" jsonschema:"oauth: loopback redirect URI (http on 127.0.0.1, localhost or [::1]) for providers that accept only those"`
+	OAuthAuthorizeParams map[string]string `json:"oauth_authorize_params,omitempty" jsonschema:"oauth: extra authorization request parameters, for example prompt=consent"`
+}
+
+type updateServerIn struct {
+	Name                 string            `json:"name" jsonschema:"the server to change"`
+	NewName              *string           `json:"new_name,omitempty" jsonschema:"rename the server"`
+	URL                  *string           `json:"url,omitempty"`
+	AuthMode             *string           `json:"auth_mode,omitempty" jsonschema:"none, static or oauth. Changing it drops the secrets of the mode left; leaving oauth, or changing the URL or client, drops the OAuth tokens"`
+	Transport            *string           `json:"transport,omitempty" jsonschema:"streamable_http or sse"`
+	Enabled              *bool             `json:"enabled,omitempty"`
+	StaticBearer         string            `json:"static_bearer,omitempty" jsonschema:"set the bearer token (write-only). Omit to keep the stored one"`
+	ClearStaticBearer    bool              `json:"clear_static_bearer,omitempty" jsonschema:"remove the stored bearer token"`
+	StaticHeaders        map[string]string `json:"static_headers,omitempty" jsonschema:"replace the static headers (write-only). Omit to keep the stored ones"`
+	ClearStaticHeaders   bool              `json:"clear_static_headers,omitempty" jsonschema:"remove the stored static headers"`
+	OAuthClientID        *string           `json:"oauth_client_id,omitempty"`
+	OAuthClientSecret    string            `json:"oauth_client_secret,omitempty" jsonschema:"set the client secret (write-only). Omit to keep the stored one"`
+	ClearOAuthSecret     bool              `json:"clear_oauth_client_secret,omitempty" jsonschema:"remove the stored client secret"`
+	OAuthScopes          *string           `json:"oauth_scopes,omitempty"`
+	OAuthRedirectURI     *string           `json:"oauth_redirect_uri,omitempty" jsonschema:"loopback redirect URI; an empty string removes it"`
+	OAuthAuthorizeParams map[string]string `json:"oauth_authorize_params,omitempty" jsonschema:"replace the extra authorization parameters; an empty object removes them. Omit to keep them"`
+}
+
+type serverOut struct {
+	Server serverInfo   `json:"server"`
+	Config serverConfig `json:"config"`
+}
+
+type setEnabledIn struct {
+	Name    string `json:"name" jsonschema:"the server name"`
+	Enabled bool   `json:"enabled"`
+}
+
+type deleteIn struct {
+	Name    string `json:"name" jsonschema:"the server name"`
+	Confirm bool   `json:"confirm" jsonschema:"must be true: the server, its OAuth tokens and its namespace memberships are removed"`
+}
+
+func (h *Handler) serverResult(ctx context.Context, sv *store.Server) serverOut {
+	return serverOut{
+		Server: h.serverInfo(sv, h.svc.Upstreams.HealthAll()[sv.ID]),
+		Config: h.serverConfig(ctx, sv),
+	}
+}
+
+func (h *Handler) registerServerTools() {
+	tool(h, "create_server",
+		"Add an upstream MCP server and connect to it. auth_mode is required. Secrets are write-only and never returned.",
+		false, func(ctx context.Context, in createServerIn) (serverOut, string, error) {
+			if in.AuthMode == "" {
+				return serverOut{}, "", invalid("auth_mode is required: none, static or oauth.")
+			}
+			transport := store.Transport(in.Transport)
+			if in.Transport == "" {
+				transport = store.TransportStreamableHTTP
+			}
+			enabled := true
+			if in.Enabled != nil {
+				enabled = *in.Enabled
+			}
+			mode := store.AuthMode(in.AuthMode)
+			if !mode.Valid() {
+				return serverOut{}, "", invalid("auth_mode must be none, static or oauth.")
+			}
+			sv, err := h.svc.CreateServer(ctx, control.ServerInput{
+				Name: &in.Name, URL: &in.URL, Transport: &transport, AuthMode: &mode, Enabled: &enabled,
+				OAuthClientID: &in.OAuthClientID, OAuthScopes: &in.OAuthScopes, OAuthRedirectURI: &in.OAuthRedirectURI,
+				OAuthAuthorizeParams: in.OAuthAuthorizeParams,
+				StaticBearer:         in.StaticBearer, StaticHeaders: in.StaticHeaders, OAuthClientSecret: in.OAuthClientSecret,
+			})
+			if err != nil {
+				return serverOut{}, "", err
+			}
+			return h.serverResult(ctx, sv), fmt.Sprintf("Created %s.", sv.Name), nil
+		})
+
+	tool(h, "update_server",
+		"Change a server. Only the fields you send change; secrets are write-only (send a value to set, the clear_ flag to remove, nothing to keep). The gateway applies the change at once.",
+		false, func(ctx context.Context, in updateServerIn) (serverOut, string, error) {
+			sv, err := h.svc.ServerByName(ctx, in.Name)
+			if err != nil {
+				return serverOut{}, "", err
+			}
+			ci := control.ServerInput{
+				Name: in.NewName, URL: in.URL, Enabled: in.Enabled,
+				OAuthClientID: in.OAuthClientID, OAuthScopes: in.OAuthScopes, OAuthRedirectURI: in.OAuthRedirectURI,
+				OAuthAuthorizeParams: in.OAuthAuthorizeParams,
+				StaticBearer:         in.StaticBearer, ClearBearer: in.ClearStaticBearer,
+				StaticHeaders: in.StaticHeaders, ClearHeaders: in.ClearStaticHeaders,
+				OAuthClientSecret: in.OAuthClientSecret, ClearClientSecret: in.ClearOAuthSecret,
+			}
+			if in.Transport != nil {
+				t := store.Transport(*in.Transport)
+				ci.Transport = &t
+			}
+			if in.AuthMode != nil {
+				m := store.AuthMode(*in.AuthMode)
+				ci.AuthMode = &m
+			}
+			updated, _, err := h.svc.UpdateServer(ctx, sv.ID, ci)
+			if err != nil {
+				return serverOut{}, "", err
+			}
+			return h.serverResult(ctx, updated), fmt.Sprintf("Updated %s.", updated.Name), nil
+		})
+
+	tool(h, "set_server_enabled",
+		"Enable or disable a server. A disabled server is not connected and its tools disappear from namespaces.",
+		false, func(ctx context.Context, in setEnabledIn) (serverOut, string, error) {
+			sv, err := h.svc.ServerByName(ctx, in.Name)
+			if err != nil {
+				return serverOut{}, "", err
+			}
+			updated, err := h.svc.SetServerEnabled(ctx, sv.ID, in.Enabled)
+			if err != nil {
+				return serverOut{}, "", err
+			}
+			state := "disabled"
+			if in.Enabled {
+				state = "enabled"
+			}
+			return h.serverResult(ctx, updated), fmt.Sprintf("%s is %s.", updated.Name, state), nil
+		})
+
+	tool(h, "delete_server",
+		"Delete a server, its OAuth tokens and its namespace memberships. Irreversible: confirm must be true.",
+		false, func(ctx context.Context, in deleteIn) (ack, string, error) {
+			sv, err := h.svc.ServerByName(ctx, in.Name)
+			if err != nil {
+				return ack{}, "", err
+			}
+			if !in.Confirm {
+				return ack{}, "", invalid("Nothing was deleted: confirm must be true.")
+			}
+			if err := h.svc.DeleteServer(ctx, sv.ID); err != nil {
+				return ack{}, "", err
+			}
+			return ack{OK: true, Message: "Deleted."}, fmt.Sprintf("Deleted %s.", sv.Name), nil
+		})
+}

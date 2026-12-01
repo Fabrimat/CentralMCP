@@ -1,0 +1,124 @@
+package control
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/Fabrimat/CentralMCP/internal/store"
+)
+
+// NamespaceInput describes a change to a namespace. Nil fields keep the
+// stored value.
+type NamespaceInput struct {
+	Slug *string
+	Name *string
+	// Keep is the "keep listing tools of unavailable servers" flag.
+	Keep *bool
+	// Lazy is the lazy tools mode flag.
+	Lazy *bool
+	// Servers replaces the member list when non-nil (an empty list removes
+	// every member).
+	Servers *[]int64
+}
+
+// CreateNamespace stores a namespace and reloads the gateway. Its members
+// are set separately.
+func (s *Service) CreateNamespace(ctx context.Context, in NamespaceInput) (*store.Namespace, error) {
+	ns := &store.Namespace{KeepUnavailableTools: true}
+	applyNamespace(ns, in)
+	if err := s.Store.CreateNamespace(ctx, ns); err != nil {
+		return ns, fromStore(err)
+	}
+	if in.Servers != nil {
+		if err := s.Store.SetNamespaceServers(ctx, ns.ID, *in.Servers); err != nil {
+			// The namespace is stored either way: apply it.
+			_ = s.reload(ctx)
+			return ns, fromStore(err)
+		}
+	}
+	return ns, s.reload(ctx)
+}
+
+func applyNamespace(ns *store.Namespace, in NamespaceInput) {
+	if in.Slug != nil {
+		ns.Slug = strings.TrimSpace(*in.Slug)
+	}
+	if in.Name != nil {
+		ns.Name = strings.TrimSpace(*in.Name)
+	}
+	if in.Keep != nil {
+		ns.KeepUnavailableTools = *in.Keep
+	}
+	if in.Lazy != nil {
+		ns.LazyTools = *in.Lazy
+	}
+}
+
+// UpdateNamespace merges in into the stored namespace and reloads the
+// gateway once, also when the members could not be set after the rest was
+// stored. The returned namespace is the stored one after the change (or as
+// it was, when nothing was stored).
+func (s *Service) UpdateNamespace(ctx context.Context, id int64, in NamespaceInput) (*store.Namespace, error) {
+	ns, err := s.Store.GetNamespace(ctx, id)
+	if err != nil {
+		return nil, fromStore(err)
+	}
+	updated := *ns
+	applyNamespace(&updated, in)
+	if err := s.Store.UpdateNamespace(ctx, &updated); err != nil {
+		return ns, fromStore(err)
+	}
+	var setErr error
+	if in.Servers != nil {
+		setErr = s.Store.SetNamespaceServers(ctx, ns.ID, *in.Servers)
+	}
+	reloadErr := s.reload(ctx)
+	if setErr != nil {
+		return &updated, fromStore(setErr)
+	}
+	return &updated, reloadErr
+}
+
+// DeleteNamespace removes a namespace with its keys.
+func (s *Service) DeleteNamespace(ctx context.Context, id int64) error {
+	if err := s.Store.DeleteNamespace(ctx, id); err != nil {
+		return fromStore(err)
+	}
+	return s.reload(ctx)
+}
+
+// NamespaceBySlug returns a stored namespace.
+func (s *Service) NamespaceBySlug(ctx context.Context, slug string) (*store.Namespace, error) {
+	ns, err := s.Store.GetNamespaceBySlug(ctx, slug)
+	if err != nil {
+		if Is(fromStore(err), KindNotFound) {
+			return nil, &Error{Kind: KindNotFound, Msg: fmt.Sprintf("No namespace %q.", slug), Err: err}
+		}
+		return nil, fromStore(err)
+	}
+	return ns, nil
+}
+
+// CreateAPIKey creates a key for a namespace. The plaintext is returned once
+// and cannot be retrieved again. Keys need no gateway reload: they are
+// checked against the store per request.
+func (s *Service) CreateAPIKey(ctx context.Context, namespaceID int64, name string) (*store.APIKey, string, error) {
+	k, plain, err := s.Store.CreateAPIKey(ctx, namespaceID, strings.TrimSpace(name))
+	if err != nil {
+		return nil, "", fromStore(err)
+	}
+	return k, plain, nil
+}
+
+// RevokeAPIKey deletes a key, which must belong to the namespace.
+func (s *Service) RevokeAPIKey(ctx context.Context, namespaceID, keyID int64) error {
+	k, err := s.Store.GetAPIKey(ctx, keyID)
+	if err != nil || k.NamespaceID != namespaceID {
+		return &Error{Kind: KindNotFound, Msg: "No such key in this namespace.", Err: err}
+	}
+	if err := s.Store.DeleteAPIKey(ctx, keyID); err != nil && !Is(fromStore(err), KindNotFound) {
+		return fromStore(err)
+	}
+	return nil
+}

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Fabrimat/CentralMCP/internal/control"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
@@ -61,18 +62,15 @@ func (a *Admin) newNamespace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) createNamespace(w http.ResponseWriter, r *http.Request) {
-	ns := &store.Namespace{
-		Slug:                 strings.TrimSpace(r.PostFormValue("slug")),
-		Name:                 strings.TrimSpace(r.PostFormValue("name")),
-		KeepUnavailableTools: r.PostFormValue("keep_unavailable_tools") != "",
-		LazyTools:            r.PostFormValue("lazy_tools") != "",
-	}
-	if err := a.store.CreateNamespace(r.Context(), ns); err != nil {
+	slug, name := strings.TrimSpace(r.PostFormValue("slug")), strings.TrimSpace(r.PostFormValue("name"))
+	keep := r.PostFormValue("keep_unavailable_tools") != ""
+	lazy := r.PostFormValue("lazy_tools") != ""
+	ns, err := a.svc().CreateNamespace(r.Context(), control.NamespaceInput{Slug: &slug, Name: &name, Keep: &keep, Lazy: &lazy})
+	if err != nil && !control.Is(err, control.KindReload) {
 		a.render(w, r, formStatus(err), "namespace_new",
 			page{Title: "New namespace", Nav: "namespaces", Data: ns, Error: formMessage(err)})
 		return
 	}
-	a.reload(r.Context())
 	http.Redirect(w, r, fmt.Sprintf("/admin/namespaces/%d?saved=1", ns.ID), http.StatusSeeOther)
 }
 
@@ -144,12 +142,10 @@ func (a *Admin) updateNamespace(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
 	}
-	updated := *ns
-	updated.Slug = strings.TrimSpace(r.PostFormValue("slug"))
-	updated.Name = strings.TrimSpace(r.PostFormValue("name"))
-	updated.KeepUnavailableTools = r.PostFormValue("keep_unavailable_tools") != ""
-	updated.LazyTools = r.PostFormValue("lazy_tools") != ""
-	var ids []int64
+	slug, name := strings.TrimSpace(r.PostFormValue("slug")), strings.TrimSpace(r.PostFormValue("name"))
+	keep := r.PostFormValue("keep_unavailable_tools") != ""
+	lazy := r.PostFormValue("lazy_tools") != ""
+	ids := []int64{}
 	for _, s := range r.PostForm["server"] {
 		id, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
@@ -159,14 +155,14 @@ func (a *Admin) updateNamespace(w http.ResponseWriter, r *http.Request) {
 		ids = append(ids, id)
 	}
 
-	err := a.store.UpdateNamespace(r.Context(), &updated)
-	if err == nil {
-		err = a.store.SetNamespaceServers(r.Context(), ns.ID, ids)
-		// The rename is stored either way: apply it.
-		a.reload(r.Context())
-		ns = &updated
-	}
-	if err != nil {
+	// The rename is stored even when the members are not: the service
+	// applies it with one reload either way.
+	updated, err := a.svc().UpdateNamespace(r.Context(), ns.ID,
+		control.NamespaceInput{Slug: &slug, Name: &name, Keep: &keep, Lazy: &lazy, Servers: &ids})
+	if err != nil && !control.Is(err, control.KindReload) {
+		if updated != nil {
+			ns = updated
+		}
 		v, verr := a.namespaceView(r, ns)
 		if verr != nil {
 			a.fail(w, r, verr)
@@ -183,11 +179,10 @@ func (a *Admin) deleteNamespace(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := a.store.DeleteNamespace(r.Context(), ns.ID); err != nil {
+	if err := a.svc().DeleteNamespace(r.Context(), ns.ID); err != nil && !control.Is(err, control.KindReload) {
 		a.fail(w, r, err)
 		return
 	}
-	a.reload(r.Context())
 	http.Redirect(w, r, "/admin/namespaces?deleted=1", http.StatusSeeOther)
 }
 
@@ -198,7 +193,7 @@ func (a *Admin) createKey(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_, plain, err := a.store.CreateAPIKey(r.Context(), ns.ID, strings.TrimSpace(r.PostFormValue("key_name")))
+	_, plain, err := a.svc().CreateAPIKey(r.Context(), ns.ID, r.PostFormValue("key_name"))
 	v, verr := a.namespaceView(r, ns)
 	if verr != nil {
 		a.fail(w, r, verr)
@@ -225,12 +220,11 @@ func (a *Admin) deleteKey(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	k, err := a.store.GetAPIKey(r.Context(), kid)
-	if err != nil || k.NamespaceID != ns.ID {
-		http.NotFound(w, r)
-		return
-	}
-	if err := a.store.DeleteAPIKey(r.Context(), kid); err != nil && !errors.Is(err, store.ErrNotFound) {
+	if err := a.svc().RevokeAPIKey(r.Context(), ns.ID, kid); err != nil {
+		if control.Is(err, control.KindNotFound) {
+			http.NotFound(w, r)
+			return
+		}
 		a.fail(w, r, err)
 		return
 	}

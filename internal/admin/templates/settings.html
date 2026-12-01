@@ -1,0 +1,48 @@
+{{define "content"}}
+{{$v := .Data}}
+<div class="heading"><h1>Settings</h1></div>
+
+<section class="card">
+  <h2>Admin API keys</h2>
+  <p>Keys for the admin MCP endpoint <code>{{$v.Endpoint}}</code>, which lets an MCP client manage servers, namespaces and namespace keys. They open nothing else, and namespace keys do not open it.
+  {{if $v.MCPEnabled}}The endpoint is on.{{else}}The endpoint is off: set <code>CENTRALMCP_ADMIN_MCP=true</code> and restart to turn it on.{{end}}</p>
+
+  {{if $v.NewKey}}
+  <div class="newkey">
+    <p>Copy it now: it is not stored and will not be shown again.</p>
+    <input class="key" value="{{$v.NewKey}}" readonly aria-label="New admin API key">
+    <p class="hint">Clients send it as <code>Authorization: Bearer &lt;key&gt;</code> to the endpoint above.</p>
+  </div>
+  {{end}}
+
+  {{if $v.Keys}}
+  <table class="list">
+    <thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+    <tbody>
+    {{range $v.Keys}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td><code>{{.Prefix}}...</code></td>
+        <td>{{ago .CreatedAt}}</td>
+        <td>{{ago .LastUsedAt}}</td>
+        <td>
+          <form method="post" action="/admin/settings/keys/{{.ID}}/delete" hx-confirm="Revoke {{.Name}}? Clients using it are refused from their next request.">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <button type="submit" class="danger small">Revoke</button>
+          </form>
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No admin keys yet.</p>
+  {{end}}
+  <form method="post" action="/admin/settings/keys" class="inline">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="key_name">New key name</label>
+    <input id="key_name" name="key_name" required placeholder="automation">
+    <button type="submit">Create key</button>
+  </form>
+</section>
+{{end}}
