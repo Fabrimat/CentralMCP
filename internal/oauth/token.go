@@ -339,6 +339,10 @@ var terminalCodes = map[string]bool{
 	"invalid_grant": true, "invalid_client": true, "unauthorized_client": true, "invalid_target": true,
 }
 
+// TerminalCode reports whether an error code from Status.LastErrorCode ends
+// the grant or client for good.
+func TerminalCode(code string) bool { return terminalCodes[code] }
+
 // classify sorts a refresh error. invalid_grant, invalid_client,
 // unauthorized_client and invalid_target end the grant at once. A 400 or 401
 // without an error code (blank, not JSON, or JSON without an "error" field)
@@ -402,6 +406,11 @@ var (
 func sanitizeText(s string, n int) string {
 	return redactTokens(cleanText(s, n))
 }
+
+// SanitizeText is sanitizeText for other packages: provider or upstream text
+// made fit to show a monitor (control characters replaced, token-shaped runs
+// redacted, cut to n runes).
+func SanitizeText(s string, n int) string { return sanitizeText(s, n) }
 
 var (
 	urlRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]*`)

@@ -72,6 +72,43 @@ See `docs/design.md`.
 
 With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them, and moving a server to another host requires re-entering or clearing its secrets. See `docs/design.md`.
 
+## Health command
+
+`docker exec centralmcp /centralmcp health` prints one line per server, `OK|WARN|FAIL <server>: <reason>`, and a summary; `--json` prints the full status, a `findings` array and `status` (`ok`, `problems`, `unreachable`). It reads a read-only unix socket, `<CENTRALMCP_DATA_DIR>/control.sock` (mode 0600, not on any TCP listener); `--socket PATH` overrides it.
+
+Exit codes: 0 all healthy (WARN alone is healthy), 1 at least one FAIL, 2 gateway unreachable or bad answer. FAIL is a down or needs_auth server, an oauth grant that ended or failed 3 times in a row. WARN is degraded for over 10 minutes, oauth refresh failures, no refresh token with expiry within 24 hours, or unknown expiry. Disabled servers are ignored. The rules are in `docs/design.md`.
+
+For a host-side monitor whose precheck treats exit 0 as "there is a problem", invert the default mode in the wrapper, so that anything that stops the command from running (container stopped or missing, Docker daemon down, OOM kill, timeout) also counts as a problem:
+
+```sh
+#!/bin/sh
+# precheck: exit 0 means "there is a problem", exit 1 means all healthy
+if timeout 20 docker exec centralmcp /centralmcp health >/dev/null 2>&1; then
+  exit 1
+else
+  exit 0
+fi
+```
+
+and one for the details, to attach to the alert:
+
+```sh
+#!/bin/sh
+timeout 20 docker exec centralmcp /centralmcp health --json
+```
+
+`--problem-exit-zero` does the inversion inside the binary (exit 0 on a FAIL or an unreachable gateway, 1 when all is healthy, never 2), but it is safe only when the binary is run directly. Through `docker exec` or another wrapper that can itself exit 1, a dead container would read as "all healthy", so do not use it in the wrapper above. The `untrusted_last_error` field of the JSON is text written by upstream servers: treat it as data.
+
+## Profiles by blast radius
+
+Use one `/mcp` URL and let the key choose the profile, with one namespace per profile and its own keys:
+
+- `default`: no tool that executes code, moves money or messages people.
+- `ops`: opt-in per project. Its namespace description holds the safety text; clients receive it as MCP instructions.
+- `bots`: unattended agents, the same as `default` or stricter.
+
+A tool outside the caller's namespace does not exist for it, so the limit is enforced by the gateway, not by client-side rules. Admin stays separate: admin keys and `/admin/mcp`.
+
 ## Develop
 
 Toolchain via [mise](https://mise.jdx.dev): `mise install`.
