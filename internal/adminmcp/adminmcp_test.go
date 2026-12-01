@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -715,4 +716,46 @@ func TestToolTimeoutThroughMCP(t *testing.T) {
 		t.Fatalf("timeout not removed: %+v", out.Server)
 	}
 	fails(t, cs, "update_server", map[string]any{"name": "slow", "tool_timeout_seconds": -5})
+}
+
+func TestToolFilterThroughMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var out serverOut
+	ok(t, cs, "create_server", map[string]any{"name": "tt", "url": "https://t.test/mcp", "auth_mode": "none"}, &out)
+	if !out.Config.RedactResults || len(out.Config.ToolsAllow) != 0 || len(out.Config.ToolsDeny) != 0 || len(out.Config.RedactKeys) != 0 {
+		t.Fatalf("defaults = %+v", out.Config)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "tt",
+		"tools_allow": []string{"list_*", "get_*"}, "tools_deny": []string{"get_me"}, "redact_keys": []string{"session_key"}}, &out)
+	if !slices.Equal(out.Config.ToolsAllow, []string{"list_*", "get_*"}) || !slices.Equal(out.Config.ToolsDeny, []string{"get_me"}) ||
+		!slices.Equal(out.Config.RedactKeys, []string{"session_key"}) || !out.Config.RedactResults {
+		t.Fatalf("updated = %+v", out.Config)
+	}
+	// Omitted fields keep their values.
+	ok(t, cs, "update_server", map[string]any{"name": "tt", "enabled": false}, &out)
+	if len(out.Config.ToolsAllow) != 2 || len(out.Config.ToolsDeny) != 1 {
+		t.Fatalf("a partial update changed the filter: %+v", out.Config)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "tt", "tools_deny": []string{}, "redact_results": false}, &out)
+	if len(out.Config.ToolsDeny) != 0 || out.Config.RedactResults || len(out.Config.ToolsAllow) != 2 {
+		t.Fatalf("cleared = %+v", out.Config)
+	}
+	for _, bad := range []map[string]any{
+		{"tools_allow": []string{"a b"}}, {"tools_deny": []string{""}}, {"tools_allow": []string{"[a"}}, {"redact_keys": []string{""}},
+	} {
+		bad["name"] = "tt"
+		fails(t, cs, "update_server", bad)
+	}
+	var got serverOut
+	ok(t, cs, "get_server", map[string]any{"name": "tt"}, &got)
+	if len(got.Config.ToolsAllow) != 2 || got.Config.RedactResults {
+		t.Fatalf("get_server = %+v", got.Config)
+	}
+	// create_server takes the fields too, and can switch redaction off.
+	ok(t, cs, "create_server", map[string]any{"name": "t2", "url": "https://t2.test/mcp", "auth_mode": "none",
+		"tools_allow": []string{"x"}, "redact_results": false}, &out)
+	if out.Config.RedactResults || !slices.Equal(out.Config.ToolsAllow, []string{"x"}) {
+		t.Fatalf("created = %+v", out.Config)
+	}
 }

@@ -68,6 +68,16 @@ With `CENTRALMCP_TS_ENABLE=true` the gateway joins your tailnet itself (tsnet), 
 
 See `docs/design.md`.
 
+## Tool filter and redaction
+
+Each server has a tool filter and a result redaction, both set on the server page (or with `create_server` / `update_server` of the admin MCP) and applied on save, without restarting the upstream session.
+
+- `Allowed tools` (`tools_allow`) and `Denied tools` (`tools_deny`) are lists of patterns over the upstream tool name (not the `<server>__<tool>` one). A tool is exposed when the allowed list is empty or has a pattern that matches it, and no denied pattern matches it. `*` matches any run of characters (a `/` included), `?` any one character, everything else is literal; brackets and backslashes are refused. At most 100 patterns of 128 bytes, no whitespace.
+- A hidden tool is absent from `tools/list` and from `search_tools`, and a call to it fails with a tool error ("disabled by the gateway's configuration"): by direct call, by `call_tool`, and in the upstream pool itself, so a stale registration can never forward it. The server page lists the tools it last saw and marks the hidden ones.
+- Example for TrackingTime, read-mostly: allow `list_*`, `get_*`, `track_task`, `stop_task`, `create_event`; deny `get_me`. That tool returns plaintext OAuth tokens of the account.
+- `Redact secrets in tool results` (`redact_results`, on by default, also for existing servers) replaces with `"[redacted]"` the value of the keys `access_token`, `refresh_token`, `id_token`, `token`, `account_token`, `api_key`, `apikey`, `secret`, `client_secret`, `password`, `authorization` and `icalendar_feed` at any depth, plus the server's extra keys (`redact_keys`). Case does not matter and `-` equals `_`; the whole key must match, so `max_tokens` is left alone. It covers structured content, text that is a JSON document, the text of embedded resources, and (with a conservative pattern) `"key": "value"` pairs inside other text. Values that are null or boolean are kept.
+- Limits: this is a safety net, not a guarantee (a secret under another key name, or not quoted as a JSON string, is not found). Prompts and `resources/read` are not covered.
+
 ## Admin MCP endpoint
 
 With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them, and moving a server to another host requires re-entering or clearing its secrets. See `docs/design.md`.

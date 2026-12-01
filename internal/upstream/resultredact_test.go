@@ -96,12 +96,12 @@ func TestRedactJSONInProse(t *testing.T) {
 	r := newResultRedactor([]string{"session_key"})
 	for _, in := range []string{
 		`The user is {"id": 1, "token": "tok-fake-1", "name": "x"} as requested.`,
-		`profile: {"access_token":"tok-fake-1", "n": 2`,                       // truncated
-		`{"token": "tok-fake-1"} {"other": 1}`,                                // trailing data
-		`[ {"Refresh-Token" : "tok-fake-1"} oops`,                             // malformed, starts with [
+		`profile: {"access_token":"tok-fake-1", "n": 2`,                        // truncated
+		`{"token": "tok-fake-1"} {"other": 1}`,                                 // trailing data
+		`[ {"Refresh-Token" : "tok-fake-1"} oops`,                              // malformed, starts with [
 		`{"a": "has \"quote\" inside", "client_secret": "tok-fake-1\\\"x"}  x`, // escaped quotes in the value
-		`{"note": "{\"token\": \"tok-fake-1\"}"}`,                             // JSON inside a JSON string
-		`{"session_key": "tok-fake-1"} then more`,                             // extra key
+		`{"note": "{\"token\": \"tok-fake-1\"}"}`,                              // JSON inside a JSON string
+		`{"session_key": "tok-fake-1"} then more`,                              // extra key
 	} {
 		res := textResult(in)
 		if !r.result(res) {

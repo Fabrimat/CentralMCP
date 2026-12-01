@@ -270,6 +270,9 @@ func (p *Pool) Sync(servers []*store.Server) {
 	for _, sv := range servers {
 		seen[sv.ID] = true
 		p.policy[sv.ID] = newPolicy(sv)
+		if store.ToolFilterValid(sv.ToolsAllow, sv.ToolsDeny) != nil {
+			p.log.Warn("invalid tool filter: every tool of this server is hidden", "server", sv.Name)
+		}
 		var old *upstream
 		if o, ok := p.ups[sv.ID]; ok {
 			if sameConfig(o.cfg, sv) {

@@ -94,3 +94,21 @@ func TestValidateToolPatterns(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A stored filter that validation would refuse hides every tool.
+func TestToolAllowedFailsClosedOnInvalidPatterns(t *testing.T) {
+	for _, tc := range []struct{ allow, deny []string }{
+		{[]string{"[a-z]*"}, nil},
+		{nil, []string{"get_[m]e"}},
+		{[]string{"list_*"}, []string{`a\*`}},
+		{[]string{"list_*", ""}, nil},
+		{nil, []string{"has space"}},
+		{[]string{"a]"}, nil},
+	} {
+		for _, tool := range []string{"list_x", "get_me", "a", "[a-z]x", `a\*`} {
+			if ToolAllowed(tc.allow, tc.deny, tool) {
+				t.Fatalf("allow %q deny %q exposed %q", tc.allow, tc.deny, tool)
+			}
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1073,5 +1074,76 @@ func TestToolTimeoutForm(t *testing.T) {
 	e.post(path, url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}, "tool_timeout": {""}})
 	if sv, _ = e.store().GetServerByName(ctx, "t"); sv.ToolTimeout != 0 {
 		t.Fatalf("blank field gave %d", sv.ToolTimeout)
+	}
+}
+
+func TestToolFilterForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	_, body := e.get("/admin/servers/new")
+	for _, want := range []string{`name="tools_allow"`, `name="tools_deny"`, `name="redact_results"`, `name="redact_keys"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("no %s field", want)
+		}
+	}
+	if !strings.Contains(body, `name="redact_results" checked`) {
+		t.Fatal("redaction is not on by default in the new server form")
+	}
+	base := url.Values{"name": {"tt"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}}
+	with := func(extra url.Values) url.Values {
+		v := url.Values{}
+		for k, s := range base {
+			v[k] = s
+		}
+		for k, s := range extra {
+			v[k] = s
+		}
+		return v
+	}
+	e.post("/admin/servers", with(url.Values{"tools_allow": {"list_*\r\nget_*\r\n\r\ntrack_task\r\n"}, "tools_deny": {"get_me"},
+		"redact_results": {"on"}, "redact_keys": {"session_key"}}))
+	sv, err := e.store().GetServerByName(ctx, "tt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sv.ToolsAllow, []string{"list_*", "get_*", "track_task"}) || !slices.Equal(sv.ToolsDeny, []string{"get_me"}) ||
+		!sv.RedactResults || !slices.Equal(sv.RedactKeys, []string{"session_key"}) {
+		t.Fatalf("stored %+v", sv)
+	}
+	path := "/admin/servers/" + itoa(sv.ID)
+
+	// The upstream tools last seen are listed, the hidden ones marked.
+	if err := e.store().PutServerCatalog(ctx, &store.ServerCatalog{ServerID: sv.ID, URL: sv.URL,
+		ToolsJSON: `[{"name":"get_me"},{"name":"get_task"},{"name":"delete_task"}]`}); err != nil {
+		t.Fatal(err)
+	}
+	_, body = e.get(path)
+	if !strings.Contains(body, "2 hidden by the filter") || !strings.Contains(body, "<code>get_me</code> <span") ||
+		strings.Contains(body, "<code>get_task</code> <span") {
+		t.Fatalf("hidden markers wrong: %s", body)
+	}
+	if !strings.Contains(body, "list_*\nget_*\ntrack_task") {
+		t.Fatalf("patterns are not shown one per line")
+	}
+
+	// A form without the fields keeps them.
+	e.post(path, base)
+	if sv, _ = e.store().GetServerByName(ctx, "tt"); len(sv.ToolsAllow) != 3 || !sv.RedactResults {
+		t.Fatalf("a form without the fields changed them: %+v", sv)
+	}
+	// A form with the fields and an unchecked box turns redaction off and clears the lists.
+	e.post(path, with(url.Values{"tools_allow": {""}, "tools_deny": {""}, "redact_keys": {""}}))
+	if sv, _ = e.store().GetServerByName(ctx, "tt"); len(sv.ToolsAllow) != 0 || len(sv.ToolsDeny) != 0 || sv.RedactResults || len(sv.RedactKeys) != 0 {
+		t.Fatalf("cleared form: %+v", sv)
+	}
+	for _, bad := range []string{"a b", "[x", "x\\"} {
+		resp, body := e.post(path, with(url.Values{"tools_allow": {""}, "tools_deny": {bad}}))
+		if resp.StatusCode < 400 || !strings.Contains(body, "pattern") {
+			t.Fatalf("%q: %d %s", bad, resp.StatusCode, body)
+		}
+	}
+	if sv, _ = e.store().GetServerByName(ctx, "tt"); len(sv.ToolsDeny) != 0 {
+		t.Fatal("an invalid pattern was stored")
 	}
 }

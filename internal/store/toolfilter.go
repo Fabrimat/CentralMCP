@@ -81,8 +81,13 @@ func MatchTool(pattern, name string) bool {
 
 // ToolAllowed reports whether a tool with the given upstream name is
 // exposed: allow is empty or has a pattern matching it, and no pattern of
-// deny matches it. See MatchTool for the pattern syntax.
+// deny matches it. See MatchTool for the pattern syntax. A filter with a
+// pattern ValidateToolPatterns would refuse (a hand-edited row) fails
+// closed: no tool is allowed, rather than guessing what it meant.
 func ToolAllowed(allow, deny []string, name string) bool {
+	if ToolFilterValid(allow, deny) != nil {
+		return false
+	}
 	if len(allow) > 0 {
 		ok := false
 		for _, p := range allow {
@@ -101,6 +106,14 @@ func ToolAllowed(allow, deny []string, name string) bool {
 		}
 	}
 	return true
+}
+
+// ToolFilterValid reports whether both lists pass ValidateToolPatterns.
+func ToolFilterValid(allow, deny []string) error {
+	if err := ValidateToolPatterns("allow", allow); err != nil {
+		return err
+	}
+	return ValidateToolPatterns("deny", deny)
 }
 
 // ToolAllowed reports whether the server exposes the tool, see ToolAllowed.

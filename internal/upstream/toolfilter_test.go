@@ -127,3 +127,21 @@ func TestSameConfigIgnoresTheToolFilter(t *testing.T) {
 		t.Fatal("a filter or redaction edit counts as a config change")
 	}
 }
+
+// A filter written around validation (a hand-edited row) refuses every call.
+func TestPoolRefusesEveryToolOnInvalidFilter(t *testing.T) {
+	f := newFake(t, fakeOptions{})
+	calls := addMe(f)
+	p := newTestPool(t, Options{})
+	sv := server(1, f)
+	sv.ToolsDeny = []string{"[x"}
+	p.Sync([]*store.Server{sv})
+	for _, name := range []string{"get_me", "echo", "[x"} {
+		if _, err := p.CallTool(context.Background(), 1, &mcp.CallToolParams{Name: name}); !errors.Is(err, ErrToolDisabled) {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("a call reached the upstream")
+	}
+}
