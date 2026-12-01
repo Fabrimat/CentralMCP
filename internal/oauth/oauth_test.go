@@ -42,9 +42,15 @@ type fakeAS struct {
 	srv *httptest.Server
 
 	dcr             bool
-	resource        string // expected resource parameter
-	firstTTL        int    // expires_in of the first access token of a grant
-	ttl             int    // expires_in of later tokens
+	cimd            bool         // advertises client_id_metadata_document_supported
+	loopbackOnly    bool         // /register accepts only loopback redirect URIs and issues a secret
+	base            string       // overrides srv.URL as the issuer and endpoint base
+	resource        string       // expected resource parameter
+	lastQuery       atomic.Value // url.Values of the last accepted authorize request
+	cimdFetches     atomic.Int32
+	mux             *http.ServeMux
+	firstTTL        int // expires_in of the first access token of a grant
+	ttl             int // expires_in of later tokens
 	rejectRefresh   atomic.Bool
 	blankRefresh401 atomic.Bool  // answer refreshes with an empty 401
 	failRefresh     atomic.Int32 // answer 503 to this many refreshes
@@ -74,23 +80,37 @@ func newFakeAS(t *testing.T, dcr bool) *fakeAS {
 	mux.HandleFunc("POST /register", a.register)
 	mux.HandleFunc("GET /authorize", a.authorize)
 	mux.HandleFunc("POST /token", a.token)
+	a.mux = mux
 	a.srv = httptest.NewServer(mux)
 	t.Cleanup(a.srv.Close)
 	return a
 }
 
+func (a *fakeAS) baseURL() string {
+	if a.base != "" {
+		return a.base
+	}
+	return a.srv.URL
+}
+
 func (a *fakeAS) metadata(w http.ResponseWriter, r *http.Request) {
 	m := map[string]any{
-		"issuer":                                         a.srv.URL,
-		"authorization_endpoint":                         a.srv.URL + "/authorize",
-		"token_endpoint":                                 a.srv.URL + "/token",
+		"issuer":                                         a.baseURL(),
+		"authorization_endpoint":                         a.baseURL() + "/authorize",
+		"token_endpoint":                                 a.baseURL() + "/token",
 		"response_types_supported":                       []string{"code"},
 		"code_challenge_methods_supported":               []string{"S256"},
 		"authorization_response_iss_parameter_supported": true,
 		"scopes_supported":                               []string{"read", "offline_access"},
 	}
 	if a.dcr {
-		m["registration_endpoint"] = a.srv.URL + "/register"
+		m["registration_endpoint"] = a.baseURL() + "/register"
+	}
+	if a.cimd {
+		m["client_id_metadata_document_supported"] = true
+	}
+	if a.loopbackOnly {
+		m["token_endpoint_auth_methods_supported"] = []string{"client_secret_post"}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(m)
@@ -105,15 +125,31 @@ func (a *fakeAS) register(w http.ResponseWriter, r *http.Request) {
 		RedirectURIs []string `json:"redirect_uris"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	if a.loopbackOnly {
+		for _, u := range req.RedirectURIs {
+			if store.ValidateLoopbackRedirect(u) != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_redirect_uri"}`))
+				return
+			}
+		}
+	}
 	id := "dcr-" + rnd()
+	resp := map[string]any{"client_id": id, "redirect_uris": req.RedirectURIs, "token_endpoint_auth_method": "none"}
+	secret := ""
+	if a.loopbackOnly {
+		secret = "sec-" + rnd()
+		resp["client_secret"] = secret
+		resp["token_endpoint_auth_method"] = "client_secret_post"
+	}
 	a.mu.Lock()
-	a.clients[id] = fakeClient{redirect: req.RedirectURIs[0]}
+	a.clients[id] = fakeClient{secret: secret, redirect: req.RedirectURIs[0]}
 	a.mu.Unlock()
 	a.registrations.Add(1)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]any{"client_id": id, "redirect_uris": req.RedirectURIs,
-		"token_endpoint_auth_method": "none"})
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (a *fakeAS) preregister(id, secret, redirect string) {
@@ -124,6 +160,11 @@ func (a *fakeAS) preregister(id, secret, redirect string) {
 
 func (a *fakeAS) authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if a.cimd && strings.HasPrefix(q.Get("client_id"), "http") {
+		if !a.fetchClientMetadata(w, q.Get("client_id"), q.Get("redirect_uri")) {
+			return
+		}
+	}
 	a.mu.Lock()
 	c, ok := a.clients[q.Get("client_id")]
 	a.mu.Unlock()
@@ -142,14 +183,45 @@ func (a *fakeAS) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.lastScope.Store(q.Get("scope"))
+	a.lastQuery.Store(q)
 	code := rnd()
 	a.mu.Lock()
 	a.codes[code] = fakeCode{client: q.Get("client_id"), redirect: c.redirect, challenge: q.Get("code_challenge"), resource: q.Get("resource")}
 	a.mu.Unlock()
 	u, _ := url.Parse(c.redirect)
-	v := url.Values{"code": {code}, "state": {q.Get("state")}, "iss": {a.srv.URL}}
+	v := url.Values{"code": {code}, "state": {q.Get("state")}, "iss": {a.baseURL()}}
 	u.RawQuery = v.Encode()
 	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+// fetchClientMetadata plays a provider resolving a client ID that is a URL:
+// the document must name that exact URL as its client_id and list the
+// redirect URI. The client is then known by that ID.
+func (a *fakeAS) fetchClientMetadata(w http.ResponseWriter, clientID, redirect string) bool {
+	a.cimdFetches.Add(1)
+	resp, err := http.Get(clientID)
+	if err != nil {
+		http.Error(w, "cannot fetch client metadata", 400)
+		return false
+	}
+	defer resp.Body.Close()
+	var doc struct {
+		ClientID     string   `json:"client_id"`
+		RedirectURIs []string `json:"redirect_uris"`
+		AuthMethod   string   `json:"token_endpoint_auth_method"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&doc) != nil || doc.ClientID != clientID {
+		http.Error(w, "client metadata mismatch", 400)
+		return false
+	}
+	if !contains(doc.RedirectURIs, redirect) || doc.AuthMethod != "none" {
+		http.Error(w, "redirect_uri not in client metadata", 400)
+		return false
+	}
+	a.mu.Lock()
+	a.clients[clientID] = fakeClient{redirect: redirect}
+	a.mu.Unlock()
+	return true
 }
 
 func (a *fakeAS) tokenError(w http.ResponseWriter, code string) {
@@ -256,20 +328,33 @@ type fakeMCP struct {
 	url      string // the MCP endpoint, the OAuth resource
 	sawAuth  atomic.Int32
 	requests atomic.Int32
+	noPRM    bool         // do not serve protected resource metadata
+	asMux    http.Handler // when set, serves every path except /mcp
 }
 
 // upstreamVersions, when set, pins the protocol versions of fake upstreams.
 var upstreamVersions []string
 
 func newFakeMCP(t *testing.T, as *fakeAS, protected bool) *fakeMCP {
+	return newFakeMCPOpts(t, as, protected, nil)
+}
+
+func newFakeMCPOpts(t *testing.T, as *fakeAS, protected bool, tweak func(*fakeMCP)) *fakeMCP {
 	f := &fakeMCP{}
+	if tweak != nil {
+		tweak(f)
+	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "1"}, &mcp.ServerOptions{SupportedProtocolVersions: upstreamVersions})
 	mcp.AddTool(s, &mcp.Tool{Name: "echo"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{}, nil, nil
 	})
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/.well-known/oauth-protected-resource/mcp" && as != nil {
+		if f.asMux != nil && r.URL.Path != "/mcp" {
+			f.asMux.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/.well-known/oauth-protected-resource/mcp" && as != nil && !f.noPRM {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"resource": f.url, "authorization_servers": []string{as.srv.URL}})
 			return
@@ -303,13 +388,37 @@ type env struct {
 	pool *upstream.Pool
 	sv   *store.Server
 	cb   *httptest.Server // serves /oauth/callback
+	meta *httptest.Server // serves the client metadata document
+}
+
+type envConfig struct {
+	dcr, cimd, loopbackOnly bool
+	// noPRM: the upstream serves no protected resource metadata and hosts
+	// the authorization server on its own origin (the discovery fallback).
+	noPRM bool
+	// metadataURL serves the manager's client metadata document on a
+	// loopback http URL, injected through Options like main does for https.
+	metadataURL bool
+	server      func(*store.Server)
 }
 
 func newEnv(t *testing.T, dcr bool) *env {
+	return newEnvWith(t, envConfig{dcr: dcr})
+}
+
+func newEnvWith(t *testing.T, c envConfig) *env {
 	t.Helper()
-	as := newFakeAS(t, dcr)
-	up := newFakeMCP(t, as, true)
-	as.resource = up.url
+	as := newFakeAS(t, c.dcr)
+	as.cimd, as.loopbackOnly = c.cimd, c.loopbackOnly
+	var up *fakeMCP
+	if c.noPRM {
+		up = newFakeMCPOpts(t, as, true, func(f *fakeMCP) { f.noPRM, f.asMux = true, as.mux })
+		as.base = up.srv.URL
+		as.resource = ""
+	} else {
+		up = newFakeMCP(t, as, true)
+		as.resource = up.url
+	}
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
 	st, err := store.Open(context.Background(), t.TempDir(), key)
@@ -319,7 +428,16 @@ func newEnv(t *testing.T, dcr bool) *env {
 	e := &env{t: t, as: as, up: up, st: st}
 	cbMux := http.NewServeMux()
 	e.cb = httptest.NewServer(cbMux)
+	if c.metadataURL {
+		e.meta = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			e.mgr.ClientMetadataHandler().ServeHTTP(w, r)
+		}))
+		t.Cleanup(e.meta.Close)
+	}
 	e.sv = &store.Server{Name: "secured", URL: up.url, Transport: store.TransportStreamableHTTP, AuthMode: store.AuthOAuth, Enabled: true}
+	if c.server != nil {
+		c.server(e.sv)
+	}
 	if err := st.CreateServer(context.Background(), e.sv); err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +456,11 @@ func newEnv(t *testing.T, dcr bool) *env {
 // newRuntime builds a manager and pool over the env's store, the way main
 // does: index loaded before the first Sync.
 func (e *env) newRuntime() (*Manager, *upstream.Pool) {
-	mgr := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
+	opts := Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()}
+	if e.meta != nil {
+		opts.ClientMetadataURL = e.meta.URL + "/oauth/client-metadata.json"
+	}
+	mgr := New(e.st, opts)
 	pool := upstream.New(upstream.Options{Logger: quiet(), Tokens: mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
 	mgr.SetOnChange(pool.Restart)
 	servers, err := e.st.ListServers(context.Background())
@@ -377,13 +499,22 @@ func (e *env) authorize(authURL string) (int, string) {
 
 func (e *env) connect() {
 	e.t.Helper()
-	authURL, err := e.mgr.Start(context.Background(), e.sv.ID)
+	res, err := e.mgr.Start(context.Background(), e.sv.ID)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if code, body := e.authorize(authURL); code != http.StatusOK || !strings.Contains(body, "Connected") {
+	if code, body := e.authorize(res.AuthURL); code != http.StatusOK || !strings.Contains(body, "Connected") {
 		e.t.Fatalf("callback: %d %s", code, body)
 	}
+}
+
+func (e *env) startURL(ctx context.Context) string {
+	e.t.Helper()
+	res, err := e.mgr.Start(ctx, e.sv.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return res.AuthURL
 }
 
 func (e *env) health() upstream.Health {
@@ -579,10 +710,7 @@ func TestColdStartConnectsWithStoredCredentials(t *testing.T) {
 
 func TestCallbackFromAnotherInstance(t *testing.T) {
 	e := newEnv(t, true)
-	authURL, err := e.mgr.Start(context.Background(), e.sv.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	authURL := e.startURL(context.Background())
 	// Restart between Start and the callback.
 	e.pool.Close()
 	e.mgr, e.pool = e.newRuntime()
@@ -618,7 +746,7 @@ func TestCallbackHardening(t *testing.T) {
 	}
 
 	// Provider error text is escaped and the state is consumed.
-	authURL, _ := e.mgr.Start(context.Background(), e.sv.ID)
+	authURL := e.startURL(context.Background())
 	state := mustQuery(t, authURL, "state")
 	code, body, _ = get("state=" + state + "&error=access_denied&error_description=%3Cscript%3Ex%3C%2Fscript%3E")
 	if code != 400 || strings.Contains(body, "<script>") || !strings.Contains(body, "access_denied") {
@@ -629,7 +757,7 @@ func TestCallbackHardening(t *testing.T) {
 	}
 
 	// Wrong issuer.
-	authURL, _ = e.mgr.Start(context.Background(), e.sv.ID)
+	authURL = e.startURL(context.Background())
 	resp, _ := noRedirect.Get(authURL)
 	loc, _ := url.Parse(resp.Header.Get("Location"))
 	q := loc.Query()
@@ -640,7 +768,7 @@ func TestCallbackHardening(t *testing.T) {
 	}
 
 	// Replay of a successful callback.
-	authURL, _ = e.mgr.Start(context.Background(), e.sv.ID)
+	authURL = e.startURL(context.Background())
 	resp, _ = noRedirect.Get(authURL)
 	cbURL := resp.Header.Get("Location")
 	if r, _ := http.Get(cbURL); r.StatusCode != 200 {
@@ -651,7 +779,7 @@ func TestCallbackHardening(t *testing.T) {
 	}
 
 	// The server switched away from OAuth while the admin was at the provider.
-	authURL, _ = e.mgr.Start(context.Background(), e.sv.ID)
+	authURL = e.startURL(context.Background())
 	resp, _ = noRedirect.Get(authURL)
 	sv := *e.sv
 	sv.AuthMode = store.AuthNone
@@ -672,7 +800,7 @@ func TestDisconnect(t *testing.T) {
 	if _, err := e.pool.Tools(ctx, e.sv.ID); err != nil {
 		t.Fatal(err)
 	}
-	authURL, _ := e.mgr.Start(ctx, e.sv.ID) // pending attempt, removed too
+	authURL := e.startURL(ctx) // pending attempt, removed too
 	if err := e.mgr.Disconnect(ctx, e.sv.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -799,5 +927,384 @@ func TestBlankRefreshRejectionParks(t *testing.T) {
 	_, err := e.mgr.Token(context.Background(), e.sv, true)
 	if !errors.Is(err, upstream.ErrNeedsAuth) {
 		t.Fatalf("err = %v, want ErrNeedsAuth", err)
+	}
+}
+
+func (e *env) setServer(f func(*store.Server)) {
+	e.t.Helper()
+	f(e.sv)
+	if err := e.st.UpdateServer(context.Background(), e.sv); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// browse opens the provider URL and returns the address it redirects to.
+func (e *env) browse(authURL string) string {
+	e.t.Helper()
+	resp, err := noRedirect.Get(authURL)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		e.t.Fatalf("authorize: %d", resp.StatusCode)
+	}
+	return resp.Header.Get("Location")
+}
+
+const loopbackRedirect = "http://127.0.0.1:8765/callback"
+
+func TestNoPRMSendsNoResourceParameter(t *testing.T) {
+	e := newEnvWith(t, envConfig{dcr: true, noPRM: true})
+	e.connect() // the fake rejects any resource parameter at authorize, exchange and refresh
+	if _, err := e.pool.Tools(context.Background(), e.sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.mgr.Token(context.Background(), e.sv, true); err != nil {
+		t.Fatalf("refresh without a resource: %v", err)
+	}
+	if q, _ := e.as.lastQuery.Load().(url.Values); q.Has("resource") {
+		t.Fatalf("resource sent without protected resource metadata: %v", q)
+	}
+}
+
+func TestPRMResourceIsSentEverywhere(t *testing.T) {
+	e := newEnv(t, true) // the fake enforces resource == PRM resource at all three requests
+	e.connect()
+	if q, _ := e.as.lastQuery.Load().(url.Values); q.Get("resource") != e.up.url {
+		t.Fatalf("authorize resource = %q", q.Get("resource"))
+	}
+	if _, err := e.mgr.Token(context.Background(), e.sv, true); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+}
+
+func TestAuthorizeParamsReachTheProvider(t *testing.T) {
+	e := newEnvWith(t, envConfig{dcr: true, server: func(sv *store.Server) {
+		sv.OAuthAuthorizeParams = map[string]string{"prompt": "consent", "access_type": "offline"}
+	}})
+	e.connect()
+	q, _ := e.as.lastQuery.Load().(url.Values)
+	if q.Get("prompt") != "consent" || q.Get("access_type") != "offline" {
+		t.Fatalf("authorize query = %v", q)
+	}
+}
+
+func newCIMDEnv(t *testing.T, supported bool) *env {
+	return newEnvWith(t, envConfig{cimd: supported, metadataURL: true})
+}
+
+func TestCIMDFullFlow(t *testing.T) {
+	e := newCIMDEnv(t, true)
+	e.connect()
+	if e.as.cimdFetches.Load() == 0 {
+		t.Fatal("the provider never fetched the client metadata document")
+	}
+	if e.as.registrations.Load() != 0 {
+		t.Fatal("registered a client although the document was usable")
+	}
+	if _, err := e.pool.Tools(context.Background(), e.sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.mgr.Token(context.Background(), e.sv, true); err != nil {
+		t.Fatalf("refresh with a CIMD client: %v", err)
+	}
+	st := e.mgr.Status(context.Background(), e.sv)
+	if !st.Connected || st.Registered {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestCIMDRequiresProviderSupport(t *testing.T) {
+	e := newCIMDEnv(t, false)
+	if _, err := e.mgr.Start(context.Background(), e.sv.ID); !errors.Is(err, ErrManualClientRequired) {
+		t.Fatalf("err = %v, want ErrManualClientRequired", err)
+	}
+}
+
+func TestCIMDNotUsedWithLoopbackRedirect(t *testing.T) {
+	e := newCIMDEnv(t, true)
+	e.setServer(func(sv *store.Server) { sv.OAuthRedirectURI = loopbackRedirect })
+	if _, err := e.mgr.Start(context.Background(), e.sv.ID); !errors.Is(err, ErrManualClientRequired) {
+		t.Fatalf("err = %v, want ErrManualClientRequired", err)
+	}
+	if e.as.cimdFetches.Load() != 0 {
+		t.Fatal("CIMD used with a loopback redirect")
+	}
+}
+
+func TestClientMetadataDocument(t *testing.T) {
+	e := newCIMDEnv(t, true)
+	resp, err := http.Get(e.meta.URL + "/oauth/client-metadata.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var doc map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Header.Get("Content-Type") != "application/json" || resp.Header.Get("Cache-Control") == "" {
+		t.Fatalf("headers = %v", resp.Header)
+	}
+	if doc["client_id"] != e.meta.URL+"/oauth/client-metadata.json" || doc["token_endpoint_auth_method"] != "none" ||
+		doc["client_name"] != "CentralMCP" {
+		t.Fatalf("doc = %v", doc)
+	}
+	if uris, _ := doc["redirect_uris"].([]any); len(uris) != 1 || uris[0] != e.cb.URL+"/oauth/callback" {
+		t.Fatalf("redirect_uris = %v", doc["redirect_uris"])
+	}
+
+	// Without a configured URL there is no document.
+	plain := New(e.st, Options{RedirectURI: "https://gw.example/oauth/callback", Logger: quiet()})
+	rec := httptest.NewRecorder()
+	plain.ClientMetadataHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/oauth/client-metadata.json", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unconfigured: %d", rec.Code)
+	}
+}
+
+func TestClientMetadataURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://gw.example":      "https://gw.example/oauth/client-metadata.json",
+		"https://gw.example/":     "https://gw.example/oauth/client-metadata.json",
+		"https://gw.example/base": "https://gw.example/base/oauth/client-metadata.json",
+		"http://gw.example":       "",
+		"http://127.0.0.1:8080":   "",
+		"":                        "",
+	} {
+		if got := ClientMetadataURL(in); got != want {
+			t.Errorf("ClientMetadataURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func newLoopbackEnv(t *testing.T) *env {
+	return newEnvWith(t, envConfig{dcr: true, loopbackOnly: true, server: func(sv *store.Server) { sv.OAuthRedirectURI = loopbackRedirect }})
+}
+
+func TestLoopbackProviderFullFlow(t *testing.T) {
+	e := newLoopbackEnv(t)
+	ctx := context.Background()
+	res, err := e.mgr.Start(ctx, e.sv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.ManualCompletion {
+		t.Fatal("ManualCompletion not set for a loopback redirect")
+	}
+	pasted := e.browse(res.AuthURL)
+	if !strings.HasPrefix(pasted, loopbackRedirect+"?") {
+		t.Fatalf("redirected to %q", pasted)
+	}
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, pasted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Tools(ctx, e.sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The client secret and its client_secret_post method keep working.
+	if _, err := e.mgr.Token(ctx, e.sv, true); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	// A public attempt is not manual.
+	if res, err := newEnv(t, true).mgr.Start(ctx, 1); err != nil || res.ManualCompletion {
+		t.Fatalf("public attempt: %+v %v", res, err)
+	}
+}
+
+func TestCompleteManualRejections(t *testing.T) {
+	e := newLoopbackEnv(t)
+	ctx := context.Background()
+	fresh := func() string {
+		return e.browse(e.startURL(ctx))
+	}
+	mutate := func(raw string, f func(*url.URL)) string {
+		u, _ := url.Parse(raw)
+		f(u)
+		return u.String()
+	}
+	cases := map[string]struct {
+		serverID int64
+		url      func(string) string
+	}{
+		"not loopback": {e.sv.ID, func(raw string) string {
+			return mutate(raw, func(u *url.URL) { u.Scheme, u.Host = "https", "evil.example" })
+		}},
+		"wrong server": {e.sv.ID + 100, func(raw string) string { return raw }},
+		"path mismatch": {e.sv.ID, func(raw string) string {
+			return mutate(raw, func(u *url.URL) { u.Path = "/other" })
+		}},
+		"port mismatch": {e.sv.ID, func(raw string) string {
+			return mutate(raw, func(u *url.URL) { u.Host = "127.0.0.1:9" })
+		}},
+		"fragment": {e.sv.ID, func(raw string) string { return raw + "#x" }},
+		"no state": {e.sv.ID, func(raw string) string {
+			return mutate(raw, func(u *url.URL) { u.RawQuery = "code=x" })
+		}},
+	}
+	for name, c := range cases {
+		raw := fresh()
+		err := e.mgr.CompleteManual(ctx, c.serverID, c.url(raw))
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if strings.Contains(err.Error(), "code=") || strings.Contains(err.Error(), "state=") {
+			t.Errorf("%s: error echoes the pasted URL: %v", name, err)
+		}
+	}
+	if _, err := e.mgr.Token(ctx, e.sv, false); !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatalf("a rejected paste stored credentials: %v", err)
+	}
+
+	// Replay: the state is single use.
+	raw := fresh()
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, raw); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("replay: %v", err)
+	}
+}
+
+func TestCompleteManualChecksIssuerAndProviderError(t *testing.T) {
+	e := newLoopbackEnv(t)
+	ctx := context.Background()
+	raw := e.browse(e.startURL(ctx))
+	u, _ := url.Parse(raw)
+	q := u.Query()
+	q.Set("iss", "https://evil.example")
+	u.RawQuery = q.Encode()
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, u.String()); err == nil || !strings.Contains(err.Error(), "issuer") {
+		t.Fatalf("wrong issuer: %v", err)
+	}
+	raw = e.browse(e.startURL(ctx))
+	u, _ = url.Parse(raw)
+	u.RawQuery = "state=" + u.Query().Get("state") + "&error=access_denied"
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, u.String()); err == nil || !strings.Contains(err.Error(), "access_denied") {
+		t.Fatalf("provider error: %v", err)
+	}
+}
+
+func TestPublicCallbackRejectsLoopbackAttempts(t *testing.T) {
+	e := newLoopbackEnv(t)
+	ctx := context.Background()
+	raw := e.browse(e.startURL(ctx))
+	u, _ := url.Parse(raw)
+	resp, err := http.Get(e.cb.URL + "/oauth/callback?" + u.RawQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 400 || !strings.Contains(string(b), "invalid or has expired") {
+		t.Fatalf("public callback: %d %s", resp.StatusCode, b)
+	}
+	if _, err := e.mgr.Token(ctx, e.sv, false); !errors.Is(err, upstream.ErrNeedsAuth) {
+		t.Fatalf("connected through the public callback: %v", err)
+	}
+}
+
+func TestClientOrderWithCIMDAndDCRAdvertised(t *testing.T) {
+	// Opted in: the document wins over registration.
+	e := newEnvWith(t, envConfig{dcr: true, cimd: true, metadataURL: true})
+	e.connect()
+	if e.as.registrations.Load() != 0 || e.as.cimdFetches.Load() == 0 {
+		t.Fatalf("opted in: registrations %d, fetches %d", e.as.registrations.Load(), e.as.cimdFetches.Load())
+	}
+	// Not opted in: registration, and the document is never fetched.
+	e = newEnvWith(t, envConfig{dcr: true, cimd: true})
+	e.connect()
+	if e.as.registrations.Load() != 1 || e.as.cimdFetches.Load() != 0 {
+		t.Fatalf("opted out: registrations %d, fetches %d", e.as.registrations.Load(), e.as.cimdFetches.Load())
+	}
+	// A configured client beats both.
+	e = newEnvWith(t, envConfig{dcr: true, cimd: true, metadataURL: true})
+	e.as.preregister("manual-id", "manual-secret", e.cb.URL+"/oauth/callback")
+	e.setServer(func(sv *store.Server) { sv.OAuthClientID, sv.OAuthClientSecret = "manual-id", "manual-secret" })
+	e.connect()
+	if e.as.registrations.Load() != 0 || e.as.cimdFetches.Load() != 0 {
+		t.Fatalf("manual client: registrations %d, fetches %d", e.as.registrations.Load(), e.as.cimdFetches.Load())
+	}
+}
+
+// Credentials stored before the resource indicator existed sent the server
+// URL as resource; their refreshes must keep doing so.
+func TestLegacyContextKeepsSendingResourceOnRefresh(t *testing.T) {
+	e := newEnv(t, true)
+	e.connect()
+	ctx := context.Background()
+	creds, err := e.st.GetOAuthCredentials(ctx, e.sv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(creds.ClientRegistrationJSON), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["v"] == nil {
+		t.Fatal("new contexts carry no version")
+	}
+	delete(raw, "v")
+	delete(raw, "resource_indicator")
+	b, _ := json.Marshal(raw)
+	creds.ClientRegistrationJSON = string(b)
+	if err := e.st.PutOAuthCredentials(ctx, creds); err != nil {
+		t.Fatal(err)
+	}
+	mgr, pool := e.newRuntime()
+	defer pool.Close()
+	if _, err := mgr.Token(ctx, e.sv, true); err != nil {
+		t.Fatalf("refresh of a legacy context: %v", err)
+	}
+}
+
+func TestInvalidTargetIsTerminal(t *testing.T) {
+	if !terminal(&oauth2.RetrieveError{ErrorCode: "invalid_target", Response: &http.Response{StatusCode: 400}}) {
+		t.Fatal("invalid_target not terminal")
+	}
+}
+
+func TestLoopbackRedirectNormalisation(t *testing.T) {
+	for _, c := range []struct {
+		redirect string
+		paste    func(q string) string
+	}{
+		{"http://127.0.0.1:8765", func(q string) string { return "http://127.0.0.1:8765/?" + q }},
+		{"http://localhost:80/cb", func(q string) string { return "http://localhost/cb?" + q }},
+		{"http://localhost:8765/cb", func(q string) string { return "http://LOCALHOST:8765/cb?" + q }},
+	} {
+		e := newEnvWith(t, envConfig{dcr: true, loopbackOnly: true, server: func(sv *store.Server) { sv.OAuthRedirectURI = c.redirect }})
+		ctx := context.Background()
+		loc, err := url.Parse(e.browse(e.startURL(ctx)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.mgr.CompleteManual(ctx, e.sv.ID, c.paste(loc.RawQuery)); err != nil {
+			t.Errorf("redirect %q: %v", c.redirect, err)
+			continue
+		}
+		if _, err := e.pool.Tools(ctx, e.sv.ID); err != nil {
+			t.Errorf("redirect %q: %v", c.redirect, err)
+		}
+	}
+}
+
+// A paste for the wrong server or address must not use up the attempt.
+func TestWrongPasteDoesNotBurnTheAttempt(t *testing.T) {
+	e := newLoopbackEnv(t)
+	ctx := context.Background()
+	pasted := e.browse(e.startURL(ctx))
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID+1, pasted); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("wrong server: %v", err)
+	}
+	u, _ := url.Parse(pasted)
+	u.Path = "/other"
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, u.String()); err == nil {
+		t.Fatal("path mismatch accepted")
+	}
+	if err := e.mgr.CompleteManual(ctx, e.sv.ID, pasted); err != nil {
+		t.Fatalf("the attempt was used up by wrong pastes: %v", err)
 	}
 }

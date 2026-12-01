@@ -81,38 +81,47 @@ func (a *Admin) loadServerRows(ctx context.Context) ([]serverRow, error) {
 // serverView is the server form. It never carries stored secret values,
 // only whether they are set.
 type serverView struct {
-	New             bool
-	ID              int64
-	Name            string
-	URL             string
-	Transport       store.Transport
-	AuthMode        store.AuthMode
-	Enabled         bool
-	OAuthClientID   string
-	OAuthScopes     string
-	HasBearer       bool
-	HeaderNames     []string
-	HasClientSecret bool
-	Health          *upstream.Health
+	New           bool
+	ID            int64
+	Name          string
+	URL           string
+	Transport     store.Transport
+	AuthMode      store.AuthMode
+	Enabled       bool
+	OAuthClientID string
+	OAuthScopes   string
+	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
+	// provider-specific OAuth settings.
+	LoopbackRedirect string
+	AuthorizeParams  string
+	HasBearer        bool
+	HeaderNames      []string
+	HasClientSecret  bool
+	Health           *upstream.Health
 	// OAuth is set for saved oauth servers when OAuth is enabled.
 	OAuth *oauth.Status
 	// OAuthURL is the provider link of an authorization just started.
-	OAuthURL    string
-	RedirectURI string
+	OAuthURL string
+	// ManualCompletion: the attempt redirects to a loopback address, so the
+	// admin pastes the final address back.
+	ManualCompletion bool
+	RedirectURI      string
 }
 
 func viewOf(sv *store.Server) serverView {
 	v := serverView{
-		ID:              sv.ID,
-		Name:            sv.Name,
-		URL:             sv.URL,
-		Transport:       sv.Transport,
-		AuthMode:        sv.AuthMode,
-		Enabled:         sv.Enabled,
-		OAuthClientID:   sv.OAuthClientID,
-		OAuthScopes:     sv.OAuthScopes,
-		HasBearer:       sv.StaticBearer != "",
-		HasClientSecret: sv.OAuthClientSecret != "",
+		ID:               sv.ID,
+		Name:             sv.Name,
+		URL:              sv.URL,
+		Transport:        sv.Transport,
+		AuthMode:         sv.AuthMode,
+		Enabled:          sv.Enabled,
+		OAuthClientID:    sv.OAuthClientID,
+		OAuthScopes:      sv.OAuthScopes,
+		LoopbackRedirect: sv.OAuthRedirectURI,
+		AuthorizeParams:  formatParams(sv.OAuthAuthorizeParams),
+		HasBearer:        sv.StaticBearer != "",
+		HasClientSecret:  sv.OAuthClientSecret != "",
 	}
 	for name := range sv.StaticHeaders {
 		v.HeaderNames = append(v.HeaderNames, name)
@@ -154,6 +163,9 @@ func (a *Admin) editServer(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("saved") != "" {
 		p.Notice = "Saved."
 	}
+	if r.URL.Query().Get("connected") != "" {
+		p.Notice = "Authorization completed. The server is connected."
+	}
 	a.render(w, r, http.StatusOK, "server_form", p)
 }
 
@@ -185,16 +197,59 @@ func (a *Admin) oauthConnect(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	p := page{Title: sv.Name, Nav: "servers"}
-	authURL, err := a.opts.OAuth.Start(ctx, sv.ID)
 	v := a.viewWithHealth(sv)
+	if sv.AuthMode != store.AuthOAuth {
+		p.Error = "Could not start the authorization: " + oauth.ErrNotOAuth.Error()
+		p.Data = v
+		a.render(w, r, http.StatusOK, "server_form", p)
+		return
+	}
+	res, err := a.opts.OAuth.Start(ctx, sv.ID)
 	if err != nil {
 		p.Error = "Could not start the authorization: " + upstream.RedactURLs(err.Error())
 	} else {
-		v.OAuthURL = authURL
+		v.OAuthURL, v.ManualCompletion = res.AuthURL, res.ManualCompletion
 		p.Notice = "Authorization started. Open the provider link below within 10 minutes."
 	}
 	p.Data = v
 	a.render(w, r, http.StatusOK, "server_form", p)
+}
+
+// oauthComplete finishes a loopback authorization from the address the
+// admin pasted. The address carries the authorization code: it is never
+// logged or shown again, not even in an error.
+func (a *Admin) oauthComplete(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	if a.opts.OAuth == nil {
+		http.NotFound(w, r)
+		return
+	}
+	var err error
+	if sv.AuthMode != store.AuthOAuth {
+		err = oauth.ErrNotOAuth
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		err = a.opts.OAuth.CompleteManual(ctx, sv.ID, r.PostFormValue("redirect_url"))
+	}
+	if err == nil {
+		http.Redirect(w, r, fmt.Sprintf("/admin/servers/%d?connected=1", sv.ID), http.StatusSeeOther)
+		return
+	}
+	var ce *oauth.CallbackError
+	msg := "Could not complete the authorization."
+	switch {
+	case errors.As(err, &ce), errors.Is(err, oauth.ErrInvalidState), errors.Is(err, oauth.ErrNotOAuth):
+		msg += " " + upstream.RedactURLs(err.Error())
+	default:
+		a.log.Error("completing an oauth authorization", "server", sv.Name, "err", upstream.RedactURLs(err.Error()))
+	}
+	v := a.viewWithHealth(sv)
+	v.ManualCompletion = sv.OAuthRedirectURI != ""
+	a.render(w, r, http.StatusBadRequest, "server_form", page{Title: sv.Name, Nav: "servers", Data: v, Error: msg})
 }
 
 func (a *Admin) oauthDisconnect(w http.ResponseWriter, r *http.Request) {
@@ -358,6 +413,48 @@ var reservedHeaders = map[string]bool{
 	"mcp-protocol-version": true, "last-event-id": true,
 }
 
+var paramNameRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
+
+// parseParams reads extra authorize parameters, one Name=value per line.
+func parseParams(text string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(line, "=")
+		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+		if !ok || !paramNameRE.MatchString(name) {
+			return nil, formError("Each authorize parameter must be on its own line as Name=value.")
+		}
+		if store.ReservedAuthorizeParams[name] {
+			return nil, formError(fmt.Sprintf("The %s parameter is set by the gateway and cannot be overridden.", name))
+		}
+		if _, dup := out[name]; dup {
+			return nil, formError(fmt.Sprintf("The %s parameter is listed twice.", name))
+		}
+		out[name] = value
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func formatParams(p map[string]string) string {
+	names := make([]string, 0, len(p))
+	for n := range p {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	lines := make([]string, 0, len(names))
+	for _, n := range names {
+		lines = append(lines, n+"="+p[n])
+	}
+	return strings.Join(lines, "\n")
+}
+
 func parseHeaders(text string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, line := range strings.Split(text, "\n") {
@@ -391,6 +488,12 @@ func applyServerForm(base *store.Server, r *http.Request) (*store.Server, error)
 	sv.Enabled = r.PostFormValue("enabled") == "on"
 	sv.OAuthClientID = strings.TrimSpace(r.PostFormValue("oauth_client_id"))
 	sv.OAuthScopes = strings.TrimSpace(r.PostFormValue("oauth_scopes"))
+	sv.OAuthRedirectURI = strings.TrimSpace(r.PostFormValue("oauth_redirect_uri"))
+	params, err := parseParams(r.PostFormValue("oauth_authorize_params"))
+	if err != nil {
+		return &sv, err
+	}
+	sv.OAuthAuthorizeParams = params
 
 	switch {
 	case r.PostFormValue("clear_bearer") == "on":

@@ -63,7 +63,8 @@ type Upstreams interface {
 
 // OAuth connects oauth servers. Optional.
 type OAuth interface {
-	Start(ctx context.Context, serverID int64) (string, error)
+	Start(ctx context.Context, serverID int64) (*oauth.StartResult, error)
+	CompleteManual(ctx context.Context, serverID int64, pastedURL string) error
 	Disconnect(ctx context.Context, serverID int64) error
 	Status(ctx context.Context, sv *store.Server) oauth.Status
 }
@@ -157,6 +158,7 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/servers/{id}/delete", a.deleteServer)
 	mux.HandleFunc("POST /admin/servers/{id}/check", a.checkServer)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/connect", a.oauthConnect)
+	mux.HandleFunc("POST /admin/servers/{id}/oauth/complete", a.oauthComplete)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/disconnect", a.oauthDisconnect)
 
 	mux.HandleFunc("GET /admin/namespaces", a.listNamespaces)

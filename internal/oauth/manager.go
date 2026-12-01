@@ -60,6 +60,7 @@ type Store interface {
 	UpdateOAuthTokens(ctx context.Context, serverID int64, access, refresh, tokenType string, expiresAt time.Time) error
 	DeleteOAuthState(ctx context.Context, serverID int64) error
 	CreateOAuthPending(ctx context.Context, p *store.OAuthPending) error
+	GetOAuthPending(ctx context.Context, state string, maxAge time.Duration) (*store.OAuthPending, error)
 	TakeOAuthPending(ctx context.Context, state string, maxAge time.Duration) (*store.OAuthPending, error)
 }
 
@@ -67,8 +68,11 @@ type Store interface {
 type Options struct {
 	// RedirectURI is <public URL>/oauth/callback.
 	RedirectURI string
+	// ClientMetadataURL is the public https URL of the client ID metadata
+	// document (see ClientMetadataURL). Empty disables that client type.
+	ClientMetadataURL string
 	// HTTPClient is used for discovery, registration and token requests.
-	// Defaults to a client with a 15s timeout.
+	// Defaults to a client with a 10s timeout.
 	HTTPClient *http.Client
 	Logger     *slog.Logger
 	Version    string
@@ -79,6 +83,7 @@ type Options struct {
 type Manager struct {
 	store    Store
 	redirect string
+	metaURL  string
 	http     *http.Client
 	log      *slog.Logger
 	version  string
@@ -107,7 +112,7 @@ func New(st Store, opts Options) *Manager {
 		opts.Logger = slog.Default()
 	}
 	return &Manager{
-		store: st, redirect: opts.RedirectURI, http: opts.HTTPClient, log: opts.Logger, version: opts.Version,
+		store: st, redirect: opts.RedirectURI, metaURL: opts.ClientMetadataURL, http: opts.HTTPClient, log: opts.Logger, version: opts.Version,
 		locks: map[int64]*sync.Mutex{}, cached: map[int64]*session{}, hasCr: map[int64]string{},
 	}
 }
@@ -175,6 +180,9 @@ func (m *Manager) setIndex(serverID int64, resource string) {
 // attemptContext is everything the callback and later refreshes need. It is
 // stored sealed with the pending attempt and, on success, in the credentials.
 type attemptContext struct {
+	// V is the context version. Contexts written before version 2 sent the
+	// server URL as the resource parameter; see migrate.
+	V            int       `json:"v,omitempty"`
 	Discovery    discovery `json:"discovery"`
 	ClientID     string    `json:"client_id"`
 	ClientSecret string    `json:"client_secret,omitempty"`
@@ -182,7 +190,25 @@ type attemptContext struct {
 	Registered   bool      `json:"registered,omitempty"` // dynamic registration
 	RedirectURI  string    `json:"redirect_uri"`
 	Scopes       []string  `json:"scopes,omitempty"`
-	Resource     string    `json:"resource"`
+	// Resource is the binding: the server URL the tokens are for. It is
+	// compared at the callback and in Token, and never sent to the provider.
+	Resource string `json:"resource"`
+	// ResourceIndicator is the RFC 8707 resource parameter: the resource of
+	// the protected resource metadata, empty when none was discovered.
+	ResourceIndicator string            `json:"resource_indicator,omitempty"`
+	AuthorizeParams   map[string]string `json:"authorize_params,omitempty"`
+}
+
+// contextVersion is written into every new attempt context.
+const contextVersion = 2
+
+// migrate upgrades a context read from storage: before version 2 the
+// resource parameter was the server URL, and refreshes of credentials
+// stored then must keep sending it.
+func (a *attemptContext) migrate() {
+	if a.V < contextVersion {
+		a.ResourceIndicator = a.Resource
+	}
 }
 
 // authStyle picks how the client authenticates at the token endpoint. It
@@ -217,22 +243,39 @@ func (a *attemptContext) config() *oauth2.Config {
 	}
 }
 
-// Start begins an authorization for a server and returns the provider URL
-// the admin must open. Nothing about the server's current credentials
-// changes until the callback succeeds.
-func (m *Manager) Start(ctx context.Context, serverID int64) (string, error) {
+// StartResult is what Start returns.
+type StartResult struct {
+	// AuthURL is the provider URL the admin must open.
+	AuthURL string
+	// ManualCompletion: the attempt redirects to a loopback address, so the
+	// admin must paste the address the browser ends up on (CompleteManual).
+	ManualCompletion bool
+}
+
+// Start begins an authorization for a server. Nothing about the server's
+// current credentials changes until the attempt completes.
+func (m *Manager) Start(ctx context.Context, serverID int64) (*StartResult, error) {
 	sv, err := m.store.GetServer(ctx, serverID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if sv.AuthMode != store.AuthOAuth {
-		return "", ErrNotOAuth
+		return nil, ErrNotOAuth
 	}
 	d, err := m.discover(ctx, sv.URL)
 	if err != nil {
-		return "", fmt.Errorf("discovery: %w", err)
+		return nil, fmt.Errorf("discovery: %w", err)
 	}
-	ac := attemptContext{Discovery: *d, RedirectURI: m.redirect, Resource: sv.URL}
+	ac := attemptContext{V: contextVersion, Discovery: *d, RedirectURI: m.redirect, Resource: sv.URL, ResourceIndicator: d.ResourceIndicator}
+	if sv.OAuthRedirectURI != "" {
+		ac.RedirectURI = sv.OAuthRedirectURI
+	}
+	if len(sv.OAuthAuthorizeParams) > 0 {
+		ac.AuthorizeParams = make(map[string]string, len(sv.OAuthAuthorizeParams))
+		for k, v := range sv.OAuthAuthorizeParams {
+			ac.AuthorizeParams[k] = v
+		}
+	}
 	switch {
 	case sv.OAuthScopes != "":
 		ac.Scopes = strings.Fields(sv.OAuthScopes)
@@ -245,16 +288,21 @@ func (m *Manager) Start(ctx context.Context, serverID int64) (string, error) {
 		ac.Scopes = append(ac.Scopes, "offline_access")
 	}
 
+	// Client choice: a configured client, then a client ID metadata document
+	// (only with the public callback, which is what the document lists),
+	// then dynamic registration.
 	switch {
 	case sv.OAuthClientID != "":
 		ac.ClientID, ac.ClientSecret = sv.OAuthClientID, sv.OAuthClientSecret
+	case m.metaURL != "" && d.ClientIDMetadataSupported && ac.RedirectURI == m.redirect:
+		ac.ClientID, ac.AuthMethod = m.metaURL, "none"
 	case d.RegistrationEndpoint != "":
 		// Register a fresh client for every attempt: a client the provider
 		// has since deleted can never trap the server in a reconnect loop,
 		// and the client a live refresh token belongs to is only replaced
 		// when this attempt succeeds.
 		reg, err := oauthex.RegisterClient(ctx, d.RegistrationEndpoint, &oauthex.ClientRegistrationMetadata{
-			RedirectURIs:            []string{m.redirect},
+			RedirectURIs:            []string{ac.RedirectURI},
 			TokenEndpointAuthMethod: "none",
 			GrantTypes:              []string{"authorization_code", "refresh_token"},
 			ResponseTypes:           []string{"code"},
@@ -263,7 +311,7 @@ func (m *Manager) Start(ctx context.Context, serverID int64) (string, error) {
 			Scope:                   strings.Join(ac.Scopes, " "),
 		}, m.http)
 		if err != nil {
-			return "", fmt.Errorf("dynamic client registration: %w", err)
+			return nil, fmt.Errorf("dynamic client registration: %w", err)
 		}
 		ac.ClientID, ac.ClientSecret, ac.Registered = reg.ClientID, reg.ClientSecret, true
 		ac.AuthMethod = reg.TokenEndpointAuthMethod
@@ -271,27 +319,40 @@ func (m *Manager) Start(ctx context.Context, serverID int64) (string, error) {
 			ac.AuthMethod = "none"
 		}
 	default:
-		return "", ErrManualClientRequired
+		return nil, ErrManualClientRequired
 	}
 
 	state, err := randomString(32)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	verifier := oauth2.GenerateVerifier()
 	raw, err := json.Marshal(ac)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := m.store.CreateOAuthPending(ctx, &store.OAuthPending{
 		State: state, ServerID: sv.ID, CodeVerifier: verifier, Context: raw,
 	}); err != nil {
-		return "", err
+		return nil, err
 	}
-	return ac.config().AuthCodeURL(state,
-		oauth2.S256ChallengeOption(verifier),
-		oauth2.SetAuthURLParam("resource", ac.Resource),
-	), nil
+	opts := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(verifier)}
+	for k, v := range ac.AuthorizeParams {
+		if !store.ReservedAuthorizeParams[k] {
+			opts = append(opts, oauth2.SetAuthURLParam(k, v))
+		}
+	}
+	opts = append(opts, ac.resourceOptions()...)
+	return &StartResult{AuthURL: ac.config().AuthCodeURL(state, opts...), ManualCompletion: ac.RedirectURI != m.redirect}, nil
+}
+
+// resourceOptions is the resource parameter of authorize and token requests,
+// absent when the provider never named one.
+func (a *attemptContext) resourceOptions() []oauth2.AuthCodeOption {
+	if a.ResourceIndicator == "" {
+		return nil
+	}
+	return []oauth2.AuthCodeOption{oauth2.SetAuthURLParam("resource", a.ResourceIndicator)}
 }
 
 // CallbackError carries a message that is safe to show on the public
@@ -301,18 +362,119 @@ type CallbackError struct{ Msg string }
 func (e *CallbackError) Error() string { return e.Msg }
 
 // Callback completes an authorization from the provider's redirect
-// parameters. It returns the server ID on success.
+// parameters. It returns the server ID on success. Attempts that redirect to
+// a loopback address are never completed here.
 func (m *Manager) Callback(ctx context.Context, state, code, iss, providerErr, providerErrDesc string) (int64, error) {
 	if state == "" {
 		return 0, ErrInvalidState
 	}
-	p, err := m.store.TakeOAuthPending(ctx, state, PendingMaxAge)
-	if errors.Is(err, store.ErrNotFound) {
-		return 0, ErrInvalidState
-	}
+	p, ac, err := m.takePending(ctx, state)
 	if err != nil {
 		return 0, err
 	}
+	if ac.RedirectURI != m.redirect {
+		return 0, ErrInvalidState
+	}
+	return m.finish(ctx, p, ac, code, iss, providerErr, providerErrDesc)
+}
+
+// CompleteManual completes a loopback attempt from the address the admin's
+// browser ended up on. The pasted URL is never logged or echoed.
+func (m *Manager) CompleteManual(ctx context.Context, serverID int64, pastedURL string) error {
+	pastedURL = strings.TrimSpace(pastedURL)
+	if err := store.ValidateLoopbackRedirect(pastedURL); err != nil {
+		return &CallbackError{Msg: "The pasted address is not a loopback address (http://127.0.0.1, localhost or [::1]) without a fragment."}
+	}
+	u, err := url.Parse(pastedURL)
+	if err != nil {
+		return &CallbackError{Msg: "The pasted address is not a valid URL."}
+	}
+	q := u.Query()
+	state := q.Get("state")
+	if state == "" {
+		return ErrInvalidState
+	}
+	// Look before taking: a paste for the wrong server or address must not
+	// use up an attempt that belongs to someone else.
+	peek, err := m.store.GetOAuthPending(ctx, state, PendingMaxAge)
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrInvalidState
+	}
+	if err != nil {
+		return err
+	}
+	if peek.ServerID != serverID {
+		return ErrInvalidState
+	}
+	pac, err := decodeContext(peek.Context)
+	if err != nil {
+		return err
+	}
+	if !m.matchesRedirect(pac, u) {
+		return &CallbackError{Msg: "The pasted address does not match the redirect address of this authorization."}
+	}
+	p, ac, err := m.takePending(ctx, state)
+	if err != nil {
+		return err
+	}
+	if p.ServerID != serverID || !m.matchesRedirect(ac, u) {
+		return ErrInvalidState
+	}
+	_, err = m.finish(ctx, p, ac, q.Get("code"), q.Get("iss"), q.Get("error"), q.Get("error_description"))
+	return err
+}
+
+func decodeContext(raw []byte) (*attemptContext, error) {
+	var ac attemptContext
+	if err := json.Unmarshal(raw, &ac); err != nil {
+		return nil, fmt.Errorf("pending attempt: %w", err)
+	}
+	ac.migrate()
+	return &ac, nil
+}
+
+// sameLoopback compares two loopback URLs ignoring query: scheme and host
+// case-insensitively, the default port as no port, an empty path as "/".
+func sameLoopback(a, b *url.URL) bool {
+	norm := func(u *url.URL) (string, string, string, string) {
+		port := u.Port()
+		if port == "80" && strings.EqualFold(u.Scheme, "http") {
+			port = ""
+		}
+		path := u.Path
+		if path == "" {
+			path = "/"
+		}
+		return strings.ToLower(u.Scheme), strings.ToLower(u.Hostname()), port, path
+	}
+	as, ah, ap, apath := norm(a)
+	bs, bh, bp, bpath := norm(b)
+	return as == bs && ah == bh && ap == bp && apath == bpath
+}
+
+func (m *Manager) matchesRedirect(ac *attemptContext, pasted *url.URL) bool {
+	want, err := url.Parse(ac.RedirectURI)
+	return err == nil && ac.RedirectURI != m.redirect && sameLoopback(pasted, want)
+}
+
+// takePending consumes a pending attempt (single use).
+func (m *Manager) takePending(ctx context.Context, state string) (*store.OAuthPending, *attemptContext, error) {
+	p, err := m.store.TakeOAuthPending(ctx, state, PendingMaxAge)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil, ErrInvalidState
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	ac, err := decodeContext(p.Context)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, ac, nil
+}
+
+// finish is the part of the completion both entry points share.
+func (m *Manager) finish(ctx context.Context, p *store.OAuthPending, ac *attemptContext, code, iss, providerErr, providerErrDesc string) (int64, error) {
 	if providerErr != "" {
 		msg := "The provider refused the authorization: " + providerErr
 		if providerErrDesc != "" {
@@ -323,10 +485,6 @@ func (m *Manager) Callback(ctx context.Context, state, code, iss, providerErr, p
 	if code == "" {
 		return 0, ErrInvalidState
 	}
-	var ac attemptContext
-	if err := json.Unmarshal(p.Context, &ac); err != nil {
-		return 0, fmt.Errorf("pending attempt: %w", err)
-	}
 	// RFC 9207: when the provider says who it is, it must be the issuer the
 	// attempt started with.
 	if iss != "" && strings.TrimRight(iss, "/") != strings.TrimRight(ac.Discovery.Issuer, "/") {
@@ -336,7 +494,7 @@ func (m *Manager) Callback(ctx context.Context, state, code, iss, providerErr, p
 		return 0, &CallbackError{Msg: "The authorization response is missing its issuer."}
 	}
 
-	name, err := m.complete(ctx, p, &ac, code)
+	name, err := m.complete(ctx, p, ac, code)
 	if err != nil {
 		return 0, err
 	}
@@ -363,9 +521,7 @@ func (m *Manager) complete(ctx context.Context, p *store.OAuthPending, ac *attem
 	}
 
 	tok, err := ac.config().Exchange(context.WithValue(ctx, oauth2.HTTPClient, m.http), code,
-		oauth2.VerifierOption(p.CodeVerifier),
-		oauth2.SetAuthURLParam("resource", ac.Resource),
-	)
+		append([]oauth2.AuthCodeOption{oauth2.VerifierOption(p.CodeVerifier)}, ac.resourceOptions()...)...)
 	if err != nil {
 		return "", &CallbackError{Msg: "Exchanging the authorization code failed: " + upstream.RedactURLs(oauthErrorText(err))}
 	}
@@ -469,12 +625,12 @@ func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (stri
 		if err != nil {
 			return "", err
 		}
-		var ac attemptContext
-		if err := json.Unmarshal([]byte(c.ClientRegistrationJSON), &ac); err != nil {
+		ac, err := decodeContext([]byte(c.ClientRegistrationJSON))
+		if err != nil {
 			return "", fmt.Errorf("%w: stored client is unreadable", upstream.ErrNeedsAuth)
 		}
 		ac.ClientSecret = c.ClientSecret
-		s = &session{creds: c, ctx: ac}
+		s = &session{creds: c, ctx: *ac}
 		m.mu.Lock()
 		m.cached[sv.ID] = s
 		m.mu.Unlock()
@@ -540,7 +696,7 @@ func terminal(err error) bool {
 		return false
 	}
 	switch re.ErrorCode {
-	case "invalid_grant", "invalid_client", "unauthorized_client":
+	case "invalid_grant", "invalid_client", "unauthorized_client", "invalid_target":
 		return true
 	case "":
 		// No usable error body (blank or not JSON): judge by the status.
@@ -586,7 +742,9 @@ func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken 
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshToken},
-		"resource":      {ac.Resource},
+	}
+	if ac.ResourceIndicator != "" {
+		form.Set("resource", ac.ResourceIndicator)
 	}
 	if len(ac.Scopes) > 0 {
 		form.Set("scope", strings.Join(ac.Scopes, " "))
@@ -666,7 +824,7 @@ func guardedClient() *http.Client {
 	}).DialContext
 	return &http.Client{
 		Transport: tr,
-		Timeout:   15 * time.Second,
+		Timeout:   10 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return errors.New("too many redirects")

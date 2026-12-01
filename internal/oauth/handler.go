@@ -1,9 +1,12 @@
 package oauth
 
 import (
+	"encoding/json"
 	"errors"
 	"html/template"
 	"net/http"
+	"net/url"
+	"strings"
 )
 
 // The callback is often the only route exposed to the internet, and the
@@ -61,5 +64,45 @@ func (m *Manager) CallbackHandler() http.Handler {
 		}
 		w.WriteHeader(status)
 		_ = callbackPage.Execute(w, data)
+	})
+}
+
+// ClientMetadataURL returns where the client ID metadata document is served
+// for a public URL, or "" when that URL is not https: providers only accept
+// a client ID that is a non-root https URL.
+func ClientMetadataURL(publicURL string) string {
+	u := strings.TrimRight(publicURL, "/") + "/oauth/client-metadata.json"
+	pu, err := url.Parse(u)
+	if err != nil || pu.Scheme != "https" || pu.Path == "" {
+		return ""
+	}
+	return u
+}
+
+// ClientMetadataHandler serves GET /oauth/client-metadata.json, the client
+// ID metadata document. It answers 404 when no document URL is configured.
+func (m *Manager) ClientMetadataHandler() http.Handler {
+	doc := map[string]any{
+		"client_id":                  m.metaURL,
+		"client_name":                "CentralMCP",
+		"redirect_uris":              []string{m.redirect},
+		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"response_types":             []string{"code"},
+		"token_endpoint_auth_method": "none",
+	}
+	body, _ := json.Marshal(doc)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if m.metaURL == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write(body)
 	})
 }
