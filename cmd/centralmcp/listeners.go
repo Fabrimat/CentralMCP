@@ -111,6 +111,10 @@ func (g *serverGroup) serve(ln net.Listener, srv *http.Server) bool {
 	return true
 }
 
+// shutdown stops every server gracefully until ctx ends. Connections still
+// open then (a client keeping a stream or a slow request) are closed: a
+// stop that needed to cut them is still a normal stop, not a failure, so it
+// does not make the process exit with an error.
 func (g *serverGroup) shutdown(ctx context.Context) error {
 	g.mu.Lock()
 	g.closed = true
@@ -118,7 +122,12 @@ func (g *serverGroup) shutdown(ctx context.Context) error {
 	g.mu.Unlock()
 	var errs []error
 	for _, s := range list {
-		errs = append(errs, s.Shutdown(ctx))
+		err := s.Shutdown(ctx)
+		if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			slog.Warn("closing connections still open at the end of the shutdown window", "addr", s.Addr)
+			err = s.Close()
+		}
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
