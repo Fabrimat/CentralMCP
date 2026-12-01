@@ -100,6 +100,25 @@ day, M a few days.
 | P12 | Hash fingerprints and the stored catalog JSON instead of keeping full copies; compute them once per list. | Memory and CPU headroom with large catalogs. | M | Medium: touches list-changed detection. |
 | P13 | Docs drift: plan status, README FAIL list. | Accurate docs. | S | None. |
 
+### Pull requests
+
+Each is based on `feat/tool-filter` (#14) and independent of the others;
+they merge together without conflicts.
+
+| Proposal | Pull request |
+| --- | --- |
+| P1 | #16 |
+| P2 | #17 |
+| P3 | #18 |
+| P4 | #19 |
+| P5 | #20 |
+| P6 | #21 |
+| P7 | #22 |
+| P8 | #24 |
+| P9 | #23 |
+
+P10 to P13 are not done yet.
+
 ### New directions
 
 1. **Tool call log and usage view.** A bounded table (for example 10,000
