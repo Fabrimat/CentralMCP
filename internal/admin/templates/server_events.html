@@ -1,0 +1,22 @@
+{{define "fragment"}}{{template "events" .}}{{end}}
+{{define "events"}}
+<div id="server-events" hx-get="/admin/servers/events" hx-trigger="every 10s" hx-swap="outerHTML">
+  {{if .Events}}
+  <table class="list">
+    <thead><tr><th>Time</th><th>Server</th><th>Event</th><th>Details</th></tr></thead>
+    <tbody>
+    {{range .Events}}
+      <tr>
+        <td>{{stamp .Time}}</td>
+        <td>{{.Name}}</td>
+        <td>{{if eq .Kind "state"}}{{if .From}}{{stateText .From}} to {{end}}<span class="badge state-{{.To}}">{{stateText .To}}</span>{{else}}error{{end}}</td>
+        <td class="error-cell">{{.Message}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">Nothing happened yet since the gateway started.</p>
+  {{end}}
+</div>
+{{end}}

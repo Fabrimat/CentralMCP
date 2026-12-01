@@ -335,7 +335,7 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 			continue
 		}
 		s := unique(base, takenSlugs, false)
-		ns := &store.Namespace{Slug: s, Name: n.Name}
+		ns := &store.Namespace{Slug: s, Name: n.Name, KeepUnavailableTools: true}
 		ids := members[n.UUID]
 		if !dryRun {
 			if err := st.CreateNamespace(ctx, ns); err != nil {

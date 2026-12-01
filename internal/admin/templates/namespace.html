@@ -24,6 +24,9 @@
   <input id="name" name="name" value="{{$v.NS.Name}}" required>
   <label for="slug">Slug</label>
   <input id="slug" name="slug" value="{{$v.NS.Slug}}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*">
+  <label class="check"><input type="checkbox" name="keep_unavailable_tools" value="on"{{if $v.NS.KeepUnavailableTools}} checked{{end}}>
+    Keep listing tools of unavailable servers</label>
+  <p class="hint">Clients keep seeing a server's last known tools while it is down; calling one returns an error that says why.</p>
   <fieldset>
     <legend>Servers</legend>
     {{range $v.Servers}}

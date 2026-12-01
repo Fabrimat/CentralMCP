@@ -77,9 +77,10 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	pool := upstream.New(upstream.Options{
-		Logger:     quiet(),
-		MinBackoff: 20 * time.Millisecond,
-		MaxBackoff: 50 * time.Millisecond,
+		Logger:      quiet(),
+		LazyConnect: true,
+		MinBackoff:  20 * time.Millisecond,
+		MaxBackoff:  50 * time.Millisecond,
 	})
 	gw := New(st, pool, Options{Logger: quiet(), ListTimeout: 2 * time.Second, TouchInterval: 50 * time.Millisecond})
 	mux := http.NewServeMux()
@@ -275,7 +276,10 @@ func TestEndToEnd(t *testing.T) {
 				t.Fatalf("beta__echo = %q", got)
 			}
 
-			// An upstream adds a tool: it reaches the client.
+			// An upstream adds a tool: it reaches the client. Let the
+			// notifications of the recovery above arrive first, or they
+			// would be taken for this one.
+			time.Sleep(200 * time.Millisecond)
 			before = c.changes.Load()
 			alpha.server.AddTool(&mcp.Tool{Name: "added", InputSchema: map[string]any{"type": "object"}},
 				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

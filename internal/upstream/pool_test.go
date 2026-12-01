@@ -103,8 +103,15 @@ func (f *fake) header(name string) string {
 
 func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func newTestPool(t *testing.T, o Options) *Pool {
+// newTestPool returns a pool with lazy connecting, so tests control when a
+// session opens.
+func newTestPool(t *testing.T, o Options) *Pool { return newPool(t, o, true) }
+
+func newPool(t *testing.T, o Options, lazy bool) *Pool {
 	t.Helper()
+	if lazy {
+		o.LazyConnect = true
+	}
 	if o.Logger == nil {
 		o.Logger = quietLogger()
 	}

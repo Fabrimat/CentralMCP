@@ -18,6 +18,7 @@ import (
 	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
+	"github.com/Fabrimat/CentralMCP/internal/notify"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
@@ -97,8 +98,21 @@ func run() error {
 		ClientMetadataURL: cimdURL(cfg),
 		Version:           version,
 	})
-	pool := upstream.New(upstream.Options{Version: version, Tokens: tokens})
+	pool := upstream.New(upstream.Options{Version: version, Tokens: tokens, LazyConnect: cfg.LazyConnect})
 	defer pool.Close()
+	// Before the first sync, so the first connection attempts are seen.
+	// The URL is a secret: only the fact that it is set is logged.
+	if cfg.WebhookURL != "" {
+		watcher := notify.New(notify.Options{
+			URL:     cfg.WebhookURL,
+			After:   cfg.WebhookAfter,
+			Gateway: cfg.PublicURL.String(),
+			Health:  pool.Health,
+		})
+		defer watcher.Close()
+		pool.Subscribe(watcher.Events())
+		slog.Info("outage webhook enabled", "after", cfg.WebhookAfter)
+	}
 	tokens.SetOnChange(pool.Restart)
 	// Before the first sync, so oauth servers with stored tokens start idle
 	// instead of needs_auth.

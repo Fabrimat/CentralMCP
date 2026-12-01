@@ -58,6 +58,7 @@ type Store interface {
 // Upstreams reports health and can check a server on demand.
 type Upstreams interface {
 	HealthAll() map[int64]upstream.Health
+	Events(limit int) []upstream.Event
 	Tools(ctx context.Context, serverID int64) ([]*mcp.Tool, error)
 }
 
@@ -151,6 +152,7 @@ func (a *Admin) routes() http.Handler {
 
 	mux.HandleFunc("GET /admin/servers", a.listServers)
 	mux.HandleFunc("GET /admin/servers/rows", a.serverRows)
+	mux.HandleFunc("GET /admin/servers/events", a.serverEvents)
 	mux.HandleFunc("GET /admin/servers/new", a.newServer)
 	mux.HandleFunc("POST /admin/servers", a.createServer)
 	mux.HandleFunc("GET /admin/servers/{id}", a.editServer)
@@ -259,6 +261,8 @@ type page struct {
 	Error   string
 	Notice  string
 	Data    any
+	// Events is the recent event list of the servers page.
+	Events []upstream.Event
 }
 
 func (a *Admin) render(w http.ResponseWriter, r *http.Request, status int, name string, p page) {
@@ -296,15 +300,17 @@ func (a *Admin) parseTemplates() error {
 		"ago":       ago,
 		"until":     until,
 		"stateText": stateText,
+		"stamp":     stamp,
 	}
 	pages := map[string][]string{
-		"login":         {"templates/layout.html", "templates/login.html"},
-		"servers":       {"templates/layout.html", "templates/servers.html", "templates/server_rows.html"},
-		"fragment:rows": {"templates/server_rows.html"},
-		"server_form":   {"templates/layout.html", "templates/server_form.html"},
-		"namespaces":    {"templates/layout.html", "templates/namespaces.html"},
-		"namespace_new": {"templates/layout.html", "templates/namespace_new.html"},
-		"namespace":     {"templates/layout.html", "templates/namespace.html"},
+		"login":           {"templates/layout.html", "templates/login.html"},
+		"servers":         {"templates/layout.html", "templates/servers.html", "templates/server_rows.html", "templates/server_events.html"},
+		"fragment:rows":   {"templates/server_rows.html"},
+		"fragment:events": {"templates/server_events.html"},
+		"server_form":     {"templates/layout.html", "templates/server_form.html"},
+		"namespaces":      {"templates/layout.html", "templates/namespaces.html"},
+		"namespace_new":   {"templates/layout.html", "templates/namespace_new.html"},
+		"namespace":       {"templates/layout.html", "templates/namespace.html"},
 	}
 	a.pages = map[string]*template.Template{}
 	for name, files := range pages {
@@ -361,3 +367,7 @@ func stateText(s upstream.State) string {
 		return string(s)
 	}
 }
+
+// stamp formats an event time, in UTC so the page reads the same wherever
+// the admin sits.
+func stamp(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05") + " UTC" }

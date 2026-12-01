@@ -5,6 +5,7 @@
   <tr>
     <td><a href="/admin/servers/{{.ID}}">{{.Name}}</a><div class="sub">{{.Host}}</div></td>
     <td><span class="badge state-{{.State}}">{{stateText .State}}</span>
+      {{if not .DownSince.IsZero}}<div class="sub">down since {{ago .DownSince}}</div>{{end}}
       {{if not .LastSuccess.IsZero}}<div class="sub">last ok {{ago .LastSuccess}}</div>{{end}}</td>
     <td>{{if eq .State "ok"}}{{.Tools}}{{else}}-{{end}}</td>
     <td>{{.AuthMode}}</td>

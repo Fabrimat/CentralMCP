@@ -10,6 +10,27 @@ type Namespace struct {
 	ID   int64
 	Slug string
 	Name string
+	// KeepUnavailableTools keeps listing the tools of members that are
+	// unavailable, from their last-known-good lists.
+	KeepUnavailableTools bool
+}
+
+const namespaceColumns = "id, slug, name, keep_unavailable_tools"
+
+func (ns *Namespace) scan(row interface{ Scan(...any) error }) error {
+	var keep int
+	if err := row.Scan(&ns.ID, &ns.Slug, &ns.Name, &keep); err != nil {
+		return err
+	}
+	ns.KeepUnavailableTools = keep != 0
+	return nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 var slugRE = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
@@ -30,7 +51,8 @@ func (s *Store) CreateNamespace(ctx context.Context, ns *Namespace) error {
 		return err
 	}
 	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO namespaces (slug, name) VALUES (?, ?)", ns.Slug, ns.Name)
+		"INSERT INTO namespaces (slug, name, keep_unavailable_tools) VALUES (?, ?, ?)",
+		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools))
 	if err != nil {
 		return mapErr(err)
 	}
@@ -44,7 +66,8 @@ func (s *Store) UpdateNamespace(ctx context.Context, ns *Namespace) error {
 		return err
 	}
 	return affected(s.db.ExecContext(ctx,
-		"UPDATE namespaces SET slug = ?, name = ? WHERE id = ?", ns.Slug, ns.Name, ns.ID))
+		"UPDATE namespaces SET slug = ?, name = ?, keep_unavailable_tools = ? WHERE id = ?",
+		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), ns.ID))
 }
 
 // DeleteNamespace removes a namespace together with its server mappings and
@@ -56,8 +79,8 @@ func (s *Store) DeleteNamespace(ctx context.Context, id int64) error {
 // GetNamespace returns the namespace with the given ID.
 func (s *Store) GetNamespace(ctx context.Context, id int64) (*Namespace, error) {
 	var ns Namespace
-	err := s.db.QueryRowContext(ctx,
-		"SELECT id, slug, name FROM namespaces WHERE id = ?", id).Scan(&ns.ID, &ns.Slug, &ns.Name)
+	err := ns.scan(s.db.QueryRowContext(ctx,
+		"SELECT "+namespaceColumns+" FROM namespaces WHERE id = ?", id))
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -67,8 +90,8 @@ func (s *Store) GetNamespace(ctx context.Context, id int64) (*Namespace, error) 
 // GetNamespaceBySlug returns the namespace with the given slug.
 func (s *Store) GetNamespaceBySlug(ctx context.Context, slug string) (*Namespace, error) {
 	var ns Namespace
-	err := s.db.QueryRowContext(ctx,
-		"SELECT id, slug, name FROM namespaces WHERE slug = ?", slug).Scan(&ns.ID, &ns.Slug, &ns.Name)
+	err := ns.scan(s.db.QueryRowContext(ctx,
+		"SELECT "+namespaceColumns+" FROM namespaces WHERE slug = ?", slug))
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -77,7 +100,7 @@ func (s *Store) GetNamespaceBySlug(ctx context.Context, slug string) (*Namespace
 
 // ListNamespaces returns every namespace ordered by slug.
 func (s *Store) ListNamespaces(ctx context.Context) ([]*Namespace, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id, slug, name FROM namespaces ORDER BY slug")
+	rows, err := s.db.QueryContext(ctx, "SELECT "+namespaceColumns+" FROM namespaces ORDER BY slug")
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +108,7 @@ func (s *Store) ListNamespaces(ctx context.Context) ([]*Namespace, error) {
 	var out []*Namespace
 	for rows.Next() {
 		var ns Namespace
-		if err := rows.Scan(&ns.ID, &ns.Slug, &ns.Name); err != nil {
+		if err := ns.scan(rows); err != nil {
 			return nil, err
 		}
 		out = append(out, &ns)

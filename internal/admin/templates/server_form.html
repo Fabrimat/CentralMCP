@@ -20,6 +20,7 @@
 <section class="card status">
   <span class="badge state-{{.State}}">{{stateText .State}}</span>
   <span>since {{ago .Since}}</span>
+  {{if not .OutageSince.IsZero}}<span>down since {{ago .OutageSince}}</span>{{end}}
   {{if eq .State "ok"}}<span>{{.Tools}} tools</span>{{end}}
   {{if not .LastSuccess.IsZero}}<span>last ok {{ago .LastSuccess}}</span>{{end}}
   {{if .LastError}}<p class="last-error">Last error ({{ago .LastErrorAt}}): {{.LastError}}</p>{{end}}

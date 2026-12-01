@@ -461,7 +461,7 @@ func (e *env) newRuntime() (*Manager, *upstream.Pool) {
 		opts.ClientMetadataURL = e.meta.URL + "/oauth/client-metadata.json"
 	}
 	mgr := New(e.st, opts)
-	pool := upstream.New(upstream.Options{Logger: quiet(), Tokens: mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
+	pool := upstream.New(upstream.Options{Logger: quiet(), LazyConnect: true, Tokens: mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
 	mgr.SetOnChange(pool.Restart)
 	servers, err := e.st.ListServers(context.Background())
 	if err != nil {

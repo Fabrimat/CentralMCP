@@ -53,7 +53,8 @@ Single Go binary:
 | `internal/config` | env configuration |
 | `internal/store` | SQLite (modernc.org/sqlite, WAL), embedded SQL migrations, repositories |
 | `internal/secrets` | AES-256-GCM sealing of secrets with `CENTRALMCP_SECRET_KEY` |
-| `internal/upstream` | client sessions to remote servers, auth injection, reconnect with backoff, health tracking, tool list cache |
+| `internal/upstream` | client sessions to remote servers, auth injection, reconnect with backoff, health tracking, event log, tool list cache |
+| `internal/notify` | outage webhook: one message per long outage and one on recovery |
 | `internal/oauth` | upstream OAuth: discovery, DCR, PKCE, callback, refresh (built on `go-sdk/auth` and `go-sdk/oauthex`) |
 | `internal/gateway` | per-namespace MCP server: aggregated `tools/list`, routed `tools/call`, list-changed notifications, API key check |
 | `internal/admin` | admin UI handlers, templates and static assets via `go:embed` |
@@ -78,7 +79,8 @@ oauth_credentials(server_id PK→servers, access_token_enc, refresh_token_enc,
 
 oauth_pending(state PK, server_id, code_verifier_enc, context_enc, created_at)   -- short-lived
 
-namespaces(id, slug UNIQUE, name)
+namespaces(id, slug UNIQUE, name, keep_unavailable_tools[0|1, default 1])
+server_catalogs(server_id PK→servers ON DELETE CASCADE, url, tools_json, updated_at)
 namespace_servers(namespace_id, server_id)
 api_keys(id, namespace_id, name, prefix, hash, created_at, last_used_at)
 ```
@@ -88,22 +90,27 @@ Rules:
 - `auth_mode` is the only source of truth for how a server authenticates. An `oauth` server without valid credentials is "needs authorization"; a `static` server never consults OAuth tables.
 - A failed or abandoned OAuth attempt only lives in `oauth_pending` and expires; it can never change how a server authenticates. Everything the callback needs (endpoints, client, scopes) is staged sealed in `oauth_pending.context_enc` and copied into `oauth_credentials` only when the attempt succeeds.
 - `oauth_credentials.resource` is the server URL the tokens were issued for; tokens are never sent to another URL (after an edit, the server needs a new authorization). A dynamically registered client's secret is kept sealed in `client_secret_enc`, not in `client_registration_json`. (Added by migration 0002.)
+- `server_catalogs` holds the last tool list a server offered, with the URL it was read from. It is only used while the server still has that URL. (Added by migration 0004.)
 - Secrets are sealed with AES-GCM; API keys are stored as SHA-256 hashes (keys are high entropy, so a fast hash is fine) and shown once.
 
 ## Runtime behaviour
 
-- Upstream sessions are opened lazily on first use and kept alive; on failure they reconnect with capped exponential backoff.
-- Health per server: `ok`, `degraded` (last call failed, retrying), `down`, `needs_auth`, `disabled`, and `idle` (enabled but never used yet: sessions are lazy, so neither `ok` nor `down` would be true), with last error and last success time. Kept in memory, shown in the admin UI and in `/healthz` summary.
+- Every enabled server is connected as soon as it is added or changed (at start, and in every `Sync` after a configuration change), so an outage of a server nobody used yet is noticed too. `CENTRALMCP_LAZY_CONNECT=true` restores lazy behaviour: sessions are then opened on first use. Sessions are kept alive; on failure they reconnect with capped exponential backoff.
+- Health per server: `ok`, `degraded` (last call failed, retrying), `down`, `needs_auth`, `disabled`, and `idle` (enabled, but no connection was attempted yet: the state before the first attempt, and the permanent state of an unused server in lazy mode), with last error, last success time and, during an outage, when it began (`down since`). Kept in memory, shown in the admin UI and in `/healthz` summary.
+  - `down since` is set when a server leaves `ok` or `idle` for `degraded`, `down` or `needs_auth`, kept through further bad states and cleared when the server is `ok` again. A server that starts in `needs_auth` counts from that moment.
+- The pool keeps the last 256 events in a ring buffer (state changes, and connect and call failures, with redacted and truncated messages) and shows the newest 50 on the servers page. Subscribers (the webhook watcher) get events through a buffered channel; when it is full the event is dropped and logged, so a slow subscriber never blocks a supervisor.
+- Outage webhook: with `CENTRALMCP_WEBHOOK_URL` set, a server that stays in `down` or `needs_auth` for `CENTRALMCP_WEBHOOK_AFTER` (default 5m) causes one POST `{"event":"server_down","server","state","since","last_error","gateway"}` per outage; when it is `ok` again after such a message, one `{"event":"server_recovered",...,"down_for"}` follows. Outage tracking is in memory: a restart during an outage sends a second `server_down` after the delay, and a recovery across a restart is not announced. A short blip, a disabled or a removed server sends nothing; an edit or a reconnect of an enabled server keeps the outage open. Delivery is asynchronous through a bounded queue, with a 10 s timeout and up to 3 attempts with backoff; then it is logged and dropped. The URL is a secret: it is never logged, shown in the admin UI or reported by `/healthz`, and delivery failures are logged without it. The URL is owner-configured and may be on a private network, so the client has no SSRF guard.
   - A lost session or a failed call makes a server `degraded`; it turns `down` after a few failed reconnects, and at once when the upstream answers 401/403. Reconnects continue in the background with capped backoff; while waiting, calls fail fast instead of blocking.
   - Only transport failures change health. A tool returning an error, a JSON-RPC error and a caller cancelling are answers, not outages. A failed `tools/call` is never retried, since it may have run upstream.
   - `/healthz` returns 503 only when the process or the database is unhealthy; upstream counts are informational, so an upstream outage never restarts the gateway.
 - Static credentials are sent only when `auth_mode` is `static`, and only to the server's own scheme and host, never to a redirect target on another origin.
 - Some MCP servers carry a secret in their URL. URLs in stored and logged error text are reduced to scheme and host; server URLs may not contain `user:password`.
-- Tool lists are cached per server, refreshed on connect, on `notifications/tools/list_changed`, and by a slow periodic refresh. A namespace `tools/list` is the union of its healthy servers' cached lists; unavailable servers are skipped and logged, not fatal.
+- Tool lists are cached per server, refreshed on connect, on `notifications/tools/list_changed`, and by a slow periodic refresh. A namespace `tools/list` is the union of its healthy servers' cached lists. For a member that is not healthy, a namespace with "keep listing tools of unavailable servers" (default on) keeps offering the server's last-known-good tool list, read from `server_catalogs` (so it also works after a restart), as long as the stored URL equals the server's current URL; with the option off, or without a stored list, an unavailable server is skipped and logged, not fatal. Only tools are kept, not prompts or resources. The list is stored whenever a server's tools are loaded or change, by a background writer that never blocks the pool.
 - Tool names are exposed as `<server>__<tool>` (compatible with existing clients). `tools/call` is routed by the registered name; a name that is not registered is split on the first `__` to tell the client which member server is unavailable.
   Server names are therefore restricted to letters, digits and single `-` or `_` (no `__`), at most 64 characters.
-- Each namespace has its own `mcp.Server` and its own `StreamableHTTPHandler`, so a session ID from one namespace is unknown to every other. The namespace server's tools mirror the healthy members' cached lists, applied as diffs, so the SDK sends list-changed notifications only when something really changed, on every protocol version.
+- Each namespace has its own `mcp.Server` and its own `StreamableHTTPHandler`, so a session ID from one namespace is unknown to every other. The namespace server's tools mirror the healthy members' cached lists (plus the kept lists of unavailable members, when the namespace keeps them), applied as diffs, so the SDK sends list-changed notifications only when something really changed, on every protocol version.
 - A `tools/list` first gives members without a session up to 3 s to connect; slower ones join later through list-changed. Upstream tools with a schema the SDK rejects are skipped and logged.
+- A call to a kept tool of a server in an outage returns a tool result with `isError`, `upstream server <name> is <state> since <time>: <last error>` (redacted, truncated), without calling the pool. The same registrations serve live and kept tools, so a flapping server causes no list-changed notifications.
 - A call to an unreachable upstream returns a tool result with `isError` and a redacted reason; a JSON-RPC error from the upstream is passed through unchanged.
 - Namespace endpoints check the API key (`Authorization: Bearer`) before the slug and answer every failure with the same 401. `last_used_at` is written in the background, at most once a minute per key. Client sessions that send no request for 2 hours are closed; the client then starts a new one.
 - OAuth tokens are refreshed shortly before expiry with one in-flight refresh per server (a mutex is enough in a single process). A refresh rejected by the provider moves the server to `needs_auth`.
@@ -136,12 +143,13 @@ Rules:
 - Strict CSP (`script-src 'self'`, no inline script or style); htmx runs with eval and injected styles disabled.
 - Stored secrets are never sent back to the browser: forms show whether a secret is set, a blank field keeps it, and a checkbox removes it. Changing `auth_mode` deletes the secrets of the mode left behind.
 - Every change to servers, namespaces or mappings ends with a gateway reload. API keys are checked against the store per request, so creating or revoking one needs no reload; an event stream already open with a revoked key stays open until it ends.
-- New servers stay `idle` until used; "Check now" on a server connects it on demand.
+- The server list and page show `down since` for unhealthy servers, and the servers page a "Recent events" section (last 50, newest first, escaped). A new server connects at once; with lazy connecting it stays `idle` until used, and "Check now" connects it on demand. The namespace form has the "Keep listing tools of unavailable servers" checkbox.
 
 ## Memory budget
 
 - No CGO, pure Go SQLite, `GOMEMLIMIT=40MiB` in the image.
 - No per-request buffering of whole upstream responses beyond what the SDK needs.
+- The event history is a ring of 256 entries (messages cut to 300 characters), the webhook queue holds 32 messages, and there is one stored tool list per server, so none of them grows with uptime.
 - Admin UI is server rendered; htmx (about 16 KB gzipped) is the only JS, embedded.
 - Target is measured with ~15 upstream servers and a few hundred tools.
 

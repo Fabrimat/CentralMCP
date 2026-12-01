@@ -3,7 +3,8 @@
 // Each namespace has its own mcp.Server and StreamableHTTPHandler, so a
 // session opened in one namespace can never be used through another. The
 // server's tools mirror the cached tool lists of the namespace's healthy
-// upstream servers, renamed to "<server>__<tool>". Keeping them registered
+// upstream servers, renamed to "<server>__<tool>"; a namespace may also keep
+// listing the last-known-good tools of unavailable servers. Keeping them registered
 // on the server (rather than answering tools/list by hand) lets the SDK send
 // list-changed notifications to connected clients on every protocol version.
 package gateway
@@ -47,6 +48,8 @@ type Store interface {
 	ListNamespaceServers(ctx context.Context, namespaceID int64) ([]*store.Server, error)
 	LookupAPIKey(ctx context.Context, key string) (*store.APIKey, error)
 	TouchAPIKey(ctx context.Context, id int64, t time.Time) error
+	PutServerCatalog(ctx context.Context, c *store.ServerCatalog) error
+	ListServerCatalogs(ctx context.Context) ([]*store.ServerCatalog, error)
 }
 
 // Gateway routes /n/{slug}/mcp to the namespace's MCP server.
@@ -56,6 +59,7 @@ type Gateway struct {
 	opts  Options
 	log   *slog.Logger
 	touch *toucher
+	cats  *catalogs
 
 	reloadMu sync.Mutex // serialises Reload
 
@@ -93,6 +97,8 @@ func New(st Store, pool *upstream.Pool, opts Options) *Gateway {
 		byServer: map[int64][]*namespace{},
 	}
 	g.touch = newToucher(st, opts.TouchInterval, opts.Logger)
+	g.cats = newCatalogs(st, opts.Logger)
+	pool.SetOnTools(g.cats.put)
 	pool.SetOnChange(g.upstreamChanged)
 	return g
 }
@@ -129,10 +135,13 @@ func (g *Gateway) Reload(ctx context.Context) error {
 			return fmt.Errorf("gateway: load namespace %s: %w", ns.Slug, err)
 		}
 		for _, sv := range svs {
-			members[ns.ID] = append(members[ns.ID], member{id: sv.ID, name: sv.Name})
+			members[ns.ID] = append(members[ns.ID], member{id: sv.ID, name: sv.Name, url: sv.URL, enabled: sv.Enabled})
 		}
 	}
 
+	// Before the sync: the last-known-good lists must be known before the
+	// first connection attempts report newer ones.
+	g.cats.load(ctx, servers)
 	g.pool.Sync(servers)
 
 	g.mu.Lock()
@@ -149,7 +158,7 @@ func (g *Gateway) Reload(ctx context.Context) error {
 			ns = g.newNamespace(row.ID)
 			g.byID[row.ID] = ns
 		}
-		ns.setConfig(row.Slug, members[row.ID])
+		ns.setConfig(row.Slug, members[row.ID], row.KeepUnavailableTools)
 	}
 	for id, ns := range g.byID {
 		if !seen[id] {
@@ -177,7 +186,7 @@ func (g *Gateway) reindexLocked() {
 	g.bySlug = make(map[string]*namespace, len(g.byID))
 	g.byServer = map[int64][]*namespace{}
 	for _, ns := range g.byID {
-		slug, ms := ns.config()
+		slug, ms, _ := ns.config()
 		g.bySlug[slug] = ns
 		for _, m := range ms {
 			g.byServer[m.id] = append(g.byServer[m.id], ns)
@@ -206,6 +215,7 @@ func (g *Gateway) Close() {
 		ns.close()
 	}
 	g.touch.close()
+	g.cats.close()
 }
 
 // ServeHTTP serves /n/{slug}/mcp. It must be mounted on a pattern that
