@@ -35,6 +35,7 @@ var staticFS embed.FS
 type Store interface {
 	control.Store
 
+	GetServerCatalog(ctx context.Context, serverID int64) (*store.ServerCatalog, error)
 	CreateAdminKey(ctx context.Context, name string) (*store.AdminKey, string, error)
 	ListAdminKeys(ctx context.Context) ([]*store.AdminKey, error)
 	DeleteAdminKey(ctx context.Context, id int64) error

@@ -35,6 +35,14 @@ type ServerInput struct {
 	// OAuthAuthorizeParams replaces the stored parameters when non-nil; an
 	// empty map removes them.
 	OAuthAuthorizeParams map[string]string
+	// ToolsAllow and ToolsDeny replace the tool filter lists when non-nil;
+	// an empty list removes the list.
+	ToolsAllow []string
+	ToolsDeny  []string
+	// RedactResults switches the redaction of sensitive keys in tool
+	// results; RedactKeys replaces the extra key names when non-nil.
+	RedactResults *bool
+	RedactKeys    []string
 
 	StaticBearer      string
 	ClearBearer       bool
@@ -134,6 +142,18 @@ func FormatParams(p map[string]string) string {
 	return strings.Join(lines, "\n")
 }
 
+// ParseListLines reads a list, one entry per line. Blank lines are skipped
+// and each entry is trimmed; the result is never nil.
+func ParseListLines(text string) []string {
+	out := []string{}
+	for _, line := range strings.Split(text, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
 // ParseHeaderLines reads static headers, one Name: value per line.
 func ParseHeaderLines(text string) (map[string]string, error) {
 	out := map[string]string{}
@@ -187,6 +207,18 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 	}
 	if in.ToolTimeout != nil {
 		sv.ToolTimeout = *in.ToolTimeout
+	}
+	if in.ToolsAllow != nil {
+		sv.ToolsAllow = cleanList(in.ToolsAllow)
+	}
+	if in.ToolsDeny != nil {
+		sv.ToolsDeny = cleanList(in.ToolsDeny)
+	}
+	if in.RedactResults != nil {
+		sv.RedactResults = *in.RedactResults
+	}
+	if in.RedactKeys != nil {
+		sv.RedactKeys = cleanList(in.RedactKeys)
 	}
 	if in.OAuthAuthorizeParams != nil {
 		if err := ValidateParams(in.OAuthAuthorizeParams); err != nil {
@@ -251,6 +283,19 @@ func originOf(raw string) string {
 	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
+// cleanList returns a copy of l with each entry trimmed, nil when empty.
+// Validation of the entries is the store's.
+func cleanList(l []string) []string {
+	if len(l) == 0 {
+		return nil
+	}
+	out := make([]string, len(l))
+	for i, e := range l {
+		out[i] = strings.TrimSpace(e)
+	}
+	return out
+}
+
 func copyMap(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
@@ -262,7 +307,7 @@ func copyMap(m map[string]string) map[string]string {
 // CreateServer stores a new server and reloads the gateway. The attempted
 // server is returned with an error too, once the input was understood.
 func (s *Service) CreateServer(ctx context.Context, in ServerInput) (*store.Server, error) {
-	sv, err := ApplyServer(&store.Server{}, in)
+	sv, err := ApplyServer(&store.Server{RedactResults: true}, in)
 	if err != nil {
 		return sv, err
 	}

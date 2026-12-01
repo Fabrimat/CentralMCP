@@ -245,7 +245,7 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 			continue
 		}
 		name = unique(name, takenNames, false)
-		sv := &store.Server{Name: name, URL: *s.URL, Transport: transport, AuthMode: store.AuthNone, Enabled: true}
+		sv := &store.Server{Name: name, URL: *s.URL, Transport: transport, AuthMode: store.AuthNone, Enabled: true, RedactResults: true}
 
 		headers := map[string]string{}
 		var dropped []string

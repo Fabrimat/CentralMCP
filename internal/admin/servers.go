@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -89,6 +90,12 @@ func (a *Admin) loadServerRows(ctx context.Context) ([]serverRow, error) {
 	return rows, nil
 }
 
+// toolRow is an upstream tool in the server form.
+type toolRow struct {
+	Name   string
+	Hidden bool
+}
+
 // serverView is the server form. It never carries stored secret values,
 // only whether they are set.
 type serverView struct {
@@ -103,6 +110,15 @@ type serverView struct {
 	OAuthScopes   string
 	// ToolTimeout is the per-call timeout in seconds, 0 for none.
 	ToolTimeout int
+	// ToolsAllow, ToolsDeny and RedactKeys are one entry per line.
+	ToolsAllow    string
+	ToolsDeny     string
+	RedactResults bool
+	RedactKeys    string
+	// UpstreamTools are the server's last known tools, each marked when the
+	// tool filter hides it.
+	UpstreamTools []toolRow
+	HiddenTools   int
 	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
 	// provider-specific OAuth settings.
 	LoopbackRedirect string
@@ -132,6 +148,10 @@ func viewOf(sv *store.Server) serverView {
 		OAuthClientID:    sv.OAuthClientID,
 		OAuthScopes:      sv.OAuthScopes,
 		ToolTimeout:      sv.ToolTimeout,
+		ToolsAllow:       strings.Join(sv.ToolsAllow, "\n"),
+		ToolsDeny:        strings.Join(sv.ToolsDeny, "\n"),
+		RedactResults:    sv.RedactResults,
+		RedactKeys:       strings.Join(sv.RedactKeys, "\n"),
 		LoopbackRedirect: sv.OAuthRedirectURI,
 		AuthorizeParams:  control.FormatParams(sv.OAuthAuthorizeParams),
 		HasBearer:        sv.StaticBearer != "",
@@ -164,7 +184,7 @@ func secretsNote(r *http.Request) string {
 }
 
 func (a *Admin) newServer(w http.ResponseWriter, r *http.Request) {
-	v := serverView{New: true, Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true}
+	v := serverView{New: true, Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true, RedactResults: true}
 	a.render(w, r, http.StatusOK, "server_form", page{Title: "New server", Nav: "servers", Data: v})
 }
 
@@ -188,12 +208,39 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 	if h, ok := a.upstreams.HealthAll()[sv.ID]; ok {
 		v.Health = &h
 	}
+	if sv.ID != 0 {
+		v.UpstreamTools, v.HiddenTools = a.toolRows(sv)
+	}
 	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth && sv.ID != 0 {
 		st := a.opts.OAuth.Status(context.Background(), sv)
 		v.OAuth = &st
 		v.RedirectURI = a.opts.OAuthRedirectURI
 	}
 	return v
+}
+
+// toolRows lists the last known tools of a server, from the stored
+// catalog, and how many of them the tool filter hides.
+func (a *Admin) toolRows(sv *store.Server) (rows []toolRow, hidden int) {
+	c, err := a.store.GetServerCatalog(context.Background(), sv.ID)
+	if err != nil {
+		return nil, 0
+	}
+	var tools []struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal([]byte(c.ToolsJSON), &tools) != nil {
+		return nil, 0
+	}
+	for _, t := range tools {
+		h := !sv.ToolAllowed(t.Name)
+		if h {
+			hidden++
+		}
+		rows = append(rows, toolRow{Name: t.Name, Hidden: h})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
+	return rows, hidden
 }
 
 // oauthConnect starts an authorization and shows a link to the provider.
@@ -427,6 +474,16 @@ func serverInputFromForm(r *http.Request) (control.ServerInput, error) {
 			}
 		}
 		in.ToolTimeout = &n
+	}
+	// The filter and redaction fields come together; a post without them
+	// (an older form) keeps what is stored, and a missing checkbox is only
+	// read as "off" when the other fields show the form carried it.
+	if _, present := r.PostForm["tools_allow"]; present {
+		redact := r.PostFormValue("redact_results") == "on"
+		in.ToolsAllow = control.ParseListLines(r.PostFormValue("tools_allow"))
+		in.ToolsDeny = control.ParseListLines(r.PostFormValue("tools_deny"))
+		in.RedactKeys = control.ParseListLines(r.PostFormValue("redact_keys"))
+		in.RedactResults = &redact
 	}
 	params, err := control.ParseParamLines(r.PostFormValue("oauth_authorize_params"))
 	if err != nil {
