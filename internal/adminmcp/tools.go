@@ -159,7 +159,7 @@ func (h *Handler) oauthInfo(ctx context.Context, sv *store.Server) *oauthInfo {
 		Connected: st.Connected, CanRefresh: st.CanRefresh, ConsecutiveFailures: st.ConsecutiveFailures,
 		LastErrorCode: st.LastErrorCode, PersistPending: st.PersistPending,
 		LastRefreshAt:  stamp(st.LastRefreshAt),
-		UntrustedScope: cut(st.GrantedScope, maxErrorText),
+		UntrustedScope: cut(scrub(sv, st.GrantedScope), maxErrorText),
 	}
 	if st.Connected {
 		o.TokenExpiry = "unknown"
@@ -172,7 +172,7 @@ func (h *Handler) oauthInfo(ctx context.Context, sv *store.Server) *oauthInfo {
 		o.LastRefreshResult = "ok"
 	case st.LastRefreshResult != "":
 		o.LastRefreshResult = "failed"
-		o.UntrustedErr = cut(st.LastRefreshResult, maxErrorText)
+		o.UntrustedErr = cut(scrub(sv, st.LastRefreshResult), maxErrorText)
 	}
 	if st.Connected && st.NoRefreshToken {
 		o.Warnings = append(o.Warnings, oauth.NoRefreshTokenWarning+". "+oauth.NoRefreshTokenHint)
@@ -208,7 +208,7 @@ func (h *Handler) serverInfo(ctx context.Context, sv *store.Server, hl upstream.
 		LastSuccess:  stamp(hl.LastSuccess),
 		LastErrorAt:  stamp(hl.LastErrorAt),
 		Tools:        hl.Tools,
-		UntrustedErr: cut(hl.LastError, maxErrorText),
+		UntrustedErr: cut(scrub(sv, hl.LastError), maxErrorText),
 		OAuth:        h.oauthInfo(ctx, sv),
 		ToolTimeout:  sv.ToolTimeout,
 	}
@@ -382,13 +382,28 @@ func (h *Handler) registerReadTools() {
 					return out, "", err
 				}
 			}
+			// Event text is scrubbed of the secrets of the server it is
+			// about, like every other upstream text. A server deleted since
+			// has no stored secrets left to look for.
+			servers, err := h.svc.Store.ListServers(ctx)
+			if err != nil {
+				return out, "", err
+			}
+			byID := make(map[int64]*store.Server, len(servers))
+			for _, sv := range servers {
+				byID[sv.ID] = sv
+			}
 			for _, e := range h.svc.Upstreams.Events(0) {
 				if in.Server != "" && e.Name != in.Server {
 					continue
 				}
+				msg := e.Message
+				if sv := byID[e.ServerID]; sv != nil {
+					msg = scrub(sv, msg)
+				}
 				out.Events = append(out.Events, eventInfo{
 					Time: stamp(e.Time), Server: e.Name, Kind: string(e.Kind),
-					From: string(e.From), To: string(e.To), Text: cut(e.Message, maxErrorText),
+					From: string(e.From), To: string(e.To), Text: cut(msg, maxErrorText),
 				})
 				if len(out.Events) == limit {
 					break

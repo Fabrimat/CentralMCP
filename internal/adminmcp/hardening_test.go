@@ -2,12 +2,14 @@ package adminmcp
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -145,5 +147,62 @@ func TestDestructiveToolsNeedConfirm(t *testing.T) {
 	ok(t, cs, "set_namespace_servers", map[string]any{"slug": "dev", "servers": []string{}, "confirm": true}, nil)
 	if m, _ := e.st.ListNamespaceServers(ctx, ns.ID); len(m) != 0 {
 		t.Fatal("confirmed empty list not applied")
+	}
+}
+
+// structured is the structured content of a tool result as JSON text, which
+// is what an MCP client receives besides the text content.
+func structured(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	b, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b) + text(res)
+}
+
+// Health, OAuth and event text written by an upstream or a provider is
+// scrubbed of the server's own secrets, like check_server and test_tool.
+// The upstream here echoes the credentials in its error body; today's
+// transport errors do not carry the body, so for health and events this is
+// a guard against that changing. The provider text of the OAuth status does
+// reach the output, and is what the test fails on without the scrub.
+func TestHealthAndEventTextIsScrubbed(t *testing.T) {
+	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rejected credentials "+r.Header.Get("Authorization")+" "+r.Header.Get("X-Key"), http.StatusBadRequest)
+	}))
+	t.Cleanup(func() {
+		echo.CloseClientConnections()
+		echo.Close()
+	})
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	ok(t, cs, "create_server", map[string]any{"name": "s", "url": echo.URL, "auth_mode": "static",
+		"static_bearer": markerBearer, "static_headers": map[string]any{"X-Key": markerHeader}}, nil)
+	ok(t, cs, "check_server", map[string]any{"name": "s"}, nil)
+
+	const clientSecret = "MARKER-CLIENT-SECRET-77aa"
+	ok(t, cs, "create_server", map[string]any{"name": "o", "url": "https://o.test/mcp", "auth_mode": "oauth",
+		"oauth_client_id": "client", "oauth_client_secret": clientSecret}, nil)
+	e.oauth.status = oauth.Status{Connected: true, LastRefreshResult: "invalid_client: " + clientSecret, GrantedScope: "read " + clientSecret}
+
+	var events eventsOut
+	res := []*mcp.CallToolResult{
+		ok(t, cs, "get_server", map[string]any{"name": "s"}, nil),
+		ok(t, cs, "get_server", map[string]any{"name": "o"}, nil),
+		ok(t, cs, "list_servers", map[string]any{}, nil),
+		ok(t, cs, "recent_events", map[string]any{"limit": 100}, &events),
+	}
+	all := ""
+	for _, r := range res {
+		all += structured(t, r)
+	}
+	for _, secret := range []string{markerBearer, markerHeader, clientSecret} {
+		if strings.Contains(all, secret) {
+			t.Errorf("%s returned:\n%s", secret, all)
+		}
+	}
+	if !strings.Contains(all, "invalid_client: [redacted]") {
+		t.Fatalf("the provider text was not scrubbed:\n%s", all)
 	}
 }
