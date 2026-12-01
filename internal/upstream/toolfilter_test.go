@@ -186,7 +186,20 @@ func TestSyncDropsThePolicyOfRemovedServers(t *testing.T) {
 	p := newTestPool(t, Options{})
 	p.Sync([]*store.Server{server(1, f)})
 	p.Sync(nil)
-	if p.toolPolicy(1) != nil {
+	if p.policy[1] != nil {
 		t.Fatal("policy of a removed server is kept")
+	}
+}
+
+// A server without a policy is unknown: no call runs unfiltered.
+func TestPoolRefusesCallsWithoutPolicy(t *testing.T) {
+	f := newFake(t, fakeOptions{})
+	p := newTestPool(t, Options{})
+	p.Sync([]*store.Server{server(1, f)})
+	p.mu.Lock()
+	delete(p.policy, 1)
+	p.mu.Unlock()
+	if _, err := p.CallTool(context.Background(), 1, &mcp.CallToolParams{Name: "echo"}); !errors.Is(err, ErrUnknownServer) {
+		t.Fatalf("err = %v", err)
 	}
 }

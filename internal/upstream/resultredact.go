@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -24,7 +25,12 @@ var builtinRedactKeys = []string{
 	"access_token", "refresh_token", "id_token", "token", "account_token",
 	"api_key", "apikey", "secret", "client_secret", "password",
 	"authorization", "icalendar_feed",
+	"auth_token", "oauth_token", "session_token", "bearer_token", "private_key",
+	"x_api_key", "access_key", "secret_key", "secret_access_key",
 }
+
+// failedBlock replaces a content block whose redaction could not be done.
+const failedBlock = "[redacted: content could not be checked]"
 
 // kvRE finds a quoted "key": "string value" pair anywhere in a text. The
 // key is checked against the key set by the caller, so one pattern serves
@@ -34,6 +40,12 @@ var kvRE = regexp.MustCompile(`"([^"\\\n]{1,64})"(\s*:\s*)"(?:[^"\\]|\\.)*"`)
 // resultRedactor redacts the sensitive values of tool results.
 type resultRedactor struct {
 	keys map[string]struct{}
+	// log and server are for the warning when redaction itself fails.
+	log    *slog.Logger
+	server string
+	// probe, if set, is called with each text before it is redacted.
+	// Tests use it to inject a failure.
+	probe func(text string)
 }
 
 // normalizeKey lowercases a key and drops '-' and '_', so access_token,
@@ -61,60 +73,89 @@ func (r *resultRedactor) sensitive(key string) bool {
 
 // result redacts res in place: structured content, text content that is
 // JSON or carries JSON-like pairs, and the text of embedded resources. It
-// reports whether anything changed. It never panics on odd input.
+// reports whether anything changed. Redaction is a safety net that must not
+// fail open: a block whose redaction panics is replaced by a notice (and
+// structured content is dropped), the other blocks are still redacted.
 func (r *resultRedactor) result(res *mcp.CallToolResult) (changed bool) {
 	if res == nil {
 		return false
 	}
-	defer func() {
-		// Redaction is a safety net: a bug in it must not turn a result
-		// into a crash of the caller.
-		if v := recover(); v != nil {
-			changed = false
-		}
-	}()
 	if res.StructuredContent != nil {
-		if v, ok := r.value(res.StructuredContent); ok {
-			res.StructuredContent = v
+		var v any
+		var ok bool
+		if r.guard(func() { v, ok = r.value(res.StructuredContent) }) {
+			if ok {
+				res.StructuredContent = v
+				changed = true
+			}
+		} else {
+			res.StructuredContent = nil
 			changed = true
 		}
 	}
-	for _, c := range res.Content {
+	for i, c := range res.Content {
+		var text *string
 		switch c := c.(type) {
 		case *mcp.TextContent:
-			if c == nil {
-				continue
-			}
-			if out, ok := r.text(c.Text); ok {
-				c.Text = out
-				changed = true
+			if c != nil {
+				text = &c.Text
 			}
 		case *mcp.EmbeddedResource:
-			if c == nil || c.Resource == nil {
-				continue
+			if c != nil && c.Resource != nil {
+				text = &c.Resource.Text
 			}
-			if out, ok := r.text(c.Resource.Text); ok {
-				c.Resource.Text = out
+		}
+		if text == nil {
+			continue
+		}
+		var out string
+		var ok bool
+		if r.guard(func() { out, ok = r.text(*text) }) {
+			if ok {
+				*text = out
 				changed = true
 			}
+		} else {
+			res.Content[i] = &mcp.TextContent{Text: failedBlock}
+			changed = true
 		}
 	}
 	return changed
 }
 
+// guard runs f and reports whether it finished without a panic.
+func (r *resultRedactor) guard(f func()) (ok bool) {
+	defer func() {
+		if v := recover(); v != nil {
+			ok = false
+			if r.log != nil {
+				r.log.Warn("result redaction failed, content withheld", "server", r.server)
+			}
+		}
+	}()
+	f()
+	return true
+}
+
 // text redacts a text and returns the new text; ok is false, and the text
 // is not to be replaced, when nothing was redacted.
 func (r *resultRedactor) text(s string) (string, bool) {
-	if s == "" {
-		return s, false
+	if r.probe != nil {
+		r.probe(s)
 	}
 	t := strings.TrimSpace(s)
+	if t == "" {
+		return s, false
+	}
 	if (t[0] == '{' || t[0] == '[') && len(t) <= maxRedactJSON {
 		if out, ok, whole := r.json([]byte(t)); whole {
-			if !ok {
-				return s, false
+			if ok {
+				return string(out), true
 			}
-			return string(out), true
+			// A clean document can still carry a sensitive key twice (the
+			// decoder keeps the last one): check the raw text as well.
+			pr := r.pairs(s)
+			return pr, pr != s
 		}
 	}
 	out := r.pairs(s)

@@ -93,12 +93,13 @@ type policy struct {
 	redactor    *resultRedactor // nil: results are returned as they are
 }
 
-func newPolicy(sv *store.Server) *policy {
-	p := &policy{allow: append([]string(nil), sv.ToolsAllow...), deny: append([]string(nil), sv.ToolsDeny...)}
+func (p *Pool) newPolicy(sv *store.Server) *policy {
+	pol := &policy{allow: append([]string(nil), sv.ToolsAllow...), deny: append([]string(nil), sv.ToolsDeny...)}
 	if sv.RedactResults {
-		p.redactor = newResultRedactor(sv.RedactKeys)
+		pol.redactor = newResultRedactor(sv.RedactKeys)
+		pol.redactor.log, pol.redactor.server = p.log, sv.Name
 	}
-	return p
+	return pol
 }
 
 // toolPolicy returns the current policy of a server. A server the pool does
@@ -107,6 +108,23 @@ func (p *Pool) toolPolicy(serverID int64) *policy {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.policy[serverID]
+}
+
+// getWithPolicy returns a server's upstream and its policy from one look at
+// the pool. A server without a policy is treated as unknown, so a call can
+// never run without the filter and the redaction.
+func (p *Pool) getWithPolicy(serverID int64) (*upstream, *policy, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, nil, ErrClosed
+	}
+	u, ok := p.ups[serverID]
+	pol := p.policy[serverID]
+	if !ok || pol == nil {
+		return nil, nil, ErrUnknownServer
+	}
+	return u, pol, nil
 }
 
 // New returns an empty pool; call Sync to load servers.
@@ -269,7 +287,7 @@ func (p *Pool) Sync(servers []*store.Server) {
 	seen := make(map[int64]bool, len(servers))
 	for _, sv := range servers {
 		seen[sv.ID] = true
-		p.policy[sv.ID] = newPolicy(sv)
+		p.policy[sv.ID] = p.newPolicy(sv)
 		if store.ToolFilterValid(sv.ToolsAllow, sv.ToolsDeny) != nil {
 			p.log.Warn("invalid tool filter: every tool of this server is hidden", "server", sv.Name)
 		}
@@ -441,17 +459,16 @@ func (p *Pool) CallTool(ctx context.Context, serverID int64, params *mcp.CallToo
 // here (any token in params is replaced, and params itself is not
 // changed), so notifications are told apart from those of other calls.
 func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp.CallToolParams, onProgress ProgressFunc) (*mcp.CallToolResult, error) {
-	u, err := p.get(serverID)
+	u, pol, err := p.getWithPolicy(serverID)
 	if err != nil {
 		return nil, err
 	}
 	// The last line of defence of the tool filter: whatever registered the
 	// call, a tool the server's configuration hides is never forwarded.
-	pol := p.toolPolicy(serverID)
-	if pol != nil && !store.ToolAllowed(pol.allow, pol.deny, params.Name) {
+	if !store.ToolAllowed(pol.allow, pol.deny, params.Name) {
 		return nil, ErrToolDisabled
 	}
-	if pol != nil && pol.redactor != nil && onProgress != nil {
+	if pol.redactor != nil && onProgress != nil {
 		// The message of a progress notification is upstream text that
 		// reaches the client too.
 		inner, red := onProgress, pol.redactor
@@ -490,7 +507,7 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 		return nil, err
 	}
 	u.markSuccess()
-	if pol != nil && pol.redactor != nil {
+	if pol.redactor != nil {
 		pol.redactor.result(res)
 	}
 	return res, nil

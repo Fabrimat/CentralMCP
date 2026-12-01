@@ -170,3 +170,67 @@ func TestRedactCamelCaseKeys(t *testing.T) {
 		t.Fatalf("tokenType changed: %s", got)
 	}
 }
+
+func TestRedactWhitespaceOnlyBlocks(t *testing.T) {
+	r := newResultRedactor(nil)
+	res := &mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "x://a", Text: " \t"}},
+		&mcp.TextContent{Text: "\n"},
+		&mcp.TextContent{Text: `{"token":"x-fake"}`},
+		&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "x://b", Text: `{"access_token":"y-fake"}`}},
+	}}
+	if !r.result(res) {
+		t.Fatal("nothing redacted")
+	}
+	noLeak(t, res.Content[2].(*mcp.TextContent).Text, "x-fake")
+	noLeak(t, res.Content[3].(*mcp.EmbeddedResource).Resource.Text, "y-fake")
+	if res.Content[1].(*mcp.TextContent).Text != "\n" {
+		t.Fatal("whitespace block changed")
+	}
+}
+
+// A block whose redaction fails is withheld, the others are still redacted.
+func TestRedactFailsClosed(t *testing.T) {
+	r := newResultRedactor(nil)
+	r.probe = func(s string) {
+		if strings.Contains(s, "boom") {
+			panic("injected")
+		}
+	}
+	res := &mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.TextContent{Text: `boom {"token":"s-fake"}`},
+		&mcp.TextContent{Text: `{"token":"t-fake"}`},
+		&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "x://b", Text: `boom s-fake`}},
+	}}
+	if !r.result(res) {
+		t.Fatal("no change reported")
+	}
+	if got := res.Content[0].(*mcp.TextContent).Text; got != failedBlock {
+		t.Fatalf("block 0 = %q", got)
+	}
+	noLeak(t, res.Content[1].(*mcp.TextContent).Text, "t-fake")
+	if got := res.Content[2].(*mcp.TextContent).Text; got != failedBlock {
+		t.Fatalf("block 2 = %#v", res.Content[2])
+	}
+}
+
+func TestRedactDuplicateKeys(t *testing.T) {
+	r := newResultRedactor(nil)
+	res := textResult(`{"token":"S-fake","token":"[redacted]"}`)
+	if !r.result(res) {
+		t.Fatal("not redacted")
+	}
+	noLeak(t, res.Content[0].(*mcp.TextContent).Text, "S-fake")
+}
+
+func TestRedactMoreBuiltinKeys(t *testing.T) {
+	r := newResultRedactor(nil)
+	res := textResult(`{"auth_token":"k1","oauthToken":"k2","session_token":"k3","private_key":"k4","x-api-key":"k5",
+ "bearer_token":"k6","accessKey":"k7","secret_key":"k8","secretAccessKey":"k9","keys":"keep"}`)
+	r.result(res)
+	got := res.Content[0].(*mcp.TextContent).Text
+	noLeak(t, got, "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9")
+	if !strings.Contains(got, `"keys":"keep"`) {
+		t.Fatal(got)
+	}
+}
