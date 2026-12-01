@@ -1147,3 +1147,39 @@ func TestToolFilterForm(t *testing.T) {
 		t.Fatal("an invalid pattern was stored")
 	}
 }
+
+// Admin bodies are bounded: an announced oversized body is refused before it
+// is read, and a chunked one is cut, so its form is never used.
+func TestRequestBodyLimit(t *testing.T) {
+	e := newEnv(t)
+	big := "password=correct+horse&pad=" + strings.Repeat("a", maxBodyBytes)
+
+	req, _ := http.NewRequest("POST", e.srv.URL+"/admin/login", strings.NewReader(big))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := e.noFollow.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body: %d, want 413", resp.StatusCode)
+	}
+
+	// A reader of unknown length is sent chunked, without Content-Length,
+	// and cut at the limit.
+	req, _ = http.NewRequest("POST", e.srv.URL+"/admin/login", io.MultiReader(strings.NewReader(big)))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err = e.noFollow.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	for _, c := range resp.Cookies() {
+		if c.Name == cookieName && c.Value != "" {
+			t.Fatalf("an oversized chunked body signed in (%d)", resp.StatusCode)
+		}
+	}
+
+	// Normal forms still work.
+	e.login()
+}

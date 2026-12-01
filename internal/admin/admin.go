@@ -157,7 +157,26 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/settings/keys/{kid}/delete", a.deleteAdminKey)
 
 	cop := http.NewCrossOriginProtection()
-	return securityHeaders(cop.Handler(a.requireSession(mux)))
+	return securityHeaders(limitBody(cop.Handler(a.requireSession(mux))))
+}
+
+// maxBodyBytes bounds every admin request body. The largest form (a server
+// with headers, tool filters and authorize parameters, or a namespace with
+// its 4096-character description) is a few KB; without a limit Go accepts
+// 10 MB of form data, also on the login page, which needs no session.
+const maxBodyBytes = 1 << 20
+
+// limitBody answers 413 to a body that announces more than maxBodyBytes and
+// cuts any other body at that size, so parsing it fails instead of reading on.
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > maxBodyBytes {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // publicPaths are reachable without a session.
