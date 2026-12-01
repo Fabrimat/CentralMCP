@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,6 +19,8 @@ type authTransport struct {
 	host    string
 	bearer  string
 	headers map[string]string
+	// bearerFunc, if set, supplies the bearer token per request (OAuth).
+	bearerFunc func(ctx context.Context) (string, error)
 	// onAuthFailure is called with the status of every 401 or 403 answer
 	// from the configured host.
 	onAuthFailure func(status int)
@@ -40,6 +43,17 @@ func (t *authTransport) sameOrigin(u *url.URL) bool {
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ours := t.sameOrigin(req.URL)
+	if ours && t.bearerFunc != nil {
+		token, err := t.bearerFunc(req.Context())
+		if err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	if ours && (t.bearer != "" || len(t.headers) > 0) {
 		req = req.Clone(req.Context())
 		for k, v := range t.headers {

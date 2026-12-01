@@ -35,6 +35,7 @@ type upstream struct {
 	broken  chan brokenReport // size 1: a call found a session dead
 
 	authStatus atomic.Int32 // last 401/403 seen during the current attempt
+	needsAuth  atomic.Bool  // the token provider gave up during the current attempt
 
 	mu          sync.Mutex
 	state       State
@@ -64,9 +65,7 @@ func newUpstream(p *Pool, cfg *store.Server) *upstream {
 	switch {
 	case !cfg.Enabled:
 		u.state = StateDisabled
-	case cfg.AuthMode == store.AuthOAuth:
-		// Upstream OAuth arrives in a later milestone; until then an oauth
-		// server has no credentials by definition.
+	case cfg.AuthMode == store.AuthOAuth && (p.tokens == nil || !p.tokens.HasCredentials(cfg.ID, cfg.URL)):
 		u.state = StateNeedsAuth
 	default:
 		u.state = StateIdle
@@ -228,11 +227,39 @@ func serverAnswered(err error) bool {
 func (u *upstream) run() {
 	defer close(u.done)
 	failures := 0
+	forced := false // one forced token refresh per connect attempt
 	for {
 		cs, closeSession, err := u.connect()
 		if err != nil {
 			if u.ctx.Err() != nil {
 				return
+			}
+			if u.cfg.AuthMode == store.AuthOAuth {
+				var authErr *errAuth
+				switch {
+				case u.needsAuth.Load() || errors.Is(err, ErrNeedsAuth):
+					u.park(err)
+					return
+				case errors.As(err, &authErr) && forced:
+					// A fresh token was refused too: only a new authorization helps.
+					u.park(err)
+					return
+				case errors.As(err, &authErr):
+					if _, rerr := u.pool.tokens.Token(u.ctx, u.cfg, true); rerr != nil {
+						if errors.Is(rerr, ErrNeedsAuth) {
+							u.park(rerr)
+							return
+						}
+						err = fmt.Errorf("token refresh: %w", rerr)
+					} else {
+						// Only a refresh that worked counts: after a transient
+						// failure the next 401 may refresh again.
+						forced = true
+						continue // retry at once with the new token
+					}
+				default:
+					forced = false
+				}
 			}
 			failures++
 			delay := u.pool.backoff(failures)
@@ -244,6 +271,7 @@ func (u *upstream) run() {
 		}
 
 		failures = 0
+		forced = false
 		reason := u.serve(cs)
 		// Unpublish before closing, so calls failing during the teardown
 		// are not reported against the next session.
@@ -285,6 +313,7 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 		return nil, nil, fmt.Errorf("invalid url: %w", err)
 	}
 	u.authStatus.Store(0)
+	u.needsAuth.Store(false)
 	// auth_mode alone decides what is sent: leftover static credentials of
 	// a server switched to another mode are ignored.
 	var bearer string
@@ -292,10 +321,20 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 	if u.cfg.AuthMode == store.AuthStatic {
 		bearer, headers = u.cfg.StaticBearer, u.cfg.StaticHeaders
 	}
+	at := newAuthTransport(u.pool.base, endpoint, bearer, headers,
+		func(status int) { u.authStatus.Store(int32(status)) })
+	if u.cfg.AuthMode == store.AuthOAuth && u.pool.tokens != nil {
+		at.bearerFunc = func(ctx context.Context) (string, error) {
+			token, err := u.pool.tokens.Token(ctx, u.cfg, false)
+			if errors.Is(err, ErrNeedsAuth) {
+				u.needsAuth.Store(true)
+			}
+			return token, err
+		}
+	}
 	httpClient := &http.Client{
 		// No Timeout: it would also cut the long-lived event streams.
-		Transport: newAuthTransport(u.pool.base, endpoint, bearer, headers,
-			func(status int) { u.authStatus.Store(int32(status)) }),
+		Transport: at,
 	}
 
 	var transport mcp.Transport
@@ -471,6 +510,21 @@ func (u *upstream) setFailed(err error, failures int, delay time.Duration) {
 	u.attempt = make(chan struct{})
 	u.pool.log.Warn("upstream connect failed", "server", u.cfg.Name, "state", u.state,
 		"retry_in", delay.Round(time.Millisecond), "err", u.lastErr)
+}
+
+// park records that the server needs a new authorization and stops the
+// supervisor: retrying cannot help until the admin reconnects it, which
+// restarts the upstream.
+func (u *upstream) park(err error) {
+	u.mu.Lock()
+	u.session = nil
+	u.recordErrorLocked(err)
+	u.setStateLocked(StateNeedsAuth)
+	close(u.attempt)
+	u.attempt = make(chan struct{})
+	u.mu.Unlock()
+	u.pool.log.Warn("upstream needs authorization", "server", u.cfg.Name, "err", u.lastErr)
+	u.pool.changed(u.cfg.ID)
 }
 
 // setLost records that a healthy session ended.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
@@ -93,6 +94,11 @@ type serverView struct {
 	HeaderNames     []string
 	HasClientSecret bool
 	Health          *upstream.Health
+	// OAuth is set for saved oauth servers when OAuth is enabled.
+	OAuth *oauth.Status
+	// OAuthURL is the provider link of an authorization just started.
+	OAuthURL    string
+	RedirectURI string
 }
 
 func viewOf(sv *store.Server) serverView {
@@ -156,7 +162,55 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 	if h, ok := a.upstreams.HealthAll()[sv.ID]; ok {
 		v.Health = &h
 	}
+	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth && sv.ID != 0 {
+		st := a.opts.OAuth.Status(context.Background(), sv)
+		v.OAuth = &st
+		v.RedirectURI = a.opts.OAuthRedirectURI
+	}
 	return v
+}
+
+// oauthConnect starts an authorization and shows a link to the provider.
+// A link, not a redirect: the form POST is same-origin only (CSP
+// form-action and htmx both stop at a cross-origin redirect).
+func (a *Admin) oauthConnect(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	if a.opts.OAuth == nil {
+		http.NotFound(w, r)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	p := page{Title: sv.Name, Nav: "servers"}
+	authURL, err := a.opts.OAuth.Start(ctx, sv.ID)
+	v := a.viewWithHealth(sv)
+	if err != nil {
+		p.Error = "Could not start the authorization: " + upstream.RedactURLs(err.Error())
+	} else {
+		v.OAuthURL = authURL
+		p.Notice = "Authorization started. Open the provider link below within 10 minutes."
+	}
+	p.Data = v
+	a.render(w, r, http.StatusOK, "server_form", p)
+}
+
+func (a *Admin) oauthDisconnect(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	if a.opts.OAuth == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if err := a.opts.OAuth.Disconnect(r.Context(), sv.ID); err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/admin/servers/%d?saved=1", sv.ID), http.StatusSeeOther)
 }
 
 func (a *Admin) createServer(w http.ResponseWriter, r *http.Request) {
@@ -193,6 +247,15 @@ func (a *Admin) updateServer(w http.ResponseWriter, r *http.Request) {
 			page{Title: existing.Name, Nav: "servers", Data: failedView(sv, existing), Error: formMessage(formErr) + secretsNote(r)})
 		return
 	}
+	// OAuth tokens belong to one URL and one client: drop them when either
+	// changes, or when the server stops using OAuth.
+	if a.opts.OAuth != nil && existing.AuthMode == store.AuthOAuth &&
+		(sv.AuthMode != store.AuthOAuth || sv.URL != existing.URL ||
+			sv.OAuthClientID != existing.OAuthClientID || sv.OAuthClientSecret != existing.OAuthClientSecret) {
+		if err := a.opts.OAuth.Disconnect(r.Context(), sv.ID); err != nil {
+			a.log.Error("removing oauth credentials after an edit", "server", sv.Name, "err", err)
+		}
+	}
 	if msg := a.reload(r.Context()); msg != "" {
 		a.render(w, r, http.StatusOK, "server_form", page{Title: sv.Name, Nav: "servers", Data: a.viewWithHealth(sv), Error: msg})
 		return
@@ -204,6 +267,10 @@ func (a *Admin) deleteServer(w http.ResponseWriter, r *http.Request) {
 	sv, ok := a.serverFromPath(w, r)
 	if !ok {
 		return
+	}
+	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth {
+		// Also clears the in-memory copy of its tokens.
+		_ = a.opts.OAuth.Disconnect(r.Context(), sv.ID)
 	}
 	if err := a.store.DeleteServer(r.Context(), sv.ID); err != nil {
 		a.fail(w, r, err)

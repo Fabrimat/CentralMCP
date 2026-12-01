@@ -18,6 +18,7 @@ import (
 	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
+	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
@@ -84,8 +85,19 @@ func run() error {
 
 	// Deferred after the database close, so these run before it: the
 	// gateway first (it flushes API key use to the store), then the pool.
-	pool := upstream.New(upstream.Options{Version: version})
+	tokens := oauth.New(db, oauth.Options{RedirectURI: cfg.OAuthRedirectURI(), Version: version})
+	pool := upstream.New(upstream.Options{Version: version, Tokens: tokens})
 	defer pool.Close()
+	tokens.SetOnChange(pool.Restart)
+	// Before the first sync, so oauth servers with stored tokens start idle
+	// instead of needs_auth.
+	servers, err := db.ListServers(ctx)
+	if err != nil {
+		return err
+	}
+	if err := tokens.LoadIndex(ctx, servers); err != nil {
+		return err
+	}
 	gw := gateway.New(db, pool, gateway.Options{Version: version})
 	defer gw.Close()
 	if err := gw.Reload(ctx); err != nil {
@@ -94,17 +106,21 @@ func run() error {
 	slog.Info("configuration loaded")
 
 	adminUI, err := admin.New(db, pool, gw, admin.Options{
-		Password:  cfg.AdminPassword,
-		PublicURL: cfg.PublicURL.String(),
-		Version:   version,
+		Password:         cfg.AdminPassword,
+		PublicURL:        cfg.PublicURL.String(),
+		Version:          version,
+		OAuth:            tokens,
+		OAuthRedirectURI: cfg.OAuthRedirectURI(),
 	})
 	if err != nil {
 		return err
 	}
 
 	srv := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           httpserver.New(httpserver.Deps{DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI}),
+		Addr: cfg.Addr,
+		Handler: httpserver.New(httpserver.Deps{
+			DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, OAuthCallback: tokens.CallbackHandler(),
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

@@ -22,6 +22,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
@@ -60,6 +61,13 @@ type Upstreams interface {
 	Tools(ctx context.Context, serverID int64) ([]*mcp.Tool, error)
 }
 
+// OAuth connects oauth servers. Optional.
+type OAuth interface {
+	Start(ctx context.Context, serverID int64) (string, error)
+	Disconnect(ctx context.Context, serverID int64) error
+	Status(ctx context.Context, sv *store.Server) oauth.Status
+}
+
 // Reloader applies the stored configuration to the running gateway.
 type Reloader interface {
 	Reload(ctx context.Context) error
@@ -74,6 +82,10 @@ type Options struct {
 	Logger    *slog.Logger
 	// SessionTTL defaults to 12h.
 	SessionTTL time.Duration
+	// OAuth, if set, enables connecting oauth servers.
+	OAuth OAuth
+	// OAuthRedirectURI is shown for providers that need it registered.
+	OAuthRedirectURI string
 }
 
 // Admin is the admin UI handler.
@@ -144,6 +156,8 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/servers/{id}", a.updateServer)
 	mux.HandleFunc("POST /admin/servers/{id}/delete", a.deleteServer)
 	mux.HandleFunc("POST /admin/servers/{id}/check", a.checkServer)
+	mux.HandleFunc("POST /admin/servers/{id}/oauth/connect", a.oauthConnect)
+	mux.HandleFunc("POST /admin/servers/{id}/oauth/disconnect", a.oauthDisconnect)
 
 	mux.HandleFunc("GET /admin/namespaces", a.listNamespaces)
 	mux.HandleFunc("GET /admin/namespaces/new", a.newNamespace)
@@ -278,6 +292,7 @@ func (a *Admin) render(w http.ResponseWriter, r *http.Request, status int, name 
 func (a *Admin) parseTemplates() error {
 	funcs := template.FuncMap{
 		"ago":       ago,
+		"until":     until,
 		"stateText": stateText,
 	}
 	pages := map[string][]string{
@@ -312,6 +327,23 @@ func ago(t time.Time) string {
 		return fmt.Sprintf("%d min ago", int(d.Minutes()))
 	case d < 48*time.Hour:
 		return fmt.Sprintf("%d h ago", int(d.Hours()))
+	default:
+		return t.Format("2006-01-02")
+	}
+}
+
+func until(t time.Time) string {
+	if t.IsZero() {
+		return "no expiry"
+	}
+	d := time.Until(t)
+	switch {
+	case d <= 0:
+		return "expired"
+	case d < time.Hour:
+		return fmt.Sprintf("in %d min", int(d.Minutes())+1)
+	case d < 48*time.Hour:
+		return fmt.Sprintf("in %d h", int(d.Hours()))
 	default:
 		return t.Format("2006-01-02")
 	}
