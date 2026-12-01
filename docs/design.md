@@ -107,6 +107,12 @@ Rules:
 - Namespace endpoints check the API key (`Authorization: Bearer`) before the slug and answer every failure with the same 401. `last_used_at` is written in the background, at most once a minute per key. Client sessions that send no request for 2 hours are closed; the client then starts a new one.
 - OAuth tokens are refreshed shortly before expiry with one in-flight refresh per server (a mutex is enough in a single process). A refresh rejected by the provider moves the server to `needs_auth`.
 
+## Prompts and resources
+
+- Prompts are mirrored like tools, as `<server>__<prompt>`; `prompts/get` is routed to the upstream prompt.
+- Resources and resource templates keep their URIs (renaming URIs would break the links inside their contents). On a clash, the member whose name sorts first keeps the URI; a template whose literal prefix overlaps a template of another member is skipped. Reads of a listed resource always go to the member that listed it, never to another member's template.
+- Lists are loaded only from upstreams that advertise the capability, refreshed with the tool list and on their list-changed notifications. Resource subscriptions, completions and logging are not relayed.
+
 ## Upstream OAuth
 
 - "Connect" on an oauth server: discover the protected resource metadata (RFC 9728, from the 401 challenge's `resource_metadata` or the well-known paths; the server's origin is the fallback issuer), read the authorization server metadata (RFC 8414 or OIDC), then register a client dynamically (RFC 7591) when the provider supports it, or use the client ID and secret configured on the server. Every attempt registers a fresh client, so a client the provider deleted cannot trap a server in a reconnect loop.
@@ -132,6 +138,12 @@ Rules:
 - No per-request buffering of whole upstream responses beyond what the SDK needs.
 - Admin UI is server rendered; htmx (about 16 KB gzipped) is the only JS, embedded.
 - Target is measured with ~15 upstream servers and a few hundred tools.
+
+## Operations
+
+- `scripts/memcheck.sh` starts the image with N fake upstream servers, configures them through the admin UI, drives client traffic and reports the container RSS.
+- Releases: pushing a `v*` tag builds a multi-platform image and pushes it to GHCR (`.github/workflows/release.yml`).
+- `centralmcp import-metamcp FILE` imports servers and namespaces from a MetaMCP export file (see `docs/metamcp-import.md`); OAuth servers arrive without tokens.
 
 ## Deployment
 

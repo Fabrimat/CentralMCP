@@ -129,6 +129,68 @@ func (p *Pool) SetOnChange(f func(serverID int64)) {
 	p.onChange.Store(&f)
 }
 
+// CachedCatalog returns the cached prompts, resources and templates of a
+// server whose session is open, without connecting.
+func (p *Pool) CachedCatalog(serverID int64) (Catalog, bool) {
+	u, err := p.get(serverID)
+	if err != nil {
+		return Catalog{}, false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.session == nil || u.state != StateOK {
+		return Catalog{}, false
+	}
+	c := u.catalog
+	c.Prompts = append([]*mcp.Prompt(nil), c.Prompts...)
+	c.Resources = append([]*mcp.Resource(nil), c.Resources...)
+	c.Templates = append([]*mcp.ResourceTemplate(nil), c.Templates...)
+	return c, true
+}
+
+// GetPrompt gets a prompt from a server, with the same error handling as
+// CallTool.
+func (p *Pool) GetPrompt(ctx context.Context, serverID int64, params *mcp.GetPromptParams) (*mcp.GetPromptResult, error) {
+	var res *mcp.GetPromptResult
+	err := p.do(ctx, serverID, func(cs *mcp.ClientSession) (err error) {
+		res, err = cs.GetPrompt(ctx, params)
+		return err
+	})
+	return res, err
+}
+
+// ReadResource reads a resource from a server, with the same error
+// handling as CallTool.
+func (p *Pool) ReadResource(ctx context.Context, serverID int64, params *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
+	var res *mcp.ReadResourceResult
+	err := p.do(ctx, serverID, func(cs *mcp.ClientSession) (err error) {
+		res, err = cs.ReadResource(ctx, params)
+		return err
+	})
+	return res, err
+}
+
+// do runs one request on a server's session, never retrying it.
+func (p *Pool) do(ctx context.Context, serverID int64, f func(*mcp.ClientSession) error) error {
+	u, err := p.get(serverID)
+	if err != nil {
+		return err
+	}
+	cs, err := u.ensure(ctx)
+	if err != nil {
+		return err
+	}
+	if err := f(cs); err != nil {
+		u.reportCallError(ctx, cs, err)
+		if isTransportError(ctx, err) {
+			return fmt.Errorf("%w: %w", ErrCallFailed, err)
+		}
+		return err
+	}
+	u.markSuccess()
+	return nil
+}
+
 // CachedTools returns the cached tools of a server whose session is open,
 // without connecting. ok is false when the server is not healthy.
 func (p *Pool) CachedTools(serverID int64) (tools []*mcp.Tool, ok bool) {

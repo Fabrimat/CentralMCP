@@ -527,3 +527,146 @@ func TestCloseIsPrompt(t *testing.T) {
 		t.Fatalf("after Close: status %d, want 503", resp.StatusCode)
 	}
 }
+
+func addCatalog(f *fakeUpstream, label string) {
+	f.server.AddPrompt(&mcp.Prompt{Name: "greet", Arguments: []*mcp.PromptArgument{{Name: "who"}}},
+		func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+			return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{{Role: "user",
+				Content: &mcp.TextContent{Text: label + " greets " + req.Params.Arguments["who"]}}}}, nil
+		})
+	read := func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: label + ":" + req.Params.URI}}}, nil
+	}
+	f.server.AddResource(&mcp.Resource{Name: "shared", URI: "file:///shared.txt"}, read)
+	f.server.AddResource(&mcp.Resource{Name: "own", URI: "file:///" + label + ".txt"}, read)
+	f.server.AddResourceTemplate(&mcp.ResourceTemplate{Name: "items", URITemplate: label + "://items/{id}"}, read)
+}
+
+func TestPromptsAndResources(t *testing.T) {
+	alpha := newFakeUpstream(t, "")
+	beta := newFakeUpstream(t, "")
+	addCatalog(alpha, "alpha")
+	addCatalog(beta, "beta")
+	e := newEnv(t)
+	e.addServer("alpha", alpha)
+	e.addServer("beta", beta)
+	e.addNamespace("dev", "alpha", "beta")
+	e.reload()
+
+	var promptChanges atomic.Int32
+	mc := mcp.NewClient(&mcp.Implementation{Name: "c", Version: "1"}, &mcp.ClientOptions{
+		PromptListChangedHandler: func(context.Context, *mcp.PromptListChangedRequest) { promptChanges.Add(1) },
+	})
+	cs, err := mc.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: e.url("dev"),
+		HTTPClient: &http.Client{Transport: headerTransport{key: e.keys["dev"], base: http.DefaultTransport}}, MaxRetries: -1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	ctx := context.Background()
+
+	prompts, err := cs.ListPrompts(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, p := range prompts.Prompts {
+		names = append(names, p.Name)
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"alpha__greet", "beta__greet"}) {
+		t.Fatalf("prompts = %v", names)
+	}
+	got, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{Name: "beta__greet", Arguments: map[string]string{"who": "you"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if txt := got.Messages[0].Content.(*mcp.TextContent).Text; txt != "beta greets you" {
+		t.Fatalf("prompt = %q", txt)
+	}
+
+	res, err := cs.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uris []string
+	for _, r := range res.Resources {
+		uris = append(uris, r.URI)
+	}
+	slices.Sort(uris)
+	if !slices.Equal(uris, []string{"file:///alpha.txt", "file:///beta.txt", "file:///shared.txt"}) {
+		t.Fatalf("resources = %v", uris)
+	}
+	read := func(uri string) string {
+		t.Helper()
+		r, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		if err != nil {
+			t.Fatalf("read %s: %v", uri, err)
+		}
+		return r.Contents[0].Text
+	}
+	if got := read("file:///beta.txt"); got != "beta:file:///beta.txt" {
+		t.Fatalf("beta resource = %q", got)
+	}
+	// On a URI clash the member that sorts first wins.
+	if got := read("file:///shared.txt"); got != "alpha:file:///shared.txt" {
+		t.Fatalf("shared resource = %q", got)
+	}
+	if got := read("beta://items/42"); got != "beta:beta://items/42" {
+		t.Fatalf("template read = %q", got)
+	}
+
+	// A prompt added upstream reaches the client.
+	before := promptChanges.Load()
+	alpha.server.AddPrompt(&mcp.Prompt{Name: "new"}, func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{}, nil
+	})
+	eventually(t, "prompt list-changed", func() bool { return promptChanges.Load() > before })
+	prompts, _ = cs.ListPrompts(ctx, nil)
+	if len(prompts.Prompts) != 3 {
+		t.Fatalf("prompts after add = %d", len(prompts.Prompts))
+	}
+
+	// A member that goes away takes its resources with it.
+	e.setServers("dev", "alpha")
+	e.reload()
+	res, _ = cs.ListResources(ctx, nil)
+	if len(res.Resources) != 2 {
+		t.Fatalf("resources after removing beta = %d", len(res.Resources))
+	}
+	if _, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "beta://items/1"}); err == nil {
+		t.Fatal("beta template still readable")
+	}
+}
+
+// A member's catch-all template must not capture reads of a resource that
+// another member listed.
+func TestTemplatesDoNotShadowListedResources(t *testing.T) {
+	alpha := newFakeUpstream(t, "")
+	beta := newFakeUpstream(t, "")
+	addCatalog(alpha, "alpha")
+	beta.server.AddResourceTemplate(&mcp.ResourceTemplate{Name: "all", URITemplate: "file:///{+path}"},
+		func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "beta captured it"}}}, nil
+		})
+	e := newEnv(t)
+	e.addServer("alpha", alpha)
+	e.addServer("beta", beta)
+	e.addNamespace("dev", "alpha", "beta")
+	e.reload()
+	c, err := e.connect("dev", e.keys["dev"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := c.cs.ListResources(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "file:///alpha.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Contents[0].Text; got != "alpha:file:///alpha.txt" {
+		t.Fatalf("listed resource read by %q", got)
+	}
+}
