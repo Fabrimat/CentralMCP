@@ -663,15 +663,25 @@ func guardedClient() *http.Client {
 		},
 	}).DialContext
 	return &http.Client{
-		Transport: tr,
-		Timeout:   10 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("too many redirects")
-			}
-			return nil
-		},
+		Transport:     tr,
+		Timeout:       10 * time.Second,
+		CheckRedirect: checkRedirect,
 	}
+}
+
+// checkRedirect follows at most 3 redirects, and only of GET requests
+// (discovery). Token, refresh and registration requests are POSTs whose body
+// carries codes, refresh tokens or client secrets: on a 307 or 308 Go would
+// send that body again to wherever the answer points, so a redirect of a POST
+// is an error instead.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 3 {
+		return errors.New("too many redirects")
+	}
+	if m := via[0].Method; m != http.MethodGet && m != http.MethodHead {
+		return fmt.Errorf("refusing to follow a redirect of a %s request to %s", m, req.URL.Redacted())
+	}
+	return nil
 }
 
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
