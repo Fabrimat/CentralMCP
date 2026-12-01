@@ -409,7 +409,10 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 		closeSession()
 		return nil, nil, u.classify(fmt.Errorf("tools/list: %w", err))
 	}
-	catalog, err := u.listCatalog(cs)
+	u.mu.Lock()
+	prev := u.catalog
+	u.mu.Unlock()
+	catalog, err := u.listCatalog(cs, prev)
 	if err != nil {
 		closeSession()
 		return nil, nil, err
@@ -501,7 +504,10 @@ func (u *upstream) serve(cs *mcp.ClientSession) error {
 			u.pool.log.Warn("upstream tool refresh failed", "server", u.cfg.Name, "err", redactURLs(err.Error()))
 			continue
 		}
-		catalog, err := u.listCatalog(cs)
+		u.mu.Lock()
+		prev := u.catalog
+		u.mu.Unlock()
+		catalog, err := u.listCatalog(cs, prev)
 		if err != nil {
 			if u.ctx.Err() != nil {
 				return nil
