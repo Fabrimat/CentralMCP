@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -24,6 +25,8 @@ type member struct {
 	name    string
 	url     string
 	enabled bool
+	// toolTimeout is the per-call timeout, 0 for none.
+	toolTimeout time.Duration
 }
 
 // registered is a tool currently exposed on the namespace server.
@@ -49,6 +52,9 @@ type namespace struct {
 	members []member
 	keep    bool // keep listing the tools of unavailable members
 	lazy    bool // expose search_tools and call_tool instead of every tool
+	// instructions is the namespace description, served as the MCP
+	// instructions to sessions that initialize from now on.
+	instructions string
 
 	// table is the namespace's current tool table, "<server>__<tool>" to
 	// entry, kept in lazy mode only (see lazy.go).
@@ -63,7 +69,7 @@ type namespace struct {
 	owners map[string]int64
 }
 
-func (g *Gateway) newNamespace(id int64) *namespace {
+func (g *Gateway) newNamespace(id int64, instructions string) *namespace {
 	ctx, cancel := context.WithCancel(context.Background())
 	ns := &namespace{
 		g:      g,
@@ -74,9 +80,12 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 		done:   make(chan struct{}),
 		items:  map[string]registered{},
 		owners: map[string]int64{},
+
+		instructions: instructions,
 	}
 	ns.server = mcp.NewServer(&mcp.Implementation{Name: "centralmcp", Version: g.opts.Version},
 		&mcp.ServerOptions{
+			Instructions: instructions,
 			// Advertised explicitly: the tool set starts empty and fills
 			// as upstream sessions come up, and clients only subscribe to
 			// list changes when the capability is present.
@@ -86,7 +95,7 @@ func (g *Gateway) newNamespace(id int64) *namespace {
 				Resources: &mcp.ResourceCapabilities{ListChanged: true},
 			},
 		})
-	ns.server.AddReceivingMiddleware(ns.warmBeforeList)
+	ns.server.AddReceivingMiddleware(ns.warmBeforeList, ns.currentInstructions)
 	ns.handler = mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return ns.server },
 		&mcp.StreamableHTTPOptions{SessionTimeout: g.opts.SessionTimeout},
@@ -99,6 +108,42 @@ func (ns *namespace) setConfig(slug string, members []member, keep, lazy bool) {
 	ns.cfgMu.Lock()
 	ns.slug, ns.members, ns.keep, ns.lazy = slug, members, keep, lazy
 	ns.cfgMu.Unlock()
+}
+
+// setInstructions changes the instructions for sessions that initialize
+// from now on. The SDK reads ServerOptions.Instructions when the server is
+// built and offers no way to change it, so currentInstructions replaces the
+// text in each initialize answer instead of rebuilding the server (which
+// would orphan its open sessions and their tool list updates). Open
+// sessions keep the text they were given.
+func (ns *namespace) setInstructions(text string) {
+	ns.cfgMu.Lock()
+	ns.instructions = text
+	ns.cfgMu.Unlock()
+}
+
+func (ns *namespace) getInstructions() string {
+	ns.cfgMu.Lock()
+	defer ns.cfgMu.Unlock()
+	return ns.instructions
+}
+
+// currentInstructions puts the namespace's current description into the
+// initialize and discover answers.
+func (ns *namespace) currentInstructions(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if err != nil {
+			return res, err
+		}
+		switch r := res.(type) {
+		case *mcp.InitializeResult:
+			r.Instructions = ns.getInstructions()
+		case *mcp.DiscoverResult:
+			r.Instructions = ns.getInstructions()
+		}
+		return res, nil
+	}
 }
 
 func (ns *namespace) config() (slug string, members []member, keep, lazy bool) {
@@ -448,9 +493,12 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 		if len(req.Params.Arguments) > 0 {
 			params.Arguments = json.RawMessage(req.Params.Arguments)
 		}
-		res, err := ns.g.pool.CallTool(ctx, serverID, params)
+		res, timedOut, err := ns.callUpstream(ctx, req, serverID, params)
 		if err == nil {
 			return res, nil
+		}
+		if timedOut != nil {
+			return timedOut, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -470,6 +518,120 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 			}},
 		}, nil
 	}
+}
+
+// member returns the current configuration of a member server.
+func (ns *namespace) member(serverID int64) (member, bool) {
+	_, members, _, _ := ns.config()
+	for _, m := range members {
+		if m.id == serverID {
+			return m, true
+		}
+	}
+	return member{}, false
+}
+
+// callUpstream makes one tool call on the pool. It applies the server's
+// tool timeout, read now rather than when the tool was registered so an
+// edit takes effect at once: the time starts again at every progress
+// notification the upstream sends for this call. When the client asked for
+// progress (its request has a progress token), the notifications are
+// relayed to it under its own token. On a timeout it returns the tool error
+// to answer with; the call is not retried. A result that arrived always wins
+// over a timeout that fired at the same moment.
+func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest, serverID int64, params *mcp.CallToolParams) (res, timedOut *mcp.CallToolResult, err error) {
+	m, _ := ns.member(serverID)
+	timeout := m.toolTimeout
+	var clientToken any
+	if req.Params != nil {
+		clientToken = req.Params.GetProgressToken()
+	}
+	relay := clientToken != nil && req.Session != nil
+	if timeout <= 0 && !relay {
+		res, err = ns.g.pool.CallTool(ctx, serverID, params)
+		return res, nil, err
+	}
+
+	cctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var fired atomic.Bool
+	var timer *time.Timer
+	if timeout > 0 {
+		timer = time.AfterFunc(timeout, func() {
+			fired.Store(true)
+			cancel(upstream.ErrCallTimeout)
+		})
+		defer timer.Stop()
+	}
+
+	// Notifications are sent to the client in order from a goroutine of
+	// their own, so a slow client cannot stall the upstream connection.
+	// Progress is lossy by nature: when the queue is full one is dropped.
+	// The queue channel is never closed (the SDK may still call onProgress
+	// from its own goroutine after the call returned); the relay stops on
+	// done instead, after sending what is queued, and later notifications
+	// are dropped.
+	var queue chan *mcp.ProgressNotificationParams
+	var relayed sync.WaitGroup
+	done := make(chan struct{})
+	if relay {
+		queue = make(chan *mcp.ProgressNotificationParams, 32)
+		send := func(p *mcp.ProgressNotificationParams) {
+			out := *p
+			out.ProgressToken = clientToken
+			out.Meta = nil
+			if err := req.Session.NotifyProgress(ctx, &out); err != nil {
+				ns.g.log.Debug("could not relay a progress notification", "err", err)
+			}
+		}
+		relayed.Go(func() {
+			for {
+				select {
+				case p := <-queue:
+					send(p)
+				case <-done:
+					for {
+						select {
+						case p := <-queue:
+							send(p)
+						default:
+							return
+						}
+					}
+				}
+			}
+		})
+	}
+	onProgress := func(p *mcp.ProgressNotificationParams) {
+		if timer != nil {
+			timer.Reset(timeout)
+		}
+		if queue == nil {
+			return
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+		select {
+		case queue <- p:
+		default:
+		}
+	}
+	res, err = ns.g.pool.CallToolProgress(cctx, serverID, params, onProgress)
+	// Notifications for a call must not follow its result: send what is
+	// queued, then answer.
+	close(done)
+	relayed.Wait()
+	if err == nil {
+		return res, nil, nil
+	}
+	if fired.Load() && ctx.Err() == nil {
+		secs := int(timeout / time.Second)
+		return nil, toolError("upstream server %s did not answer within %d s", m.name, secs), err
+	}
+	return nil, nil, err
 }
 
 // unreachable reports whether a call failed because the upstream could not

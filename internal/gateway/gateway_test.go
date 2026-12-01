@@ -37,7 +37,16 @@ type textIn struct {
 
 func newFakeUpstream(t *testing.T, prefix string) *fakeUpstream {
 	t.Helper()
+	return newFakeUpstreamWith(t, prefix, nil)
+}
+
+// newFakeUpstreamWith is newFakeUpstream with extra setup of the server.
+func newFakeUpstreamWith(t *testing.T, prefix string, setup func(*mcp.Server)) *fakeUpstream {
+	t.Helper()
 	f := &fakeUpstream{server: mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "1"}, nil)}
+	if setup != nil {
+		setup(f.server)
+	}
 	mcp.AddTool(f.server, &mcp.Tool{Name: "echo", Description: "echo"},
 		func(_ context.Context, _ *mcp.CallToolRequest, in textIn) (*mcp.CallToolResult, any, error) {
 			f.calls.Add(1)

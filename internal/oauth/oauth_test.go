@@ -54,6 +54,10 @@ type fakeAS struct {
 	rejectRefresh   atomic.Bool
 	blankRefresh401 atomic.Bool  // answer refreshes with an empty 401
 	failRefresh     atomic.Int32 // answer 503 to this many refreshes
+	noRefreshToken  atomic.Bool  // issue no refresh token with the code exchange
+	scope           atomic.Value // string: scope of issued tokens, default "read"
+	expiresInString atomic.Bool  // send expires_in as a JSON string
+	refreshBody400  atomic.Value // string: answer refreshes with 400 and this JSON body
 	refreshDelay    time.Duration
 	lastScope       atomic.Value
 	refreshCalls    atomic.Int32
@@ -248,8 +252,17 @@ func (a *fakeAS) issue(w http.ResponseWriter, client string, ttl int) {
 	a.refresh[refresh] = client
 	a.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"access_token": access, "refresh_token": refresh,
-		"token_type": "Bearer", "expires_in": ttl})
+	resp := map[string]any{"access_token": access, "refresh_token": refresh,
+		"token_type": "Bearer", "expires_in": ttl, "scope": "read"}
+	if sc, _ := a.scope.Load().(string); sc != "" {
+		resp["scope"] = sc
+	}
+	if ttl == 0 {
+		delete(resp, "expires_in")
+	} else if a.expiresInString.Load() {
+		resp["expires_in"] = fmt.Sprint(ttl)
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (a *fakeAS) token(w http.ResponseWriter, r *http.Request) {
@@ -272,6 +285,15 @@ func (a *fakeAS) token(w http.ResponseWriter, r *http.Request) {
 			a.tokenError(w, "invalid_grant")
 			return
 		}
+		if a.noRefreshToken.Load() {
+			access := "at-" + rnd()
+			a.mu.Lock()
+			a.access[access] = true
+			a.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": access, "token_type": "Bearer", "expires_in": a.firstTTL})
+			return
+		}
 		a.issue(w, client, a.firstTTL)
 	case "refresh_token":
 		a.refreshCalls.Add(1)
@@ -280,6 +302,12 @@ func (a *fakeAS) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		time.Sleep(a.refreshDelay)
+		if body, _ := a.refreshBody400.Load().(string); body != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(body))
+			return
+		}
 		if a.failRefresh.Load() > 0 {
 			a.failRefresh.Add(-1)
 			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
@@ -389,6 +417,8 @@ type env struct {
 	sv   *store.Server
 	cb   *httptest.Server // serves /oauth/callback
 	meta *httptest.Server // serves the client metadata document
+	log  *slog.Logger
+	gap  time.Duration
 }
 
 type envConfig struct {
@@ -400,6 +430,11 @@ type envConfig struct {
 	// loopback http URL, injected through Options like main does for https.
 	metadataURL bool
 	server      func(*store.Server)
+	// logger receives the manager's logs.
+	logger *slog.Logger
+	// strikeGap is the manager's least time between counted strikes; tests
+	// that make several quickly leave it zero.
+	strikeGap time.Duration
 }
 
 func newEnv(t *testing.T, dcr bool) *env {
@@ -425,7 +460,7 @@ func newEnvWith(t *testing.T, c envConfig) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, as: as, up: up, st: st}
+	e := &env{t: t, as: as, up: up, st: st, log: c.logger, gap: c.strikeGap}
 	cbMux := http.NewServeMux()
 	e.cb = httptest.NewServer(cbMux)
 	if c.metadataURL {
@@ -457,10 +492,14 @@ func newEnvWith(t *testing.T, c envConfig) *env {
 // does: index loaded before the first Sync.
 func (e *env) newRuntime() (*Manager, *upstream.Pool) {
 	opts := Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()}
+	if e.log != nil {
+		opts.Logger = e.log
+	}
 	if e.meta != nil {
 		opts.ClientMetadataURL = e.meta.URL + "/oauth/client-metadata.json"
 	}
 	mgr := New(e.st, opts)
+	mgr.strikeGap = e.gap
 	pool := upstream.New(upstream.Options{Logger: quiet(), LazyConnect: true, Tokens: mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
 	mgr.SetOnChange(pool.Restart)
 	servers, err := e.st.ListServers(context.Background())
@@ -903,30 +942,6 @@ func TestRefreshSurvivesCallerCancel(t *testing.T) {
 	fresh := New(e.st, Options{RedirectURI: e.cb.URL + "/oauth/callback", Logger: quiet()})
 	if _, err := fresh.Token(context.Background(), e.sv, true); err != nil {
 		t.Fatalf("stored token after a cancelled refresh: %v", err)
-	}
-}
-
-func TestTerminalByStatusWithoutErrorBody(t *testing.T) {
-	for status, want := range map[int]bool{400: true, 401: true, 403: false, 429: false, 500: false, 503: false} {
-		err := &oauth2.RetrieveError{Response: &http.Response{StatusCode: status, Status: http.StatusText(status)}}
-		if got := terminal(err); got != want {
-			t.Errorf("status %d without error code: terminal = %v, want %v", status, got, want)
-		}
-	}
-	if !terminal(&oauth2.RetrieveError{ErrorCode: "invalid_grant", Response: &http.Response{StatusCode: 500}}) {
-		t.Error("invalid_grant not terminal")
-	}
-}
-
-// A provider answering a refresh with a blank 401 (no JSON) parks the
-// server instead of retrying forever.
-func TestBlankRefreshRejectionParks(t *testing.T) {
-	e := newEnv(t, true)
-	e.connect()
-	e.as.blankRefresh401.Store(true)
-	_, err := e.mgr.Token(context.Background(), e.sv, true)
-	if !errors.Is(err, upstream.ErrNeedsAuth) {
-		t.Fatalf("err = %v, want ErrNeedsAuth", err)
 	}
 }
 

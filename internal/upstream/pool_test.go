@@ -779,3 +779,18 @@ func TestStaticServerWithOAuthChallengeStaysStatic(t *testing.T) {
 		t.Fatalf("the token provider was used %d times", n)
 	}
 }
+
+// The tool timeout is read per call: editing it must not replace the
+// upstream's session.
+func TestSameConfigIgnoresTheToolTimeout(t *testing.T) {
+	a := &store.Server{ID: 1, Name: "a", URL: "https://a.test/mcp", Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true}
+	b := *a
+	b.ToolTimeout = 30
+	if !sameConfig(a, &b) {
+		t.Fatal("a tool timeout edit counts as a config change")
+	}
+	b.URL = "https://b.test/mcp"
+	if sameConfig(a, &b) {
+		t.Fatal("a URL change is not seen")
+	}
+}

@@ -21,6 +21,7 @@ type createServerIn struct {
 	OAuthScopes          string            `json:"oauth_scopes,omitempty" jsonschema:"oauth: space separated scopes"`
 	OAuthRedirectURI     string            `json:"oauth_redirect_uri,omitempty" jsonschema:"oauth: loopback redirect URI (http on 127.0.0.1, localhost or [::1]) for providers that accept only those"`
 	OAuthAuthorizeParams map[string]string `json:"oauth_authorize_params,omitempty" jsonschema:"oauth: extra authorization request parameters, for example prompt=consent"`
+	ToolTimeout          *int              `json:"tool_timeout_seconds,omitempty" jsonschema:"seconds a tool call may go without an answer or a progress notification before it fails (default 0, no timeout)"`
 }
 
 type updateServerIn struct {
@@ -40,6 +41,7 @@ type updateServerIn struct {
 	OAuthScopes          *string           `json:"oauth_scopes,omitempty"`
 	OAuthRedirectURI     *string           `json:"oauth_redirect_uri,omitempty" jsonschema:"loopback redirect URI; an empty string removes it"`
 	OAuthAuthorizeParams map[string]string `json:"oauth_authorize_params,omitempty" jsonschema:"replace the extra authorization parameters; an empty object removes them. Omit to keep them"`
+	ToolTimeout          *int              `json:"tool_timeout_seconds,omitempty" jsonschema:"seconds a tool call may go without an answer or a progress notification before it fails; 0 removes the timeout. Omit to keep it"`
 }
 
 type serverOut struct {
@@ -59,7 +61,7 @@ type deleteIn struct {
 
 func (h *Handler) serverResult(ctx context.Context, sv *store.Server) serverOut {
 	return serverOut{
-		Server: h.serverInfo(sv, h.svc.Upstreams.HealthAll()[sv.ID]),
+		Server: h.serverInfo(ctx, sv, h.svc.Upstreams.HealthAll()[sv.ID]),
 		Config: h.serverConfig(ctx, sv),
 	}
 }
@@ -86,8 +88,8 @@ func (h *Handler) registerServerTools() {
 			sv, err := h.svc.CreateServer(ctx, control.ServerInput{
 				Name: &in.Name, URL: &in.URL, Transport: &transport, AuthMode: &mode, Enabled: &enabled,
 				OAuthClientID: &in.OAuthClientID, OAuthScopes: &in.OAuthScopes, OAuthRedirectURI: &in.OAuthRedirectURI,
-				OAuthAuthorizeParams: in.OAuthAuthorizeParams,
-				StaticBearer:         in.StaticBearer, StaticHeaders: in.StaticHeaders, OAuthClientSecret: in.OAuthClientSecret,
+				OAuthAuthorizeParams: in.OAuthAuthorizeParams, ToolTimeout: in.ToolTimeout,
+				StaticBearer: in.StaticBearer, StaticHeaders: in.StaticHeaders, OAuthClientSecret: in.OAuthClientSecret,
 			})
 			if err != nil {
 				return serverOut{}, "", err
@@ -105,8 +107,8 @@ func (h *Handler) registerServerTools() {
 			ci := control.ServerInput{
 				Name: in.NewName, URL: in.URL, Enabled: in.Enabled,
 				OAuthClientID: in.OAuthClientID, OAuthScopes: in.OAuthScopes, OAuthRedirectURI: in.OAuthRedirectURI,
-				OAuthAuthorizeParams: in.OAuthAuthorizeParams,
-				StaticBearer:         in.StaticBearer, ClearBearer: in.ClearStaticBearer,
+				OAuthAuthorizeParams: in.OAuthAuthorizeParams, ToolTimeout: in.ToolTimeout,
+				StaticBearer: in.StaticBearer, ClearBearer: in.ClearStaticBearer,
 				StaticHeaders: in.StaticHeaders, ClearHeaders: in.ClearStaticHeaders,
 				OAuthClientSecret: in.OAuthClientSecret, ClearClientSecret: in.ClearOAuthSecret,
 			}

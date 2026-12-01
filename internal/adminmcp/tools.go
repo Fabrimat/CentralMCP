@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Fabrimat/CentralMCP/internal/control"
+	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
@@ -119,16 +120,70 @@ type serverInfo struct {
 	State     string `json:"state" jsonschema:"ok, degraded, down, needs_auth, idle or disabled"`
 	DownSince string `json:"down_since,omitempty" jsonschema:"when the current outage began (RFC 3339)"`
 	// LastSuccess and LastErrorAt are RFC 3339 times.
-	LastSuccess     string   `json:"last_success,omitempty"`
-	LastErrorAt     string   `json:"last_error_at,omitempty"`
-	Tools           int      `json:"tools" jsonschema:"number of cached tools"`
-	HasBearer       bool     `json:"has_bearer"`
-	HeaderNames     []string `json:"header_names"`
-	HasClientSecret bool     `json:"has_client_secret"`
-	UntrustedErr    string   `json:"untrusted_upstream_text,omitempty" jsonschema:"the last error, written by the upstream and truncated"`
+	LastSuccess     string     `json:"last_success,omitempty"`
+	LastErrorAt     string     `json:"last_error_at,omitempty"`
+	Tools           int        `json:"tools" jsonschema:"number of cached tools"`
+	HasBearer       bool       `json:"has_bearer"`
+	HeaderNames     []string   `json:"header_names"`
+	HasClientSecret bool       `json:"has_client_secret"`
+	UntrustedErr    string     `json:"untrusted_upstream_text,omitempty" jsonschema:"the last error, written by the upstream and truncated"`
+	OAuth           *oauthInfo `json:"oauth,omitempty" jsonschema:"for oauth servers: the health of the tokens"`
+	ToolTimeout     int        `json:"tool_timeout_seconds" jsonschema:"per-call timeout in seconds, started again by each progress notification; 0 means none"`
 }
 
-func (h *Handler) serverInfo(sv *store.Server, hl upstream.Health) serverInfo {
+// oauthInfo is the health of an oauth server's tokens. It is a nested
+// object so its untrusted text field cannot clash with the server's own.
+type oauthInfo struct {
+	Connected bool `json:"connected"`
+	// TokenExpiry is an RFC 3339 time, "unknown" when the provider gave no
+	// expiry, or empty when not connected.
+	TokenExpiry         string   `json:"token_expiry,omitempty"`
+	CanRefresh          bool     `json:"can_refresh"`
+	LastRefreshAt       string   `json:"last_refresh_at,omitempty"`
+	LastRefreshResult   string   `json:"last_refresh_result,omitempty" jsonschema:"ok or failed"`
+	LastErrorCode       string   `json:"last_error_code,omitempty" jsonschema:"for example invalid_grant, http_401 or detail:<code>"`
+	ConsecutiveFailures int      `json:"consecutive_failures"`
+	PersistPending      bool     `json:"persist_pending,omitempty" jsonschema:"refreshed tokens are held in memory because storing them failed"`
+	Warnings            []string `json:"warnings,omitempty"`
+	UntrustedErr        string   `json:"untrusted_upstream_text,omitempty" jsonschema:"why the last refresh failed, written by the provider and truncated"`
+	UntrustedScope      string   `json:"untrusted_granted_scope,omitempty" jsonschema:"the scope string the provider returned, truncated"`
+}
+
+// oauthInfo reports the token health of an oauth server, nil for others.
+func (h *Handler) oauthInfo(ctx context.Context, sv *store.Server) *oauthInfo {
+	st, ok := h.svc.OAuthStatus(ctx, sv)
+	if !ok {
+		return nil
+	}
+	o := &oauthInfo{
+		Connected: st.Connected, CanRefresh: st.CanRefresh, ConsecutiveFailures: st.ConsecutiveFailures,
+		LastErrorCode: st.LastErrorCode, PersistPending: st.PersistPending,
+		LastRefreshAt:  stamp(st.LastRefreshAt),
+		UntrustedScope: cut(st.GrantedScope, maxErrorText),
+	}
+	if st.Connected {
+		o.TokenExpiry = "unknown"
+		if !st.ExpiryUnknown {
+			o.TokenExpiry = stamp(st.ExpiresAt)
+		}
+	}
+	switch {
+	case st.LastRefreshResult == "ok":
+		o.LastRefreshResult = "ok"
+	case st.LastRefreshResult != "":
+		o.LastRefreshResult = "failed"
+		o.UntrustedErr = cut(st.LastRefreshResult, maxErrorText)
+	}
+	if st.Connected && st.NoRefreshToken {
+		o.Warnings = append(o.Warnings, oauth.NoRefreshTokenWarning+". "+oauth.NoRefreshTokenHint)
+	}
+	if st.Connected && st.ExpiryUnknown {
+		o.Warnings = append(o.Warnings, "expiry unknown: the provider gave no expiry, so the token is used until the upstream rejects it")
+	}
+	return o
+}
+
+func (h *Handler) serverInfo(ctx context.Context, sv *store.Server, hl upstream.Health) serverInfo {
 	state := hl.State
 	if state == "" {
 		state = upstream.StateIdle
@@ -154,6 +209,8 @@ func (h *Handler) serverInfo(sv *store.Server, hl upstream.Health) serverInfo {
 		LastErrorAt:  stamp(hl.LastErrorAt),
 		Tools:        hl.Tools,
 		UntrustedErr: cut(hl.LastError, maxErrorText),
+		OAuth:        h.oauthInfo(ctx, sv),
+		ToolTimeout:  sv.ToolTimeout,
 	}
 }
 
@@ -246,6 +303,7 @@ type checkOut struct {
 	Tools     []toolInfo `json:"tools"`
 	Truncated bool       `json:"tools_truncated,omitempty"`
 	Err       string     `json:"untrusted_upstream_text,omitempty" jsonschema:"why the check failed, written by the upstream and truncated"`
+	OAuth     *oauthInfo `json:"oauth,omitempty" jsonschema:"for oauth servers: the health of the tokens"`
 }
 
 type testToolIn struct {
@@ -273,7 +331,7 @@ func (h *Handler) registerReadTools() {
 			out := listServersOut{Servers: []serverInfo{}}
 			var bad int
 			for _, sv := range svs {
-				info := h.serverInfo(sv, health[sv.ID])
+				info := h.serverInfo(ctx, sv, health[sv.ID])
 				if info.State != string(upstream.StateOK) && info.State != string(upstream.StateIdle) && info.State != string(upstream.StateDisabled) {
 					bad++
 				}
@@ -289,7 +347,7 @@ func (h *Handler) registerReadTools() {
 			if err != nil {
 				return getServerOut{}, "", err
 			}
-			info := h.serverInfo(sv, h.svc.Upstreams.HealthAll()[sv.ID])
+			info := h.serverInfo(ctx, sv, h.svc.Upstreams.HealthAll()[sv.ID])
 			return getServerOut{Server: info, Config: h.serverConfig(ctx, sv)}, fmt.Sprintf("%s is %s.", sv.Name, info.State), nil
 		})
 
@@ -334,9 +392,9 @@ func (h *Handler) registerReadTools() {
 			tools, err := h.svc.CheckServer(ctx, sv.ID)
 			if err != nil {
 				msg := cut(scrub(sv, err.Error()), maxErrorText)
-				return checkOut{Tools: []toolInfo{}, Err: msg}, sv.Name + ": check failed.", nil
+				return checkOut{Tools: []toolInfo{}, Err: msg, OAuth: h.oauthInfo(ctx, sv)}, sv.Name + ": check failed.", nil
 			}
-			out := checkOut{OK: true, ToolCount: len(tools), Tools: []toolInfo{}}
+			out := checkOut{OK: true, ToolCount: len(tools), Tools: []toolInfo{}, OAuth: h.oauthInfo(ctx, sv)}
 			for i, t := range tools {
 				if i == maxToolsShown {
 					out.Truncated = true

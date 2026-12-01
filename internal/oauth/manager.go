@@ -13,12 +13,9 @@ package oauth
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -58,6 +55,7 @@ type Store interface {
 	GetOAuthCredentials(ctx context.Context, serverID int64) (*store.OAuthCredentials, error)
 	PutOAuthCredentials(ctx context.Context, c *store.OAuthCredentials) error
 	UpdateOAuthTokens(ctx context.Context, serverID int64, access, refresh, tokenType string, expiresAt time.Time) error
+	UpdateOAuthStatus(ctx context.Context, serverID int64, st store.OAuthStatus) error
 	DeleteOAuthState(ctx context.Context, serverID int64) error
 	CreateOAuthPending(ctx context.Context, p *store.OAuthPending) error
 	GetOAuthPending(ctx context.Context, state string, maxAge time.Duration) (*store.OAuthPending, error)
@@ -90,16 +88,47 @@ type Manager struct {
 
 	onChange func(serverID int64) // restarts the server's session
 
+	// persistBackoff are the pauses between attempts to store refreshed
+	// tokens; one more attempt follows each pause.
+	persistBackoff []time.Duration
+
+	// Background refresher; see keepalive.go.
+	kaMin, kaScan, kaBackoff time.Duration
+	// strikeGap is the least time between two counted soft failures.
+	strikeGap time.Duration
+	kaMu      sync.Mutex
+	kaCancel  context.CancelFunc
+	kaWG      sync.WaitGroup
+
 	mu     sync.Mutex
 	locks  map[int64]*sync.Mutex
 	cached map[int64]*session // guarded by the server's lock
 	hasCr  map[int64]string   // server -> resource with credentials, guarded by mu
+	// pending: servers whose refreshed tokens could not be stored yet.
+	pending map[int64]bool // guarded by mu
 }
 
 // session is the in-memory copy of a server's credentials.
 type session struct {
 	creds *store.OAuthCredentials
 	ctx   attemptContext
+	// persistPending: the tokens in creds are newer than the stored ones
+	// because writing them failed. The next Token call writes them first.
+	persistPending bool
+
+	// refreshedAt and failedAt/failure are the last refresh that
+	// succeeded and the last one that failed, shared with callers that
+	// were waiting while it ran.
+	refreshedAt time.Time
+	failedAt    time.Time
+	failure     error
+	// issuedAt, due and kaNext schedule the background refresher.
+	issuedAt time.Time
+	due      time.Time
+	kaNext   time.Time
+	kaFails  int // failed background attempts since the last success
+	// strikeAt is when the last soft failure was counted as a strike.
+	strikeAt time.Time
 }
 
 // New returns a manager. Call LoadIndex before the pool's first Sync so
@@ -114,6 +143,9 @@ func New(st Store, opts Options) *Manager {
 	return &Manager{
 		store: st, redirect: opts.RedirectURI, metaURL: opts.ClientMetadataURL, http: opts.HTTPClient, log: opts.Logger, version: opts.Version,
 		locks: map[int64]*sync.Mutex{}, cached: map[int64]*session{}, hasCr: map[int64]string{},
+		pending: map[int64]bool{}, kaMin: keepAliveMin, kaScan: keepAliveScan, kaBackoff: keepAliveBackoff,
+		persistBackoff: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond},
+		strikeGap:      strikeGap,
 	}
 }
 
@@ -523,18 +555,29 @@ func (m *Manager) complete(ctx context.Context, p *store.OAuthPending, ac *attem
 	tok, err := ac.config().Exchange(context.WithValue(ctx, oauth2.HTTPClient, m.http), code,
 		append([]oauth2.AuthCodeOption{oauth2.VerifierOption(p.CodeVerifier)}, ac.resourceOptions()...)...)
 	if err != nil {
-		return "", &CallbackError{Msg: "Exchanging the authorization code failed: " + upstream.RedactURLs(oauthErrorText(err))}
+		return "", &CallbackError{Msg: "Exchanging the authorization code failed: " + sanitizeText(upstream.RedactURLs(oauthErrorText(err)), 300)}
 	}
 
 	creds, err := credentialsFrom(sv.ID, ac, tok)
 	if err != nil {
 		return "", err
 	}
+	expiresIn, scope := tokenFacts(tok)
+	creds.Status = store.OAuthStatus{NoRefreshToken: tok.RefreshToken == "", GrantedScope: scope, LastExpiresIn: expiresIn}
+	m.log.Info("oauth code exchanged", "server", sv.Name, "expires_in", expiresIn,
+		"refresh_token_present", tok.RefreshToken != "", "rotated", false, "scope", scope)
+	if tok.RefreshToken == "" {
+		m.log.Warn("oauth: the provider issued no refresh token; the server needs a new authorization when the access token expires",
+			"server", sv.Name, "hint", NoRefreshTokenHint)
+	}
 	if err := m.store.PutOAuthCredentials(ctx, creds); err != nil {
 		return "", err
 	}
+	sess := &session{creds: creds, ctx: *ac}
+	sess.issued(m, time.Now())
 	m.mu.Lock()
-	m.cached[sv.ID] = &session{creds: creds, ctx: *ac}
+	m.cached[sv.ID] = sess
+	delete(m.pending, sv.ID)
 	m.mu.Unlock()
 	m.setIndex(sv.ID, sv.URL)
 	return sv.Name, nil
@@ -574,223 +617,20 @@ func (m *Manager) Disconnect(ctx context.Context, serverID int64) error {
 	l := m.lock(serverID)
 	l.Lock()
 	err := m.store.DeleteOAuthState(ctx, serverID)
+	if err != nil {
+		// Nothing was deleted: the session and the index stay as they
+		// are, consistent with the database.
+		l.Unlock()
+		return err
+	}
 	m.mu.Lock()
 	delete(m.cached, serverID)
+	delete(m.pending, serverID)
 	m.mu.Unlock()
 	m.setIndex(serverID, "")
 	l.Unlock()
-	if err != nil {
-		return err
-	}
 	m.changed(serverID)
 	return nil
-}
-
-// Status describes a server's OAuth connection for the admin UI.
-type Status struct {
-	Connected  bool
-	ExpiresAt  time.Time
-	CanRefresh bool
-	Issuer     string
-	Registered bool // the client was registered dynamically
-}
-
-// Status reports whether a server has credentials.
-func (m *Manager) Status(ctx context.Context, sv *store.Server) Status {
-	c, err := m.store.GetOAuthCredentials(ctx, sv.ID)
-	if err != nil || c.Resource != sv.URL {
-		return Status{}
-	}
-	var ac attemptContext
-	_ = json.Unmarshal([]byte(c.ClientRegistrationJSON), &ac)
-	return Status{Connected: true, ExpiresAt: c.ExpiresAt, CanRefresh: c.RefreshToken != "",
-		Issuer: ac.Discovery.Issuer, Registered: ac.Registered}
-}
-
-// Token implements upstream.TokenProvider. One refresh at a time runs per
-// server; concurrent callers wait for it and share its result.
-func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (string, error) {
-	l := m.lock(sv.ID)
-	l.Lock()
-	defer l.Unlock()
-
-	m.mu.Lock()
-	s := m.cached[sv.ID]
-	m.mu.Unlock()
-	if s == nil {
-		c, err := m.store.GetOAuthCredentials(ctx, sv.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			return "", fmt.Errorf("%w: not connected", upstream.ErrNeedsAuth)
-		}
-		if err != nil {
-			return "", err
-		}
-		ac, err := decodeContext([]byte(c.ClientRegistrationJSON))
-		if err != nil {
-			return "", fmt.Errorf("%w: stored client is unreadable", upstream.ErrNeedsAuth)
-		}
-		ac.ClientSecret = c.ClientSecret
-		s = &session{creds: c, ctx: *ac}
-		m.mu.Lock()
-		m.cached[sv.ID] = s
-		m.mu.Unlock()
-	}
-	// Tokens are bound to the URL they were issued for: never send them
-	// anywhere else, for example after the server URL was edited.
-	if s.creds.Resource != sv.URL {
-		return "", fmt.Errorf("%w: the credentials were issued for another URL", upstream.ErrNeedsAuth)
-	}
-
-	expired := !s.creds.ExpiresAt.IsZero() && time.Until(s.creds.ExpiresAt) < refreshMargin
-	if !force && !expired && s.creds.AccessToken != "" {
-		return s.creds.AccessToken, nil
-	}
-	if s.creds.RefreshToken == "" {
-		return "", fmt.Errorf("%w: the access token expired and there is no refresh token", upstream.ErrNeedsAuth)
-	}
-
-	// Refresh and persist even if this caller gives up: once the provider
-	// has rotated the refresh token, losing the new one would strand the
-	// server.
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	ctx = rctx
-	tok, err := m.refresh(ctx, &s.ctx, s.creds.RefreshToken)
-	if err != nil {
-		if terminal(err) {
-			m.log.Warn("oauth refresh rejected", "server", sv.Name, "err", oauthErrorText(err))
-			return "", fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, oauthErrorText(err))
-		}
-		return "", fmt.Errorf("token refresh: %s", upstream.RedactURLs(oauthErrorText(err)))
-	}
-	refresh := tok.RefreshToken
-	if refresh == "" {
-		refresh = s.creds.RefreshToken // not rotated
-	}
-	tokenType := tok.TokenType
-	if tokenType == "" {
-		tokenType = "Bearer"
-	}
-	// Persist before use: with rotation, the old refresh token is now dead.
-	if err := m.store.UpdateOAuthTokens(ctx, sv.ID, tok.AccessToken, refresh, tokenType, tok.Expiry); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			m.mu.Lock()
-			delete(m.cached, sv.ID)
-			m.mu.Unlock()
-			return "", fmt.Errorf("%w: disconnected", upstream.ErrNeedsAuth)
-		}
-		return "", err
-	}
-	updated := *s.creds
-	updated.AccessToken, updated.RefreshToken, updated.TokenType, updated.ExpiresAt = tok.AccessToken, refresh, tokenType, tok.Expiry
-	s.creds = &updated
-	m.log.Info("oauth token refreshed", "server", sv.Name)
-	return tok.AccessToken, nil
-}
-
-// terminal reports whether a token endpoint error means the grant or client
-// is gone for good, as opposed to a transient failure worth retrying.
-func terminal(err error) bool {
-	var re *oauth2.RetrieveError
-	if !errors.As(err, &re) {
-		return false
-	}
-	switch re.ErrorCode {
-	case "invalid_grant", "invalid_client", "unauthorized_client", "invalid_target":
-		return true
-	case "":
-		// No usable error body (blank or not JSON): judge by the status.
-		// 400 and 401 mean the grant or the client was refused; anything
-		// else (429, 5xx) is worth retrying.
-		return re.Response != nil &&
-			(re.Response.StatusCode == http.StatusBadRequest || re.Response.StatusCode == http.StatusUnauthorized)
-	}
-	return false
-}
-
-func oauthErrorText(err error) string {
-	var re *oauth2.RetrieveError
-	if errors.As(err, &re) {
-		if re.ErrorCode != "" {
-			s := re.ErrorCode
-			if re.ErrorDescription != "" {
-				s += ": " + re.ErrorDescription
-			}
-			return s
-		}
-		// No error code: do not echo the provider's response body.
-		if re.Response != nil {
-			return "the token endpoint answered HTTP " + re.Response.Status
-		}
-		return "the token endpoint request failed"
-	}
-	return err.Error()
-}
-
-func randomString(n int) (string, error) {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
-}
-
-// refresh exchanges a refresh token. It is done by hand rather than with
-// oauth2.TokenSource so the request can carry the resource parameter
-// (RFC 8707), which the MCP authorization spec requires on token requests.
-func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken string) (*oauth2.Token, error) {
-	form := url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {refreshToken},
-	}
-	if ac.ResourceIndicator != "" {
-		form.Set("resource", ac.ResourceIndicator)
-	}
-	if len(ac.Scopes) > 0 {
-		form.Set("scope", strings.Join(ac.Scopes, " "))
-	}
-	style := ac.authStyle()
-	if style == oauth2.AuthStyleInParams {
-		form.Set("client_id", ac.ClientID)
-		if ac.ClientSecret != "" {
-			form.Set("client_secret", ac.ClientSecret)
-		}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ac.Discovery.TokenEndpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-	if style == oauth2.AuthStyleInHeader {
-		req.SetBasicAuth(url.QueryEscape(ac.ClientID), url.QueryEscape(ac.ClientSecret))
-	}
-	resp, err := m.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	var out struct {
-		AccessToken      string `json:"access_token"`
-		TokenType        string `json:"token_type"`
-		RefreshToken     string `json:"refresh_token"`
-		ExpiresIn        int64  `json:"expires_in"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-	}
-	_ = json.Unmarshal(body, &out)
-	if resp.StatusCode < 200 || resp.StatusCode > 299 || out.AccessToken == "" {
-		return nil, &oauth2.RetrieveError{Response: resp, ErrorCode: out.Error, ErrorDescription: out.ErrorDescription}
-	}
-	tok := &oauth2.Token{AccessToken: out.AccessToken, TokenType: out.TokenType, RefreshToken: out.RefreshToken}
-	if out.ExpiresIn > 0 {
-		tok.Expiry = time.Now().Add(time.Duration(out.ExpiresIn) * time.Second)
-	}
-	return tok, nil
 }
 
 // guardedClient refuses to connect to private, link-local and other

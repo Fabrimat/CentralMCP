@@ -40,6 +40,7 @@ type fakeOAuth struct {
 	started, disconnected, completed atomic.Int32
 	manual                           bool
 	completeErr                      error
+	status                           oauth.Status
 }
 
 func (f *fakeOAuth) Start(context.Context, int64) (*oauth.StartResult, error) {
@@ -54,7 +55,7 @@ func (f *fakeOAuth) CompleteManual(context.Context, int64, string) error {
 
 func (f *fakeOAuth) Disconnect(context.Context, int64) error { f.disconnected.Add(1); return nil }
 
-func (f *fakeOAuth) Status(context.Context, *store.Server) oauth.Status { return oauth.Status{} }
+func (f *fakeOAuth) Status(context.Context, *store.Server) oauth.Status { return f.status }
 
 type env struct {
 	t       *testing.T

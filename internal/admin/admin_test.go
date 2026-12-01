@@ -677,6 +677,7 @@ type fakeOAuth struct {
 	manual                bool
 	completeErr           error
 	pasted                atomic.Value
+	override              atomic.Pointer[oauth.Status] // returned as is when set
 }
 
 func (f *fakeOAuth) Start(context.Context, int64) (*oauth.StartResult, error) {
@@ -697,6 +698,9 @@ func (f *fakeOAuth) Disconnect(context.Context, int64) error {
 }
 
 func (f *fakeOAuth) Status(context.Context, *store.Server) oauth.Status {
+	if st := f.override.Load(); st != nil {
+		return *st
+	}
 	if f.connected.Load() {
 		return oauth.Status{Connected: true, ExpiresAt: time.Now().Add(time.Hour), CanRefresh: true, Issuer: "https://provider.example"}
 	}
@@ -982,5 +986,92 @@ func TestOAuthConnectOnANonOAuthServerChangesNothing(t *testing.T) {
 	_, _ = e.post("/admin/servers/"+itoa(sv.ID)+"/oauth/complete", url.Values{"redirect_url": {"http://127.0.0.1/?state=x"}})
 	if fo.completed.Load() != 0 {
 		t.Fatal("complete called for a non-oauth server")
+	}
+}
+
+func TestOAuthCardShowsTokenHealth(t *testing.T) {
+	e := newEnv(t)
+	fo := &fakeOAuth{}
+	e.adm.opts.OAuth = fo
+	e.login()
+	ctx := context.Background()
+	e.post("/admin/servers", url.Values{"name": {"o"}, "url": {"https://o.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"oauth"}, "enabled": {"on"}})
+	sv, _ := e.store().GetServerByName(ctx, "o")
+	path := "/admin/servers/" + itoa(sv.ID)
+
+	fo.override.Store(&oauth.Status{Connected: true, ExpiryUnknown: true, NoRefreshToken: true,
+		LastRefreshAt: time.Now().Add(-time.Minute), LastRefreshResult: "<b>bad</b>", LastErrorCode: "http_401",
+		ConsecutiveFailures: 2, GrantedScope: "read write", PersistPending: true})
+	_, body := e.get(path)
+	for _, want := range []string{"expiry unknown", "No refresh token was issued: reconnect when the access token expires",
+		"offline_access", "prompt=consent", "http_401", "2 in a row", "read write", "&lt;b&gt;bad&lt;/b&gt;", "kept in memory"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("card lacks %q", want)
+		}
+	}
+	if strings.Contains(body, "no expiry") || strings.Contains(body, "<b>bad") {
+		t.Error("card shows the old wording or unescaped provider text")
+	}
+}
+
+func TestNamespaceDescriptionForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	_, body := e.get("/admin/namespaces/new")
+	if !strings.Contains(body, `name="description"`) || !strings.Contains(body, "first 512") {
+		t.Fatalf("new form lacks the description field or its guidance: %s", body)
+	}
+	e.post("/admin/namespaces", url.Values{"slug": {"dd"}, "name": {"DD"}, "description": {"Line one.\r\nLine two."}})
+	ns, err := e.store().GetNamespaceBySlug(ctx, "dd")
+	if err != nil || ns.Description != "Line one.\nLine two." {
+		t.Fatalf("stored %+v, %v", ns, err)
+	}
+	path := "/admin/namespaces/" + itoa(ns.ID)
+	_, body = e.get(path)
+	if !strings.Contains(body, "Line one.") {
+		t.Fatal("edit form does not show the description")
+	}
+	e.post(path, url.Values{"slug": {"dd"}, "name": {"DD"}, "description": {"New."}})
+	if ns, _ = e.store().GetNamespaceBySlug(ctx, "dd"); ns.Description != "New." {
+		t.Fatalf("after edit %q", ns.Description)
+	}
+	resp, body := e.post(path, url.Values{"slug": {"dd"}, "name": {"DD"}, "description": {strings.Repeat("x", store.MaxDescriptionChars+1)}})
+	if resp.StatusCode < 400 || !strings.Contains(body, "4096") {
+		t.Fatalf("too long: %d %s", resp.StatusCode, body)
+	}
+	if ns, _ = e.store().GetNamespaceBySlug(ctx, "dd"); ns.Description != "New." {
+		t.Fatal("an over-long description was stored")
+	}
+}
+
+func TestToolTimeoutForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	_, body := e.get("/admin/servers/new")
+	if !strings.Contains(body, `name="tool_timeout"`) {
+		t.Fatal("no tool timeout field")
+	}
+	e.post("/admin/servers", url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"},
+		"auth_mode": {"none"}, "enabled": {"on"}, "tool_timeout": {"45"}})
+	sv, err := e.store().GetServerByName(ctx, "t")
+	if err != nil || sv.ToolTimeout != 45 {
+		t.Fatalf("stored %+v, %v", sv, err)
+	}
+	path := "/admin/servers/" + itoa(sv.ID)
+	// A form without the field keeps the stored value.
+	e.post(path, url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}})
+	if sv, _ = e.store().GetServerByName(ctx, "t"); sv.ToolTimeout != 45 {
+		t.Fatalf("timeout = %d after a form without the field", sv.ToolTimeout)
+	}
+	resp, body := e.post(path, url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}, "tool_timeout": {"soon"}})
+	if resp.StatusCode < 400 || !strings.Contains(body, "tool timeout") {
+		t.Fatalf("bad value: %d %s", resp.StatusCode, body)
+	}
+	e.post(path, url.Values{"name": {"t"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}, "tool_timeout": {""}})
+	if sv, _ = e.store().GetServerByName(ctx, "t"); sv.ToolTimeout != 0 {
+		t.Fatalf("blank field gave %d", sv.ToolTimeout)
 	}
 }

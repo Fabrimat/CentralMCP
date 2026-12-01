@@ -16,6 +16,7 @@ type namespaceInfo struct {
 	Servers              []string `json:"servers" jsonschema:"names of the member servers"`
 	KeepUnavailableTools bool     `json:"keep_unavailable_tools" jsonschema:"keep listing the last known tools of unavailable servers"`
 	LazyTools            bool     `json:"lazy_tools" jsonschema:"expose search_tools and call_tool instead of every tool"`
+	Description          string   `json:"description" jsonschema:"served to clients as the MCP instructions of the namespace"`
 	Keys                 int      `json:"keys" jsonschema:"number of API keys"`
 	Identities           []string `json:"identities" jsonschema:"tailnet logins and tags that use the namespace without a key, on the tailnet listener"`
 }
@@ -29,10 +30,11 @@ type namespaceOut struct {
 }
 
 type createNamespaceIn struct {
-	Slug                 string `json:"slug" jsonschema:"URL slug: lowercase letters, digits and single '-'"`
-	Name                 string `json:"name" jsonschema:"display name"`
-	KeepUnavailableTools *bool  `json:"keep_unavailable_tools,omitempty" jsonschema:"default true"`
-	LazyTools            *bool  `json:"lazy_tools,omitempty" jsonschema:"default false"`
+	Slug                 string  `json:"slug" jsonschema:"URL slug: lowercase letters, digits and single '-'"`
+	Name                 string  `json:"name" jsonschema:"display name"`
+	KeepUnavailableTools *bool   `json:"keep_unavailable_tools,omitempty" jsonschema:"default true"`
+	LazyTools            *bool   `json:"lazy_tools,omitempty" jsonschema:"default false"`
+	Description          *string `json:"description,omitempty" jsonschema:"served to clients as the MCP instructions: at most 4096 characters, and the first 512 should be self-contained because some clients show only that much. Sessions that are already open keep the text they got"`
 }
 
 type updateNamespaceIn struct {
@@ -41,6 +43,7 @@ type updateNamespaceIn struct {
 	Name                 *string `json:"name,omitempty"`
 	KeepUnavailableTools *bool   `json:"keep_unavailable_tools,omitempty"`
 	LazyTools            *bool   `json:"lazy_tools,omitempty"`
+	Description          *string `json:"description,omitempty" jsonschema:"the MCP instructions (at most 4096 characters; the first 512 should be self-contained). An empty string removes them. Open sessions keep the old text"`
 }
 
 type setNamespaceServersIn struct {
@@ -117,7 +120,7 @@ func (h *Handler) namespaceInfo(ctx context.Context, ns *store.Namespace) (names
 	}
 	info := namespaceInfo{
 		Identities: identities,
-		Slug:       ns.Slug, Name: ns.Name, KeepUnavailableTools: ns.KeepUnavailableTools, LazyTools: ns.LazyTools, Keys: len(keys),
+		Slug:       ns.Slug, Name: ns.Name, KeepUnavailableTools: ns.KeepUnavailableTools, LazyTools: ns.LazyTools, Description: ns.Description, Keys: len(keys),
 		Endpoint: strings.TrimRight(h.opts.PublicURL, "/") + "/mcp",
 		Servers:  []string{},
 	}
@@ -153,7 +156,7 @@ func (h *Handler) registerNamespaceTools() {
 	tool(h, "create_namespace",
 		"Create a namespace, an MCP endpoint that offers the tools of its member servers. Add members with set_namespace_servers and keys with create_api_key.",
 		false, func(ctx context.Context, in createNamespaceIn) (namespaceOut, string, error) {
-			ns, err := h.svc.CreateNamespace(ctx, control.NamespaceInput{Slug: &in.Slug, Name: &in.Name, Keep: in.KeepUnavailableTools, Lazy: in.LazyTools})
+			ns, err := h.svc.CreateNamespace(ctx, control.NamespaceInput{Slug: &in.Slug, Name: &in.Name, Keep: in.KeepUnavailableTools, Lazy: in.LazyTools, Description: in.Description})
 			if err != nil {
 				return namespaceOut{}, "", err
 			}
@@ -168,7 +171,7 @@ func (h *Handler) registerNamespaceTools() {
 			if err != nil {
 				return namespaceOut{}, "", err
 			}
-			updated, err := h.svc.UpdateNamespace(ctx, ns.ID, control.NamespaceInput{Slug: in.NewSlug, Name: in.Name, Keep: in.KeepUnavailableTools, Lazy: in.LazyTools})
+			updated, err := h.svc.UpdateNamespace(ctx, ns.ID, control.NamespaceInput{Slug: in.NewSlug, Name: in.Name, Keep: in.KeepUnavailableTools, Lazy: in.LazyTools, Description: in.Description})
 			if err != nil {
 				return namespaceOut{}, "", err
 			}

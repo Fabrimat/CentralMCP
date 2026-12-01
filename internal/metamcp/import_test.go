@@ -189,3 +189,35 @@ func TestNames(t *testing.T) {
 		}
 	}
 }
+
+func TestImportNamespaceDescriptions(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+	long := strings.Repeat("é", store.MaxDescriptionChars+10)
+	e, err := Parse(strings.NewReader(`{"mcp_servers": [{"uuid": "s", "name": "x", "type": "STREAMABLE_HTTP", "url": "https://x.example/mcp", "headers": {}}], "namespaces": [
+		{"uuid": "a", "name": "With", "description": "  Notes tools.  "},
+		{"uuid": "b", "name": "Null", "description": null},
+		{"uuid": "c", "name": "Missing"},
+		{"uuid": "d", "name": "Long", "description": "` + long + `"}
+	], "namespace_server_mappings": []}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Import(ctx, st, e, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{"with": len("Notes tools."), "null": 0, "missing": 0, "long": store.MaxDescriptionChars}
+	for slug, n := range want {
+		ns, err := st.GetNamespaceBySlug(ctx, slug)
+		if err != nil {
+			t.Fatalf("namespace %s: %v", slug, err)
+		}
+		if got := len([]rune(ns.Description)); got != n {
+			t.Errorf("%s: description has %d characters, want %d", slug, got, n)
+		}
+	}
+	if !strings.Contains(strings.Join(rep.Lines, "\n"), "description cut") {
+		t.Fatalf("no note about the cut: %v", rep.Lines)
+	}
+}

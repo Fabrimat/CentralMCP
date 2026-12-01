@@ -34,6 +34,11 @@ type upstream struct {
 	refresh chan struct{}     // size 1: refresh the tool list
 	broken  chan brokenReport // size 1: a call found a session dead
 
+	// progress routes the progress notifications of in-flight calls: token
+	// (a string this gateway minted) to ProgressFunc.
+	progress    sync.Map
+	progressSeq atomic.Uint64
+
 	authStatus atomic.Int32 // last 401/403 seen during the current attempt
 	needsAuth  atomic.Bool  // the token provider gave up during the current attempt
 
@@ -154,6 +159,9 @@ func (u *upstream) cachedTools() []*mcp.Tool {
 // transport failures count; errors returned by the tool itself or caused by
 // the caller's own context do not change health.
 func (u *upstream) reportCallError(ctx context.Context, cs *mcp.ClientSession, err error) {
+	if errors.Is(context.Cause(ctx), ErrCallTimeout) {
+		return // our own timeout: no answer came, so no success either
+	}
 	if !isTransportError(ctx, err) {
 		u.markSuccess()
 		return
@@ -358,6 +366,20 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 		ToolListChangedHandler:     func(context.Context, *mcp.ToolListChangedRequest) { u.signalRefresh() },
 		PromptListChangedHandler:   func(context.Context, *mcp.PromptListChangedRequest) { u.signalRefresh() },
 		ResourceListChangedHandler: func(context.Context, *mcp.ResourceListChangedRequest) { u.signalRefresh() },
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			if req == nil || req.Params == nil {
+				return
+			}
+			if token, ok := req.Params.ProgressToken.(string); ok {
+				if v, ok := u.progress.Load(token); ok {
+					pc := v.(*progressCall)
+					pc.inflight.Add(1)
+					defer pc.inflight.Add(-1)
+					pc.last.Store(time.Now().UnixNano())
+					pc.f(req.Params)
+				}
+			}
+		},
 	})
 
 	// The SSE transport ties its event stream to the context given to

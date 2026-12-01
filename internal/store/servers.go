@@ -67,10 +67,19 @@ type Server struct {
 	// OAuthAuthorizeParams are extra authorization request parameters.
 	OAuthAuthorizeParams map[string]string
 
+	// ToolTimeout is how many seconds a tool call may go without an answer
+	// or a progress notification before the gateway gives up on it. 0 means
+	// no timeout. It is read per call, so changing it never restarts the
+	// server's session.
+	ToolTimeout int
+
 	Enabled   bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
+
+// MaxToolTimeout is the largest tool timeout, in seconds (one day).
+const MaxToolTimeout = 86400
 
 // serverNameRE keeps names usable as the "<server>__<tool>" prefix: no
 // double underscore, so splitting a tool name on the first "__" is
@@ -97,6 +106,9 @@ func (sv *Server) validate() error {
 	}
 	if !sv.AuthMode.Valid() {
 		return invalid("auth_mode %q must be %q, %q or %q", sv.AuthMode, AuthNone, AuthStatic, AuthOAuth)
+	}
+	if sv.ToolTimeout < 0 || sv.ToolTimeout > MaxToolTimeout {
+		return invalid("tool timeout must be between 0 (none) and %d seconds", MaxToolTimeout)
 	}
 	if sv.OAuthRedirectURI != "" {
 		if err := ValidateLoopbackRedirect(sv.OAuthRedirectURI); err != nil {
@@ -187,11 +199,11 @@ func (s *Store) CreateServer(ctx context.Context, sv *Server) error {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO servers
 		(name, url, transport, auth_mode, static_bearer_enc, static_headers_enc,
 		 oauth_client_id, oauth_client_secret_enc, oauth_scopes, enabled, created_at, updated_at,
-		 oauth_redirect_uri, oauth_authorize_params)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 oauth_redirect_uri, oauth_authorize_params, tool_timeout)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sv.Name, sv.URL, sv.Transport, sv.AuthMode, sealed.bearer, sealed.headers,
 		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts, ts,
-		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams))
+		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ToolTimeout)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -216,11 +228,11 @@ func (s *Store) UpdateServer(ctx context.Context, sv *Server) error {
 	err = affected(s.db.ExecContext(ctx, `UPDATE servers SET
 		name = ?, url = ?, transport = ?, auth_mode = ?, static_bearer_enc = ?, static_headers_enc = ?,
 		oauth_client_id = ?, oauth_client_secret_enc = ?, oauth_scopes = ?, enabled = ?, updated_at = ?,
-		oauth_redirect_uri = ?, oauth_authorize_params = ?
+		oauth_redirect_uri = ?, oauth_authorize_params = ?, tool_timeout = ?
 		WHERE id = ?`,
 		sv.Name, sv.URL, sv.Transport, sv.AuthMode, sealed.bearer, sealed.headers,
 		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts,
-		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ID))
+		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ToolTimeout, sv.ID))
 	if err != nil {
 		return err
 	}
@@ -236,7 +248,7 @@ func (s *Store) DeleteServer(ctx context.Context, id int64) error {
 
 const serverColumns = `s.id, s.name, s.url, s.transport, s.auth_mode, s.static_bearer_enc,
 	s.static_headers_enc, s.oauth_client_id, s.oauth_client_secret_enc, s.oauth_scopes,
-	s.enabled, s.created_at, s.updated_at, s.oauth_redirect_uri, s.oauth_authorize_params`
+	s.enabled, s.created_at, s.updated_at, s.oauth_redirect_uri, s.oauth_authorize_params, s.tool_timeout`
 
 // GetServer returns the server with the given ID.
 func (s *Store) GetServer(ctx context.Context, id int64) (*Server, error) {
@@ -272,7 +284,7 @@ func (s *Store) scanServer(row rowScanner) (*Server, error) {
 	)
 	err := row.Scan(&sv.ID, &sv.Name, &sv.URL, &sv.Transport, &sv.AuthMode, &bearer,
 		&headers, &sv.OAuthClientID, &clientSecret, &sv.OAuthScopes,
-		&sv.Enabled, &created, &updated, &sv.OAuthRedirectURI, &params)
+		&sv.Enabled, &created, &updated, &sv.OAuthRedirectURI, &params, &sv.ToolTimeout)
 	if err != nil {
 		return nil, mapErr(err)
 	}

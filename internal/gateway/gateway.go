@@ -138,7 +138,8 @@ func (g *Gateway) Reload(ctx context.Context) error {
 			return fmt.Errorf("gateway: load namespace %s: %w", ns.Slug, err)
 		}
 		for _, sv := range svs {
-			members[ns.ID] = append(members[ns.ID], member{id: sv.ID, name: sv.Name, url: sv.URL, enabled: sv.Enabled})
+			members[ns.ID] = append(members[ns.ID], member{id: sv.ID, name: sv.Name, url: sv.URL, enabled: sv.Enabled,
+				toolTimeout: time.Duration(sv.ToolTimeout) * time.Second})
 		}
 	}
 
@@ -158,10 +159,11 @@ func (g *Gateway) Reload(ctx context.Context) error {
 		seen[row.ID] = true
 		ns, ok := g.byID[row.ID]
 		if !ok {
-			ns = g.newNamespace(row.ID)
+			ns = g.newNamespace(row.ID, row.Description)
 			g.byID[row.ID] = ns
 		}
 		ns.setConfig(row.Slug, members[row.ID], row.KeepUnavailableTools, row.LazyTools)
+		ns.setInstructions(row.Description)
 	}
 	for id, ns := range g.byID {
 		if !seen[id] {
