@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -125,13 +127,6 @@ type Report struct {
 
 func (r *Report) add(format string, args ...any) {
 	r.Lines = append(r.Lines, fmt.Sprintf(format, args...))
-}
-
-// Headers the gateway sets itself; imported values for them are dropped.
-var reservedHeaders = map[string]bool{
-	"host": true, "content-length": true, "content-type": true, "accept": true,
-	"connection": true, "transfer-encoding": true, "mcp-session-id": true,
-	"mcp-protocol-version": true, "last-event-id": true,
 }
 
 var (
@@ -247,14 +242,27 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 		name = unique(name, takenNames, false)
 		sv := &store.Server{Name: name, URL: *s.URL, Transport: transport, AuthMode: store.AuthNone, Enabled: true, RedactResults: true}
 
+		// Headers the gateway sets itself are dropped. Any other header must
+		// pass the same check as in the admin: a server stored with an
+		// invalid one would fail every connect.
 		headers := map[string]string{}
 		var dropped []string
-		for k, v := range s.Headers {
-			if reservedHeaders[strings.ToLower(k)] {
+		var badHeader error
+		for _, k := range slices.Sorted(maps.Keys(s.Headers)) {
+			v := s.Headers[k]
+			if store.IsReservedHeader(k) {
 				dropped = append(dropped, k)
 				continue
 			}
+			if err := store.CheckHeader(k, v); err != nil && badHeader == nil {
+				badHeader = err
+			}
 			headers[k] = v
+		}
+		if badHeader != nil {
+			rep.add("skip server %q: %v Fix it in MetaMCP or add the server by hand.", s.Name, badHeader)
+			delete(takenNames, name)
+			continue
 		}
 		bearer := ""
 		if s.BearerToken != nil {

@@ -52,37 +52,16 @@ type ServerInput struct {
 	ClearClientSecret bool
 }
 
-var headerNameRE = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
-
-// Headers the transport sets itself; overriding them would break MCP.
-var reservedHeaders = map[string]bool{
-	"host": true, "content-length": true, "content-type": true, "accept": true,
-	"connection": true, "transfer-encoding": true, "mcp-session-id": true,
-	"mcp-protocol-version": true, "last-event-id": true,
-}
-
 var paramNameRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
 
-func hasControl(s string) bool {
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			return true
-		}
-	}
-	return false
-}
+func hasControl(s string) bool { return store.HasControl(s) }
 
-// ValidateHeaders checks static header names against the reserved set.
+// ValidateHeaders checks static headers with store.CheckHeader: no control
+// characters, valid names, none of the headers the gateway sets itself.
 func ValidateHeaders(h map[string]string) error {
 	for name, value := range h {
-		if hasControl(name) || hasControl(value) {
-			return invalidf("Headers cannot contain line breaks or control characters.")
-		}
-		if !headerNameRE.MatchString(name) {
-			return invalidf(fmt.Sprintf("The header name %q is not valid.", name))
-		}
-		if reservedHeaders[strings.ToLower(name)] {
-			return invalidf(fmt.Sprintf("The %s header is set by the gateway and cannot be overridden.", name))
+		if err := store.CheckHeader(name, value); err != nil {
+			return invalidf(err.Error())
 		}
 	}
 	return nil
@@ -164,7 +143,7 @@ func ParseHeaderLines(text string) (map[string]string, error) {
 		}
 		name, value, ok := strings.Cut(line, ":")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
-		if !ok || !headerNameRE.MatchString(name) {
+		if !ok || !store.HeaderNameRE.MatchString(name) {
 			return nil, invalidf("Each header must be on its own line as Name: value.")
 		}
 		if err := ValidateHeaders(map[string]string{name: value}); err != nil {

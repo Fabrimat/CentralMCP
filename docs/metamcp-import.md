@@ -63,7 +63,7 @@ Then restart CentralMCP so it loads the new configuration.
 | --- | --- |
 | `SSE` / `STREAMABLE_HTTP` server | server with the same transport |
 | `STDIO` server | skipped (not supported) |
-| bearer token or headers | auth mode `static` (headers the gateway sets itself, such as `Host`, are dropped) |
+| bearer token or headers | auth mode `static` (headers the gateway sets itself, such as `Host`, are dropped; a server with a header the admin would refuse, such as a name with a space or a value with a line break, is skipped and reported) |
 | server with a completed OAuth session | auth mode `oauth`, without tokens: press **Connect** in the admin UI |
 | server with an unfinished OAuth session only | auth mode `none`, flagged in the report |
 | anything else | auth mode `none` |

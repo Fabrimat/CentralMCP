@@ -221,3 +221,38 @@ func TestImportNamespaceDescriptions(t *testing.T) {
 		t.Fatalf("no note about the cut: %v", rep.Lines)
 	}
 }
+
+// An imported header must pass the admin's checks; a server with one that
+// does not is skipped and reported, not stored to fail every connect.
+func TestImportRejectsInvalidHeaders(t *testing.T) {
+	st := newStore(t)
+	e, err := Parse(strings.NewReader(`{"mcpServers": {
+		"spaced": {"type": "streamable_http", "url": "https://a.example/mcp", "headers": {"X Key": "v"}},
+		"newline": {"type": "streamable_http", "url": "https://b.example/mcp", "headers": {"X-Key": "VALUE-MARK\nInjected: 1"}},
+		"good": {"type": "streamable_http", "url": "https://c.example/mcp", "headers": {"X-Key": "v", "Accept": "text/plain"}}
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Import(context.Background(), st, e, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svs, _ := st.ListServers(context.Background())
+	if len(svs) != 1 || svs[0].Name != "good" || svs[0].StaticHeaders["X-Key"] != "v" || svs[0].StaticHeaders["Accept"] != "" {
+		t.Fatalf("servers = %+v\n%v", svs, rep.Lines)
+	}
+	text := strings.Join(rep.Lines, "\n")
+	for _, want := range []string{
+		`skip server "spaced": The header name "X Key" is not valid.`,
+		`skip server "newline": Headers cannot contain line breaks or control characters.`,
+		"dropped reserved headers Accept",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("report misses %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "VALUE-MARK") {
+		t.Fatalf("a header value reached the report:\n%s", text)
+	}
+}
