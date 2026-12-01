@@ -240,8 +240,9 @@ func serverAnswered(err error) bool {
 // run is the supervisor loop.
 func (u *upstream) run() {
 	defer close(u.done)
-	failures := 0
-	forced := false // one forced token refresh per connect attempt
+	failures := 0    // consecutive failed connects
+	quickLosses := 0 // consecutive sessions that ended before StableAfter
+	forced := false  // one forced token refresh per connect attempt
 	for {
 		cs, closeSession, err := u.connect()
 		if err != nil {
@@ -276,7 +277,7 @@ func (u *upstream) run() {
 				}
 			}
 			failures++
-			delay := u.pool.backoff(failures)
+			delay := u.pool.backoff(failures + quickLosses)
 			u.setFailed(err, failures, delay)
 			if !u.sleep(delay) {
 				return
@@ -286,6 +287,7 @@ func (u *upstream) run() {
 
 		failures = 0
 		forced = false
+		connectedAt := time.Now()
 		reason := u.serve(cs)
 		// Unpublish before closing, so calls failing during the teardown
 		// are not reported against the next session.
@@ -296,10 +298,18 @@ func (u *upstream) run() {
 		if u.ctx.Err() != nil {
 			return
 		}
-		// The session was healthy until now: reconnect after the shortest
-		// delay, then back off as usual if that fails too.
+		// A session that lived for a while was healthy: reconnect after the
+		// shortest delay, then back off as usual if that fails too. One that
+		// ended soon after connecting keeps the delay growing, so a server
+		// that drops every session right away is not reconnected about once
+		// a second forever.
+		if time.Since(connectedAt) >= u.pool.opts.StableAfter {
+			quickLosses = 0
+		} else {
+			quickLosses++
+		}
 		failures = 1
-		delay := u.pool.backoff(failures)
+		delay := u.pool.backoff(failures + quickLosses)
 		u.setLost(reason, delay)
 		u.pool.changed(u.cfg.ID) // its tools are no longer available
 		if !u.sleep(delay) {

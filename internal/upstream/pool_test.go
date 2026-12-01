@@ -794,3 +794,63 @@ func TestSameConfigIgnoresTheToolTimeout(t *testing.T) {
 		t.Fatal("a URL change is not seen")
 	}
 }
+
+// nextDelay is how long the supervisor of server id waits before its next
+// connect attempt.
+func nextDelay(t *testing.T, p *Pool, id int64) time.Duration {
+	t.Helper()
+	u, err := p.get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return time.Until(u.nextAttempt)
+}
+
+// A server whose sessions end right after connecting must be reconnected
+// with a growing delay, not after the shortest one every time.
+func TestQuickSessionLossBacksOff(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stableAfter time.Duration
+		grows       bool
+	}{
+		{"sessions end at once", time.Hour, true},
+		{"sessions were stable", time.Nanosecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t, fakeOptions{})
+			p := newTestPool(t, Options{MinBackoff: 50 * time.Millisecond, MaxBackoff: 5 * time.Second, StableAfter: tc.stableAfter})
+			p.Sync([]*store.Server{server(1, f)})
+			ctx := context.Background()
+			if _, err := p.Tools(ctx, 1); err != nil {
+				t.Fatal(err)
+			}
+			f.failCalls.Store(true) // every call drops the session
+			var last time.Duration
+			for i := range 4 {
+				waitFor(t, "connected", func() bool {
+					h, _ := p.Health(1)
+					return h.State == StateOK
+				})
+				if _, err := p.CallTool(ctx, 1, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "x"}}); err == nil {
+					t.Fatalf("call %d: expected an error", i)
+				}
+				waitFor(t, "session lost", func() bool {
+					h, _ := p.Health(1)
+					return h.State != StateOK
+				})
+				last = nextDelay(t, p, 1)
+			}
+			// Delays: about 50, 100, 200, 400 ms when growing (minus up to
+			// 20% jitter and the time spent polling), about 50 ms otherwise.
+			if tc.grows && last < 250*time.Millisecond {
+				t.Fatalf("fourth delay %v: the backoff did not grow", last)
+			}
+			if !tc.grows && last > 100*time.Millisecond {
+				t.Fatalf("fourth delay %v: a stable session should reconnect after the shortest delay", last)
+			}
+		})
+	}
+}
