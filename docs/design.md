@@ -315,6 +315,12 @@ Enforcement is by membership in the gateway: a tool that is not in the namespace
 ## Deployment
 
 Distroless static image, `/data` volume, health check through the binary.
+`compose.example.yml` publishes the port on loopback only and runs with a
+read-only root filesystem, a 16 MB `tmpfs` on `/tmp` (SQLite temporary
+files), `cap_drop: ALL` and `no-new-privileges`: the binary writes only to
+`/data` and needs no capability. Checked by running the image that way
+(login, saving a server, `centralmcp health`); not checked with the
+Tailscale node on, whose state is under `/data/tsnet`.
 Inbound access is expected over a private network (e.g. a VPN). OAuth
 providers need to reach `<CENTRALMCP_PUBLIC_URL>/oauth/callback`; when the
 gateway is private, expose only that path through a tunnel or reverse proxy.
