@@ -93,6 +93,8 @@ func (a *Admin) loadServerRows(ctx context.Context) ([]serverRow, error) {
 // ruleRow is one access rule as the server page shows it.
 type ruleRow struct {
 	ID      int64
+	Locked  bool
+	Scope   string // "every namespace" or the namespace's slug
 	Text    string
 	Note    string
 	Corrupt bool
@@ -126,16 +128,28 @@ type serverView struct {
 	ToolsLive   bool
 	ToolsKnown  bool
 	HiddenTools int
+	// Items are the prompts, resources and resource templates of a
+	// connected server; ItemsKnown is false when it is not connected.
+	Items      []control.ItemStatus
+	ItemsKnown bool
 	// Rules are the server's access rules.
 	Rules []ruleRow
+	// Namespaces are the choices of the add-rule form's scope.
+	Namespaces []*store.Namespace
+	// KindLocked: the kind switch is locked. HumanOnly: every permission
+	// change is human-only.
+	KindLocked bool
+	HumanOnly  bool
 	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
 	// provider-specific OAuth settings.
 	LoopbackRedirect string
 	AuthorizeParams  string
-	HasBearer        bool
-	HeaderNames      []string
-	HasClientSecret  bool
-	Health           *upstream.Health
+	// OAuthAllowPrivate: the OAuth flows may reach private addresses.
+	OAuthAllowPrivate bool
+	HasBearer         bool
+	HeaderNames       []string
+	HasClientSecret   bool
+	Health            *upstream.Health
 	// OAuth is set for saved oauth servers when OAuth is enabled.
 	OAuth *oauth.Status
 	// OAuthURL is the provider link of an authorization just started.
@@ -148,25 +162,26 @@ type serverView struct {
 
 func viewOf(sv *store.Server) serverView {
 	v := serverView{
-		ID:               sv.ID,
-		Name:             sv.Name,
-		URL:              sv.URL,
-		Transport:        sv.Transport,
-		AuthMode:         sv.AuthMode,
-		Enabled:          sv.Enabled,
-		OAuthClientID:    sv.OAuthClientID,
-		OAuthScopes:      sv.OAuthScopes,
-		ToolTimeout:      sv.ToolTimeout,
-		ToolsAllow:       strings.Join(sv.ToolsAllow, "\n"),
-		ToolsDeny:        strings.Join(sv.ToolsDeny, "\n"),
-		BlockKind:        sv.BlockKind,
-		KindExcept:       strings.Join(sv.KindExcept, "\n"),
-		RedactResults:    sv.RedactResults,
-		RedactKeys:       strings.Join(sv.RedactKeys, "\n"),
-		LoopbackRedirect: sv.OAuthRedirectURI,
-		AuthorizeParams:  control.FormatParams(sv.OAuthAuthorizeParams),
-		HasBearer:        sv.StaticBearer != "",
-		HasClientSecret:  sv.OAuthClientSecret != "",
+		ID:                sv.ID,
+		Name:              sv.Name,
+		URL:               sv.URL,
+		Transport:         sv.Transport,
+		AuthMode:          sv.AuthMode,
+		Enabled:           sv.Enabled,
+		OAuthClientID:     sv.OAuthClientID,
+		OAuthScopes:       sv.OAuthScopes,
+		ToolTimeout:       sv.ToolTimeout,
+		ToolsAllow:        strings.Join(sv.ToolsAllow, "\n"),
+		ToolsDeny:         strings.Join(sv.ToolsDeny, "\n"),
+		BlockKind:         sv.BlockKind,
+		KindExcept:        strings.Join(sv.KindExcept, "\n"),
+		RedactResults:     sv.RedactResults,
+		RedactKeys:        strings.Join(sv.RedactKeys, "\n"),
+		LoopbackRedirect:  sv.OAuthRedirectURI,
+		OAuthAllowPrivate: sv.OAuthAllowPrivate,
+		AuthorizeParams:   control.FormatParams(sv.OAuthAuthorizeParams),
+		HasBearer:         sv.StaticBearer != "",
+		HasClientSecret:   sv.OAuthClientSecret != "",
 	}
 	for name := range sv.StaticHeaders {
 		v.HeaderNames = append(v.HeaderNames, name)
@@ -229,8 +244,23 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 				}
 			}
 		}
+		if items, known, err := a.svc().ServerItems(context.Background(), sv.ID); err == nil {
+			v.Items, v.ItemsKnown = items, known
+		}
+		nss, _ := a.store.ListNamespaces(context.Background())
+		v.Namespaces = nss
+		v.KindLocked = sv.KindLocked
+		v.HumanOnly = a.svc().HumanOnly(context.Background())
+		slug := map[int64]string{}
+		for _, ns := range nss {
+			slug[ns.ID] = ns.Slug
+		}
 		for _, r := range sv.Rules {
-			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
+			scope := "every namespace"
+			if r.NamespaceID != 0 {
+				scope = slug[r.NamespaceID]
+			}
+			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Locked: r.Locked, Scope: scope, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
 		}
 	}
 	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth && sv.ID != 0 {
@@ -248,7 +278,11 @@ func (a *Admin) setToolBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	blocked := r.PostFormValue("blocked") == "1"
-	err := a.svc().SetToolBlocked(r.Context(), sv.ID, r.PostFormValue("tool"), blocked)
+	target := store.RuleTarget(r.PostFormValue("target"))
+	if target == "" {
+		target = store.RuleTool
+	}
+	err := a.svc().SetBlocked(r.Context(), sv.ID, target, r.PostFormValue("tool"), blocked)
 	a.afterRuleChange(w, r, sv, err)
 }
 
@@ -260,7 +294,19 @@ func (a *Admin) addRule(w http.ResponseWriter, r *http.Request) {
 	}
 	conds, err := store.ParseConditions(r.PostFormValue("conditions"))
 	if err == nil {
-		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: store.RuleTool,
+		target := store.RuleTarget(r.PostFormValue("target"))
+		if target == "" {
+			target = store.RuleTool
+		}
+		var nsID int64
+		if v := r.PostFormValue("namespace"); v != "" {
+			nsID, _ = strconv.ParseInt(v, 10, 64)
+			if nsID <= 0 {
+				nsID = -1 // not a namespace: refused below
+			}
+		}
+		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: target, NamespaceID: nsID,
+			Locked:  r.PostFormValue("locked") == "on",
 			Pattern: r.PostFormValue("pattern"), Conditions: conds, Note: r.PostFormValue("note")})
 	}
 	a.afterRuleChange(w, r, sv, err)
@@ -278,6 +324,29 @@ func (a *Admin) deleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.afterRuleChange(w, r, sv, a.svc().RemoveRule(r.Context(), sv.ID, id))
+}
+
+// lockRule locks or unlocks a rule.
+func (a *Admin) lockRule(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	id, perr := strconv.ParseInt(r.PathValue("rid"), 10, 64)
+	if perr != nil {
+		http.NotFound(w, r)
+		return
+	}
+	a.afterRuleChange(w, r, sv, a.svc().SetRuleLocked(r.Context(), sv.ID, id, r.PostFormValue("locked") == "1"))
+}
+
+// lockKind locks or unlocks the server's kind switch.
+func (a *Admin) lockKind(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	a.afterRuleChange(w, r, sv, a.svc().SetKindLocked(r.Context(), sv.ID, r.PostFormValue("locked") == "1"))
 }
 
 // afterRuleChange goes back to the server page, showing the error of a
@@ -483,6 +552,9 @@ func formStatus(err error) int {
 	if control.Is(err, control.KindConflict) {
 		return http.StatusConflict
 	}
+	if control.Is(err, control.KindForbidden) {
+		return http.StatusForbidden
+	}
 	return http.StatusBadRequest
 }
 
@@ -518,6 +590,11 @@ func serverInputFromForm(r *http.Request) (control.ServerInput, error) {
 		ClearHeaders:      r.PostFormValue("clear_headers") == "on",
 		OAuthClientSecret: r.PostFormValue("oauth_client_secret"),
 		ClearClientSecret: r.PostFormValue("clear_client_secret") == "on",
+	}
+	// The checkbox is read only when the form carries the OAuth section.
+	if _, present := r.PostForm["oauth_client_id"]; present {
+		allow := r.PostFormValue("oauth_allow_private") == "on"
+		in.OAuthAllowPrivate = &allow
 	}
 	if _, present := r.PostForm["tool_timeout"]; present {
 		raw := strings.TrimSpace(r.PostFormValue("tool_timeout"))

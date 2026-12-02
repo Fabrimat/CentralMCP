@@ -238,3 +238,106 @@ func TestKindAllows(t *testing.T) {
 		t.Fatal("an invalid kind setting did not fail closed")
 	}
 }
+
+func TestPromptAndResourceRules(t *testing.T) {
+	a := NewAccess(&Server{Rules: []Rule{{Target: RulePrompt, Pattern: "secret_*"}, {Target: RuleResource, Pattern: "file:///private/*"}}})
+	if a.PromptExposed("secret_x") || !a.PromptExposed("greet") || a.ResourceExposed("file:///private/a") || !a.ResourceExposed("file:///pub") {
+		t.Fatal("prompt and resource rules")
+	}
+	if !a.ToolExposed("secret_x") {
+		t.Fatal("a prompt rule hid a tool")
+	}
+	for _, bad := range []Rule{
+		{Target: RuleResource, Pattern: "x", Conditions: []Condition{{Path: "a", Values: []string{"b"}}}},
+		{Target: RuleResource, Pattern: strings.Repeat("a", MaxResourcePatternLen+1)},
+		{Target: RulePrompt, Pattern: "a b"},
+	} {
+		if bad.Validate() == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+	if (&Rule{Target: RuleResource, Pattern: "https://x.test/" + strings.Repeat("a", 300)}).Validate() != nil {
+		t.Fatal("a long URI pattern was refused")
+	}
+	if NewAccess(&Server{Rules: []Rule{{Target: RuleTool, Pattern: "x", corrupt: true}}}).ResourceExposed("y") {
+		t.Fatal("a corrupt rule did not hide resources")
+	}
+}
+
+func TestResourceRuleSpellings(t *testing.T) {
+	a := NewAccess(&Server{Rules: []Rule{{Target: RuleResource, Pattern: "file:///private/*"}, {Target: RuleResource, Pattern: "notes://host/secret"}}})
+	for _, uri := range []string{
+		"file:///private/a", "FILE:///private/a", "file:///pub/../private/a", "file:///./private/a",
+		"file:///%70rivate/a", "file:///private%2Fa", "file:///pub/%2e%2e/private/a", "notes://HOST/secret",
+		"notes://host/x/../secret", "file:///priv%00ate/a", "%zz",
+		"file:/private/a", "file:private/a", "file://localhost/private/a", "file://LOCALHOST/private/a",
+		"file:///private\\a", "file:%2Fprivate/a",
+		"/private/a", "private/a", "file://evil/private/a", "file://localhost:1/private/a", "notes://u@host/secret",
+	} {
+		if a.ResourceExposed(uri) {
+			t.Errorf("%s is exposed", uri)
+		}
+	}
+	for _, uri := range []string{"file:///pub/a", "notes://host/other", "file:///private"} {
+		if !a.ResourceExposed(uri) {
+			t.Errorf("%s is blocked", uri)
+		}
+	}
+	// Without resource rules, odd URIs are left to the upstream.
+	if !NewAccess(&Server{}).ResourceExposed("%zz") {
+		t.Fatal("a server without resource rules refused a URI")
+	}
+	if got, ok := CanonicalURI("Notes://Host/a/./b/../c?x=1"); !ok || got != "notes://host/a/c?x=1" {
+		t.Fatalf("canonical = %q %v", got, ok)
+	}
+	if got, ok := CanonicalURI("urn:x:%41"); ok {
+		t.Fatalf("an opaque URI with an escape was accepted: %q", got)
+	}
+	o := NewAccess(&Server{Rules: []Rule{{Target: RuleResource, Pattern: "urn:secret:*"}}})
+	if o.ResourceExposed("URN:secret:a") || o.ResourceExposed("urn:secret%3Aa") || !o.ResourceExposed("urn:public:a") {
+		t.Fatal("opaque URIs")
+	}
+	for _, bad := range []string{"FILE:///x", "file:/x", "file://host/x", "notes://Host/x", "file:///a/../b", "file:///a%20b"} {
+		if (&Rule{Target: RuleResource, Pattern: bad}).Validate() == nil {
+			t.Errorf("pattern %q accepted", bad)
+		}
+	}
+	for _, good := range []string{"file:///x/*", "notes://host/*", "*secret*", "urn:a:*"} {
+		if err := (&Rule{Target: RuleResource, Pattern: good}).Validate(); err != nil {
+			t.Errorf("pattern %q refused: %v", good, err)
+		}
+	}
+}
+
+func TestNamespaceScopedRules(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	sv := &Server{Name: "tt", URL: "https://t.test/mcp", Transport: TransportStreamableHTTP, AuthMode: AuthNone, Enabled: true}
+	if err := s.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	ns := &Namespace{Slug: "bots", Name: "bots"}
+	if err := s.CreateNamespace(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateRule(ctx, &Rule{ServerID: sv.ID, NamespaceID: ns.ID, Target: RuleTool, Pattern: "get_me"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateRule(ctx, &Rule{ServerID: sv.ID, NamespaceID: 999, Target: RuleTool, Pattern: "x"}); err == nil {
+		t.Fatal("a rule for a missing namespace was stored")
+	}
+	got, _ := s.GetServer(ctx, sv.ID)
+	if len(got.Rules) != 1 || got.Rules[0].NamespaceID != ns.ID {
+		t.Fatalf("rules = %+v", got.Rules)
+	}
+	if NewAccessFor(got, ns.ID).ToolExposed("get_me") || !NewAccessFor(got, ns.ID+1).ToolExposed("get_me") ||
+		!NewAccessFor(got, 0).ToolExposed("get_me") || NewAccess(got).ToolExposed("get_me") {
+		t.Fatal("scoping")
+	}
+	if err := s.DeleteNamespace(ctx, ns.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetServer(ctx, sv.ID); len(got.Rules) != 0 {
+		t.Fatalf("the namespace's rules outlived it: %+v", got.Rules)
+	}
+}

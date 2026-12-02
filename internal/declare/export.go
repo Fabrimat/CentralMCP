@@ -17,6 +17,7 @@ type Reader interface {
 	ListNamespaces(ctx context.Context) ([]*store.Namespace, error)
 	ListNamespaceServers(ctx context.Context, namespaceID int64) ([]*store.Server, error)
 	ListNamespaceIdentities(ctx context.Context, namespaceID int64) ([]string, error)
+	HumanOnly(ctx context.Context) (bool, error)
 }
 
 // ExportOptions configures Export.
@@ -42,6 +43,19 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 	}
 	slices.SortFunc(servers, func(a, b *store.Server) int { return strings.Compare(a.Name, b.Name) })
 	f := &File{Version: Version, Servers: []Server{}, Namespaces: []Namespace{}}
+	humanOnly, err := st.HumanOnly(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	f.PermissionsHumanOnly = ptr(humanOnly)
+	nss, err := st.ListNamespaces(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	slugOf := map[int64]string{}
+	for _, ns := range nss {
+		slugOf[ns.ID] = ns.Slug
+	}
 	var vars []EnvVar
 	taken := map[string]bool{}
 	envFor := func(server, part, what string) string {
@@ -61,7 +75,14 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 			Name: sv.Name, Transport: ptr(sv.Transport), Auth: ptr(sv.AuthMode), Enabled: ptr(sv.Enabled),
 			ToolTimeout: ptr(sv.ToolTimeout), RedactResults: ptr(sv.RedactResults),
 			ToolsAllow: list(sv.ToolsAllow), ToolsDeny: list(sv.ToolsDeny), RedactKeys: list(sv.RedactKeys),
+			BlockKind: ptr(sv.BlockKind), KindExcept: list(sv.KindExcept), KindLocked: ptr(sv.KindLocked),
 		}
+		rules := []Rule{}
+		for _, r := range sv.Rules {
+			rules = append(rules, Rule{Target: r.Target, Pattern: r.Pattern, Conditions: r.Conditions,
+				Namespace: slugOf[r.NamespaceID], Note: r.Note, Locked: ptr(r.Locked)})
+		}
+		out.Rules = &rules
 		if opts.PlainURLs && clearURL(sv.URL) {
 			out.URL = sv.URL
 		} else {
@@ -86,7 +107,7 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 			params := map[string]string{}
 			maps.Copy(params, sv.OAuthAuthorizeParams)
 			o := &OAuth{ClientID: ptr(sv.OAuthClientID), Scopes: ptr(sv.OAuthScopes), RedirectURI: ptr(sv.OAuthRedirectURI),
-				AuthorizeParams: &params, ClientSecretEnv: ptr("")}
+				AuthorizeParams: &params, ClientSecretEnv: ptr(""), AllowPrivate: ptr(sv.OAuthAllowPrivate)}
 			if sv.OAuthClientSecret != "" {
 				o.ClientSecretEnv = ptr(envFor(sv.Name, "CLIENT_SECRET", "OAuth client secret of server "+sv.Name))
 			}
@@ -95,10 +116,6 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 		f.Servers = append(f.Servers, out)
 	}
 
-	nss, err := st.ListNamespaces(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
 	slices.SortFunc(nss, func(a, b *store.Namespace) int { return strings.Compare(a.Slug, b.Slug) })
 	for _, ns := range nss {
 		members, err := st.ListNamespaceServers(ctx, ns.ID)

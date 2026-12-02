@@ -20,6 +20,12 @@ export CENTRALMCP_ADMIN_PASSWORD=change-me
 docker compose -f compose.example.yml up --build
 ```
 
+`compose.example.yml` is hardened. If you used an earlier copy, this is what changes:
+
+- **Port on loopback only** (`127.0.0.1:8080:8080`): the gateway is no longer reachable from other hosts on port 8080. Put a reverse proxy with TLS in front, use the built-in Tailscale listener, or write `8080:8080` to publish it as before (and keep `/admin` off the public internet).
+- **Read-only root filesystem** with a 16 MB `tmpfs` on `/tmp`: only the `/data` volume is writable (database, control socket, Tailscale state), so a compromised process cannot change the binary or plant files. `docker exec centralmcp /centralmcp health`, `export` and `apply` still work.
+- **`cap_drop: ALL` and `no-new-privileges`:** the process runs as `nonroot` and needs no Linux capability. Remove these lines only if you add something to the container that does.
+
 Upstream servers that listen only on the host's loopback need host networking: see the commented `network_mode: host` variant in `compose.example.yml` and "Deployment" in [docs/design.md](docs/design.md). With host networking, bind `CENTRALMCP_ADDR` to `127.0.0.1:8080`.
 
 | Variable | Default | Purpose |
@@ -43,7 +49,9 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | `CENTRALMCP_TS_LOG_UPLOAD` | `false` | `true` lets the Tailscale node upload its logs to Tailscale's log service. Off by default; a tailnet with network flow logs enabled refuses a node that does not upload, so set it to `true` there |
 | `CENTRALMCP_TS_FUNNEL` | `false` | `true` exposes only `/oauth/callback` and `/oauth/client-metadata.json` to the internet through Tailscale Funnel. Needs `CENTRALMCP_TS_ENABLE=true` |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64 (surrounding whitespace, such as the newline of a secret file, is ignored). Encrypts stored secrets |
-| `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
+| `CENTRALMCP_ADMIN_PASSWORD` | required, or the hash below | Admin UI password |
+| `CENTRALMCP_OAUTH_ALLOW_PRIVATE` | `false` | `true` lets the OAuth flows of every server (discovery, registration, token and refresh requests) reach private and tailnet addresses. Prefer the per-server checkbox **Allow private and tailnet addresses** in the OAuth section of the server form (`oauth_allow_private`). Link-local addresses (cloud metadata) are refused either way. |
+| `CENTRALMCP_ADMIN_PASSWORD_HASH` | unset | bcrypt hash of the admin password, instead of `CENTRALMCP_ADMIN_PASSWORD` (not both). Make it with `echo 'the password' \| docker run -i --rm centralmcp hash-password` (or `centralmcp hash-password`, which reads one line from standard input). It keeps the password itself out of the environment, `docker inspect` and env files; it does not protect the database. |
 
 Settings that are accepted but have no effect or look like a mistake (`CENTRALMCP_OAUTH_CIMD` with an http public URL, `CENTRALMCP_TS_*` without `CENTRALMCP_TS_ENABLE=true`, a public URL with a query, fragment or user name) are logged as warnings at start, by name only.
 
@@ -84,7 +92,7 @@ Each server has a tool filter and a result redaction, both set on the server pag
 - `Redact secrets in tool results, resources and prompts` (`redact_results`, on by default, also for existing servers) replaces with `"[redacted]"` the value of the keys `access_token`, `refresh_token`, `id_token`, `token`, `account_token`, `api_key`, `apikey`, `secret`, `client_secret`, `password`, `authorization`, `icalendar_feed`, `auth_token`, `oauth_token`, `session_token`, `bearer_token`, `private_key`, `x_api_key`, `access_key`, `secret_key` and `secret_access_key` at any depth, plus the server's extra keys (`redact_keys`). Case, `-` and `_` do not matter (`accessToken` is `access_token`); the whole key must match, so `max_tokens` is left alone. It covers structured content, text that is a JSON document, the text of embedded resources, and (with a conservative pattern) `"key": "value"` pairs inside other text. Values that are null or boolean are kept.
 - Nothing is denied by default: the deny rule (for example `get_me`) must be saved on each server that needs it. Redaction is the safety net behind it, not a substitute.
 - False positives: a tool whose purpose is to return a token or a password gets `"[redacted]"` until redaction is turned off for that server; a `token` key used as a pagination cursor is redacted too; and a non-string value under a sensitive key becomes a string, which can break a tool's output schema.
-- Limits: this is a safety net, not a guarantee (a secret under another key name, or not quoted as a JSON string, is not found). Resource texts and prompt messages are redacted the same way (resource blobs are not checked); the tool filter applies to tools only.
+- Limits: this is a safety net, not a guarantee (a secret under another key name, or not quoted as a JSON string, is not found). Resource texts and prompt messages are redacted the same way (resource blobs are not checked); the tool filter applies to tools only, rules can block prompts and resources.
 
 ## Blocking single tools and single actions
 
@@ -103,6 +111,19 @@ operator in delete, delete_many
 - The tool stays listed; a refused call returns a tool error naming the rule (`blocked by the gateway's rule 3 (tool clickup_execute_operator when operator in delete)`). It is reported as `blocked` in the metrics and the call log.
 - Rules are enforced in the upstream pool, so they cover direct calls, lazy `call_tool` and the admin `test_tool`. A rule that cannot be read back (a hand-edited row) hides every tool of its server until it is removed.
 
+### Rules for one key profile
+
+A rule applies in every namespace, or only in one (the **Applies in** select of the add-rule form, `namespace` in `add_rule`). A namespace is a key profile (`default`, `ops`, `bots`): its rules block the clients that use its API keys or tailnet identities, and not the clients of another namespace on the same server. Calls that name no namespace, such as the admin `test_tool`, get every rule of the server. The tool filter and the kind switch stay per server. There is no rule per single API key: keys of one namespace share its rules, so give a client that needs different limits a namespace of its own.
+
+### Prompts and resources
+
+Rules block prompts and resources the same way, without conditions. In the add-rule form pick **Resources (URI)** or **Prompts**; the section also lists the prompts, resources and resource templates of a connected server with a Block button each.
+
+- A resource rule is a glob over the URI (`file:///private/*`). A resource it matches is not listed, and a read of a matching URI is refused, also when the read would go through a template. The URI is matched as sent and in a canonical form (scheme and host lower case, path percent-decoded, `.` and `..` removed), so another spelling of a blocked URI is blocked too; while a server has resource rules, a URI with an encoded `/` or `\`, an opaque URI with a `%`, a URI without a scheme or with a user part (`u@host`), a file URI with a host other than `localhost`, or one that does not parse, is refused. File URIs are compared as `file:///path` whatever their spelling (`file:/x`, `file://localhost/x`). Patterns must be written in that form (lower-case scheme and host, no `%`, no `.` or `..` segments, `file:///` for files), otherwise they are refused on save. Blocking by URI is a deny list over spellings: prefer broad patterns (`notes://private/*`) to single URIs. A template is hidden when the glob matches its URI template (`notes://items/{id}` is matched by `notes://items/*`).
+- A prompt rule is a glob over the upstream prompt name.
+- Refused reads and gets return a JSON-RPC error saying the item is blocked. The pool refuses them too.
+- An invalid filter or rule now hides the server's prompts and resources too, not only its tools.
+
 ### Blocking by kind
 
 `Block tools by kind` on the server form (`block_kind` in the admin MCP) hides tools by the annotations the server gives them:
@@ -111,6 +132,17 @@ operator in delete, delete_many
 - **Every tool not marked read-only:** keeps only the read-only ones.
 
 Annotations are the upstream's own claims, not a guarantee. A tool without annotations counts as writing and destructive. Explicit denies (filter, rules) always win: the switch can only hide more. `Kind exceptions` (`kind_except`) lists patterns the switch leaves alone, for example one write tool you want on a read-only server. The pool checks the annotations of the live session on every call.
+
+## Locking permissions
+
+A client holding an admin key (admin MCP endpoint), or a script running `centralmcp apply` or `centralmcp import`, could otherwise unblock itself. Two controls stop that:
+
+- **Locked rules.** Tick **Lock it** when adding a rule, or use **Lock** in the rule list; the kind switch has its own lock in the same section. A locked rule can be unlocked, and so changed or removed, only on the server page by a person signed in to the admin UI (unlock first, then remove). While a server has a locked rule or kind switch, automation also cannot delete the server, change its URL, transport, authentication mode, headers or OAuth client settings (client ID, scopes, redirect, authorize parameters), or add or move another server onto the same host (compared without case, trailing dot or default port, IP addresses in canonical form; a second DNS name or a proxy for the same upstream is not detected, the human-only setting covers that). A locked rule for one namespace also locks who uses namespaces: automation cannot mint API keys, map tailnet identities or add servers to a namespace.
+- **Permissions are human-only** (Settings). Every permission change from automation is refused: tool filters, rules, kind switches, adding, deleting or re-pointing servers, namespaces, their members, API keys and identities. The import is refused as a whole. Only the admin UI can switch it on or off.
+
+Refusals return an error saying it must be done in the admin UI, and are logged at warning level (`permission change refused`, with the action and the caller). `centralmcp apply` applies the other changes, prints `SKIPPED (locked): ...` for each refused one and exits with an error; its dry run does not check locks. `centralmcp export`, `list_rules` and `get_server` show the lock state.
+
+What a person is: a request with the admin UI session cookie, which needs the admin password. Anything that can read that password (set `CENTRALMCP_ADMIN_PASSWORD_HASH` instead so the environment holds only a hash), or the database and the secret key on the host (for example through `docker exec` or the Docker volume), can bypass every lock. Locks protect against clients that only hold MCP or admin keys, not against anything with a shell on the host.
 
 ## Admin MCP endpoint
 
@@ -145,7 +177,7 @@ timeout 20 docker exec centralmcp /centralmcp health --json
 
 ## Configuration as code
 
-`centralmcp export` writes the servers and namespaces (members, tool filters, redaction, OAuth clients, tailnet identities) as a JSON file; `centralmcp apply FILE` makes the stored configuration match it. See [docs/config-file.md](docs/config-file.md).
+`centralmcp export` writes the servers and namespaces (members, tool filters, access rules, kind switches, locks, redaction, OAuth clients, tailnet identities) as a JSON file; `centralmcp apply FILE` makes the stored configuration match it. See [docs/config-file.md](docs/config-file.md).
 
 ```sh
 docker exec centralmcp /centralmcp export > centralmcp.json        # variables it refers to are listed on stderr

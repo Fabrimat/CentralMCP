@@ -78,6 +78,10 @@ var (
 	// ErrToolDisabled is returned for a call to a tool the server's tool
 	// filter hides. The call is never forwarded.
 	ErrToolDisabled = errors.New("upstream: tool is disabled by the gateway's configuration")
+	// ErrPromptBlocked and ErrResourceBlocked are returned for a prompt or
+	// a resource an access rule blocks. The request is never forwarded.
+	ErrPromptBlocked   = errors.New("upstream: prompt is blocked by the gateway's configuration")
+	ErrResourceBlocked = errors.New("upstream: resource is blocked by the gateway's configuration")
 	// ErrActionBlocked is wrapped by BlockedError.
 	ErrActionBlocked = errors.New("upstream: call refused by an access rule")
 	// ErrNeedsAuth is returned for an oauth server that is not connected.

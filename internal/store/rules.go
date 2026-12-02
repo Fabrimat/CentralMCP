@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -19,12 +21,24 @@ import (
 // RuleTarget is what an access rule blocks.
 type RuleTarget string
 
-// RuleTool blocks the tools whose upstream name matches the rule's pattern,
-// or only some of their calls when the rule has conditions.
-const RuleTool RuleTarget = "tool"
+const (
+	// RuleTool blocks the tools whose upstream name matches the rule's
+	// pattern, or only some of their calls when the rule has conditions.
+	RuleTool RuleTarget = "tool"
+	// RuleResource blocks the resources whose URI, and the resource
+	// templates whose URI template, matches the pattern: they are not
+	// listed and reads of a matching URI are refused.
+	RuleResource RuleTarget = "resource"
+	// RulePrompt blocks the prompts whose upstream name matches the
+	// pattern.
+	RulePrompt RuleTarget = "prompt"
+)
 
 // Valid reports whether t is a known target.
-func (t RuleTarget) Valid() bool { return t == RuleTool }
+func (t RuleTarget) Valid() bool { return t == RuleTool || t == RuleResource || t == RulePrompt }
+
+// MaxResourcePatternLen is the longest resource URI pattern.
+const MaxResourcePatternLen = 512
 
 // Limits of access rules.
 const (
@@ -61,13 +75,20 @@ type Condition struct {
 // name matches Pattern and every condition holds; a rule without conditions
 // blocks the target outright and hides it from listings.
 type Rule struct {
-	ID         int64
-	ServerID   int64
-	Target     RuleTarget
-	Pattern    string
-	Conditions []Condition
-	Note       string
-	CreatedAt  time.Time
+	ID       int64
+	ServerID int64
+	// NamespaceID limits the rule to calls through one namespace; 0 applies
+	// it in every namespace. Admin calls that name no namespace (the admin
+	// test) get every rule of the server.
+	NamespaceID int64
+	Target      RuleTarget
+	Pattern     string
+	Conditions  []Condition
+	Note        string
+	CreatedAt   time.Time
+	// Locked: the rule can be unlocked, and so changed or removed, only by
+	// a person in the admin UI. DeleteRule refuses a locked rule.
+	Locked bool
 
 	// corrupt is set on a stored rule that could not be decoded or does
 	// not validate. Such a rule makes its server's policy fail closed.
@@ -82,8 +103,15 @@ func (r *Rule) Validate() error {
 	if !r.Target.Valid() {
 		return invalid("rule target %q is not supported", r.Target)
 	}
-	if err := ValidateToolPatterns("rule", []string{r.Pattern}); err != nil {
+	if r.Target == RuleResource {
+		if err := validateResourcePattern(r.Pattern); err != nil {
+			return err
+		}
+	} else if err := ValidateToolPatterns("rule", []string{r.Pattern}); err != nil {
 		return err
+	}
+	if r.Target != RuleTool && len(r.Conditions) > 0 {
+		return invalid("argument conditions are supported for tool rules only")
 	}
 	if len(r.Conditions) > MaxRuleConditions {
 		return invalid("a rule has at most %d conditions", MaxRuleConditions)
@@ -97,6 +125,22 @@ func (r *Rule) Validate() error {
 		return invalid("rule note must be at most %d bytes without control characters", MaxRuleNoteLen)
 	}
 	return nil
+}
+
+// validateResourcePattern is ValidateToolPatterns for one URI pattern,
+// which may be longer.
+func validateResourcePattern(p string) error {
+	switch {
+	case p == "":
+		return invalid("resource pattern is empty")
+	case len(p) > MaxResourcePatternLen:
+		return invalid("resource pattern is %d bytes, at most %d are allowed", len(p), MaxResourcePatternLen)
+	case strings.IndexFunc(p, unicode.IsSpace) >= 0 || strings.IndexFunc(p, unicode.IsControl) >= 0:
+		return invalid("resource pattern %q contains whitespace or control characters", p)
+	case strings.ContainsAny(p, `[]\`):
+		return invalid("resource pattern %q: character classes and escapes are not supported, use * and ?", p)
+	}
+	return validateResourceSpelling(p)
 }
 
 func (c Condition) validate() error {
@@ -443,8 +487,22 @@ type Access struct {
 	kindExcept  []string
 }
 
+// NewAccessFor is NewAccess with only the rules that apply in one
+// namespace: those of every namespace and those of nsID. nsID 0 keeps only
+// the rules of every namespace.
+func NewAccessFor(sv *Server, nsID int64) *Access {
+	c := *sv
+	c.Rules = nil
+	for _, r := range sv.Rules {
+		if r.NamespaceID == 0 || r.NamespaceID == nsID {
+			c.Rules = append(c.Rules, r)
+		}
+	}
+	return NewAccess(&c)
+}
+
 // NewAccess builds the access policy of a server from a copy of its
-// filter and rules. A filter or a rule that does not validate makes the
+// filter and every one of its rules, whatever their namespace. A filter or a rule that does not validate makes the
 // policy refuse everything: it fails closed rather than guess.
 func NewAccess(sv *Server) *Access {
 	a := &Access{
@@ -482,6 +540,147 @@ func (a *Access) ToolExposed(name string) bool {
 		}
 	}
 	return true
+}
+
+// matchWhole reports whether a rule without conditions of the target
+// matches the name.
+func (a *Access) matchWhole(target RuleTarget, name string) bool {
+	for i := range a.rules {
+		r := &a.rules[i]
+		if r.Target == target && r.Whole() && MatchTool(r.Pattern, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// PromptExposed reports whether a prompt is listed and may be got.
+func (a *Access) PromptExposed(name string) bool {
+	return a.Valid() && !a.matchWhole(RulePrompt, name)
+}
+
+// ResourceExposed reports whether a resource URI, or a resource template's
+// URI template, is listed and may be read. A URI is matched as it was sent
+// and in a canonical form (see CanonicalURI), so another spelling of a
+// blocked URI is blocked too; a URI that has no canonical form is refused
+// while the server has resource rules.
+func (a *Access) ResourceExposed(uri string) bool {
+	if !a.Valid() || a.matchWhole(RuleResource, uri) {
+		return false
+	}
+	has := false
+	for i := range a.rules {
+		if a.rules[i].Target == RuleResource {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return true
+	}
+	canon, ok := CanonicalURI(uri)
+	return ok && !a.matchWhole(RuleResource, canon)
+}
+
+// CanonicalURI is one spelling of a resource URI: scheme and host in lower
+// case, a file URI always as file:///path (an empty or localhost host, one
+// slash or none), the path percent-decoded and cleaned of "." and ".."
+// segments, the query and fragment as they are. ok is false for a URI that
+// does not parse, has no scheme or a user part, is a file URI with a host
+// other than localhost, whose path encodes a '/', a '\' or a control character,
+// or that is opaque (no "//" or "/" after the scheme) and holds a '%':
+// such spellings exist to slip past patterns.
+func CanonicalURI(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.User != nil {
+		// No scheme: a relative reference has no single spelling. A user
+		// part would put another authority before the host.
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if u.Opaque != "" && scheme != "file" {
+		if strings.Contains(u.Opaque, "%") || strings.IndexFunc(u.Opaque, unicode.IsControl) >= 0 {
+			return "", false
+		}
+		return scheme + ":" + u.Opaque + suffix(u), true
+	}
+	esc := u.EscapedPath()
+	if u.Opaque != "" { // file:x
+		esc = "/" + u.Opaque
+	}
+	if lower := strings.ToLower(esc); strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return "", false
+	}
+	p, err := url.PathUnescape(esc)
+	if err != nil || strings.IndexFunc(p, unicode.IsControl) >= 0 || strings.Contains(p, `\`) {
+		return "", false
+	}
+	if p != "" {
+		trailing := strings.HasSuffix(p, "/") && p != "/"
+		p = path.Clean("/" + p)
+		if trailing && p != "/" {
+			p += "/"
+		}
+	}
+	host := strings.ToLower(u.Host)
+	if scheme == "file" {
+		// A file URI names a local file: any other host is refused.
+		if host != "" && host != "localhost" {
+			return "", false
+		}
+		host = ""
+	}
+	var b strings.Builder
+	if scheme != "" {
+		b.WriteString(scheme + ":")
+	}
+	if host != "" || scheme == "file" || strings.HasPrefix(raw[len(u.Scheme):], "://") {
+		b.WriteString("//" + host)
+	}
+	b.WriteString(p)
+	b.WriteString(suffix(u))
+	return b.String(), true
+}
+
+func suffix(u *url.URL) string {
+	s := ""
+	if u.RawQuery != "" || u.ForceQuery {
+		s += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		s += "#" + u.Fragment
+	}
+	return s
+}
+
+// validateResourceSpelling refuses a resource pattern that is not written
+// the way CanonicalURI spells URIs, which it is matched against: with a '%',
+// a "." or ".." segment, an upper-case scheme or host, or a file URI not of
+// the form file:///path.
+func validateResourceSpelling(p string) error {
+	bad := func() error {
+		return invalid("resource pattern %q: write it as the gateway spells URIs: lower-case scheme and host, no %%-escapes, no . or .. segments, file:///path for files", p)
+	}
+	if strings.Contains(p, "%") || strings.Contains(p, "/./") || strings.Contains(p, "/../") ||
+		strings.HasSuffix(p, "/.") || strings.HasSuffix(p, "/..") {
+		return bad()
+	}
+	scheme, rest, ok := strings.Cut(p, ":")
+	if !ok {
+		return nil
+	}
+	if scheme != strings.ToLower(scheme) {
+		return bad()
+	}
+	if strings.EqualFold(scheme, "file") && !strings.HasPrefix(rest, "///") && !strings.HasPrefix(rest, "*") {
+		return bad()
+	}
+	if host, ok := strings.CutPrefix(rest, "//"); ok {
+		if h, _, _ := strings.Cut(host, "/"); h != strings.ToLower(h) {
+			return bad()
+		}
+	}
+	return nil
 }
 
 // KindActive reports whether the server hides tools by kind, so a caller
@@ -571,11 +770,14 @@ func (a *Access) ToolRules(name string) []Rule {
 	return out
 }
 
-// Describe is the rule for a person or an agent reading an error: its ID,
+// Describe is the rule for a person or a client reading an error: its ID,
 // what it covers and its conditions. It carries no upstream text.
 func (r *Rule) Describe() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "rule %d (%s %s", r.ID, r.Target, r.Pattern)
+	if r.NamespaceID != 0 {
+		fmt.Fprintf(&b, " in namespace %d", r.NamespaceID)
+	}
 	for i, c := range r.Conditions {
 		if i == 0 {
 			b.WriteString(" when ")
@@ -588,15 +790,17 @@ func (r *Rule) Describe() string {
 	return b.String()
 }
 
-const ruleColumns = "id, server_id, target, pattern, conditions, note, created_at"
+const ruleColumns = "id, server_id, target, pattern, conditions, note, created_at, namespace_id, locked"
 
 func scanRule(row rowScanner) (*Rule, error) {
 	var r Rule
 	var conds string
 	var created int64
-	if err := row.Scan(&r.ID, &r.ServerID, &r.Target, &r.Pattern, &conds, &r.Note, &created); err != nil {
+	var nsID sql.NullInt64
+	if err := row.Scan(&r.ID, &r.ServerID, &r.Target, &r.Pattern, &conds, &r.Note, &created, &nsID, &r.Locked); err != nil {
 		return nil, mapErr(err)
 	}
+	r.NamespaceID = nsID.Int64
 	r.CreatedAt = fromUnix(created)
 	if conds != "" {
 		if err := json.Unmarshal([]byte(conds), &r.Conditions); err != nil || len(r.Conditions) == 0 {
@@ -640,8 +844,8 @@ func (s *Store) CreateRule(ctx context.Context, r *Rule) error {
 	}
 	ts := now()
 	res, err := tx.ExecContext(ctx,
-		"INSERT INTO access_rules (server_id, target, pattern, conditions, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-		r.ServerID, r.Target, r.Pattern, conds, r.Note, ts)
+		"INSERT INTO access_rules (server_id, target, pattern, conditions, note, created_at, namespace_id, locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		r.ServerID, r.Target, r.Pattern, conds, r.Note, ts, sql.NullInt64{Int64: r.NamespaceID, Valid: r.NamespaceID != 0}, r.Locked)
 	if err != nil {
 		if strings.Contains(err.Error(), "FOREIGN KEY") {
 			return ErrNotFound
@@ -660,9 +864,28 @@ func (s *Store) GetRule(ctx context.Context, id int64) (*Rule, error) {
 	return scanRule(s.db.QueryRowContext(ctx, "SELECT "+ruleColumns+" FROM access_rules WHERE id = ?", id))
 }
 
-// DeleteRule removes one rule.
+// ErrLocked is returned for a change to a locked rule or setting. Unlock it
+// first, which only the admin UI does.
+var ErrLocked = errors.New("store: locked")
+
+// DeleteRule removes one rule. A locked rule is refused with ErrLocked.
 func (s *Store) DeleteRule(ctx context.Context, id int64) error {
-	return affected(s.db.ExecContext(ctx, "DELETE FROM access_rules WHERE id = ?", id))
+	res, err := s.db.ExecContext(ctx, "DELETE FROM access_rules WHERE id = ? AND locked = 0", id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, gerr := s.GetRule(ctx, id); gerr == nil {
+			return ErrLocked
+		}
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetRuleLocked locks or unlocks one rule.
+func (s *Store) SetRuleLocked(ctx context.Context, id int64, locked bool) error {
+	return affected(s.db.ExecContext(ctx, "UPDATE access_rules SET locked = ? WHERE id = ?", locked, id))
 }
 
 // ListRules returns the rules of a server in the order they were made.

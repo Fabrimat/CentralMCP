@@ -362,6 +362,9 @@ func (ns *namespace) reconcile() {
 		}
 		cat, _ := ns.g.pool.CachedCatalog(m.id)
 		for _, pr := range cat.Prompts {
+			if !m.access.PromptExposed(pr.Name) {
+				continue
+			}
 			exposed := *pr
 			exposed.Name = m.name + ToolSeparator + pr.Name
 			h := ns.promptHandler(m.id, pr.Name)
@@ -369,12 +372,18 @@ func (ns *namespace) reconcile() {
 				add: func() error { return safely(func() { ns.server.AddPrompt(&exposed, h) }) }}, &exposed)
 		}
 		for _, r := range cat.Resources {
+			if !m.access.ResourceExposed(r.URI) {
+				continue
+			}
 			exposed := *r
 			h := ns.resourceHandler(m.id)
 			put(want{kind: "resource", name: exposed.URI, serverID: m.id,
 				add: func() error { return safely(func() { ns.server.AddResource(&exposed, h) }) }}, &exposed)
 		}
 		for _, tpl := range cat.Templates {
+			if !m.access.ResourceExposed(tpl.URITemplate) {
+				continue
+			}
 			// Two members' templates whose literal prefixes (the text
 			// before the first expression) overlap could both match one
 			// URI: the first member keeps it.
@@ -471,7 +480,7 @@ func safely(f func()) (err error) {
 // promptHandler forwards prompts/get to the upstream prompt.
 func (ns *namespace) promptHandler(serverID int64, name string) mcp.PromptHandler {
 	return func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		res, err := ns.g.pool.GetPrompt(ctx, serverID, &mcp.GetPromptParams{Name: name, Arguments: req.Params.Arguments})
+		res, err := ns.g.pool.GetPrompt(upstream.WithNamespace(ctx, ns.id), serverID, &mcp.GetPromptParams{Name: name, Arguments: req.Params.Arguments})
 		return res, upstreamError(ctx, err)
 	}
 }
@@ -480,7 +489,7 @@ func (ns *namespace) promptHandler(serverID int64, name string) mcp.PromptHandle
 // to the server that listed it.
 func (ns *namespace) resourceHandler(serverID int64) mcp.ResourceHandler {
 	return func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		res, err := ns.g.pool.ReadResource(ctx, serverID, &mcp.ReadResourceParams{URI: req.Params.URI})
+		res, err := ns.g.pool.ReadResource(upstream.WithNamespace(ctx, ns.id), serverID, &mcp.ReadResourceParams{URI: req.Params.URI})
 		return res, upstreamError(ctx, err)
 	}
 }
@@ -494,6 +503,12 @@ func upstreamError(ctx context.Context, err error) error {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	switch {
+	case errors.Is(err, upstream.ErrPromptBlocked):
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "this prompt is blocked by the gateway's configuration"}
+	case errors.Is(err, upstream.ErrResourceBlocked):
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "this resource is blocked by the gateway's configuration"}
 	}
 	var rpcErr *jsonrpc.Error
 	if !unreachable(err) && errors.As(err, &rpcErr) {
@@ -610,6 +625,8 @@ func (ns *namespace) member(serverID int64) (member, bool) {
 // to answer with; the call is not retried. A result that arrived always wins
 // over a timeout that fired at the same moment.
 func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest, serverID int64, params *mcp.CallToolParams) (res, timedOut *mcp.CallToolResult, err error) {
+	// The pool applies this namespace's access rules.
+	ctx = upstream.WithNamespace(ctx, ns.id)
 	m, _ := ns.member(serverID)
 	timeout := m.toolTimeout
 	var clientToken any
