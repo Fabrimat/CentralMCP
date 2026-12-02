@@ -1,0 +1,21 @@
+{{define "content"}}
+<div class="heading">
+  <h1>Servers</h1>
+  <a class="button" href="/admin/servers/new">Add server</a>
+</div>
+{{if .Data}}
+<table class="list">
+  <thead>
+    <tr><th>Name</th><th>Health</th><th>Tools</th><th>Auth</th><th>Transport</th><th>Last error</th></tr>
+  </thead>
+  {{template "rows" .}}
+</table>
+<p class="hint">Health refreshes every 10 seconds. Enabled servers connect as soon as they are added or changed, so an outage shows here even when no client uses the server. With lazy connecting (<code>CENTRALMCP_LAZY_CONNECT</code>) a server stays idle until a client lists its tools or you press Check on its page.</p>
+{{else}}
+<p class="empty">No servers yet. Add the first remote MCP server to get started.</p>
+{{end}}
+<section class="card">
+  <h2>Recent events</h2>
+  {{template "events" .}}
+</section>
+{{end}}

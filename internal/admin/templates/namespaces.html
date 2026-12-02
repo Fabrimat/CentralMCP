@@ -1,0 +1,23 @@
+{{define "content"}}
+<div class="heading">
+  <h1>Namespaces</h1>
+  <a class="button" href="/admin/namespaces/new">Add namespace</a>
+</div>
+{{if .Data}}
+<table class="list">
+  <thead><tr><th>Name</th><th>Alias URL</th><th>Servers</th><th>Keys</th></tr></thead>
+  <tbody>
+  {{range .Data}}
+    <tr>
+      <td><a href="/admin/namespaces/{{.ID}}">{{.Name}}</a></td>
+      <td><code>{{.Alias}}</code></td>
+      <td>{{.Servers}}</td>
+      <td>{{.Keys}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p class="empty">No namespaces yet. A namespace is one MCP endpoint that groups some of your servers.</p>
+{{end}}
+{{end}}

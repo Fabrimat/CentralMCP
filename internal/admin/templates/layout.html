@@ -1,0 +1,34 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"^(400|409|429)$","swap":true},{"code":"[45]..","swap":false,"error":true}]}'>
+<title>{{.Title}} - CentralMCP</title>
+<link rel="stylesheet" href="/admin/static/style.css">
+<script src="/admin/static/htmx.min.js" defer></script>
+</head>
+<body hx-boost="true"{{if .CSRF}} hx-headers='{"X-CSRF-Token":"{{.CSRF}}"}'{{end}}>
+<header class="top">
+  <a class="brand" href="/admin/servers">CentralMCP</a>
+  {{if .CSRF}}
+  <nav>
+    <a href="/admin/servers"{{if eq .Nav "servers"}} aria-current="page"{{end}}>Servers</a>
+    <a href="/admin/namespaces"{{if eq .Nav "namespaces"}} aria-current="page"{{end}}>Namespaces</a>
+    <a href="/admin/usage"{{if eq .Nav "usage"}} aria-current="page"{{end}}>Usage</a>
+    <a href="/admin/settings"{{if eq .Nav "settings"}} aria-current="page"{{end}}>Settings</a>
+  </nav>
+  <form method="post" action="/admin/logout" class="logout">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button type="submit" class="link">Sign out</button>
+  </form>
+  {{end}}
+</header>
+<main>
+  {{if .Error}}<p class="flash error" role="alert">{{.Error}}</p>{{end}}
+  {{if .Notice}}<p class="flash notice" role="status">{{.Notice}}</p>{{end}}
+  {{block "content" .}}{{end}}
+</main>
+<footer>CentralMCP {{.Version}}</footer>
+</body>
+</html>{{end}}

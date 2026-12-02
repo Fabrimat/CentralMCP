@@ -1,0 +1,113 @@
+{{define "content"}}
+{{$v := .Data}}
+<div class="heading">
+  <h1>{{$v.NS.Name}}</h1>
+  <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/delete" hx-confirm="Delete {{$v.NS.Name}}? Its endpoint and all its API keys stop working.">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <button type="submit" class="danger">Delete</button>
+  </form>
+</div>
+<p>Endpoint: <code>{{$v.Endpoint}}</code></p>
+<p class="hint">The API key selects the namespace. Alias: <code>{{$v.Alias}}</code>, which also needs a key of this namespace.</p>
+
+{{if $v.NewKey}}
+<section class="card newkey">
+  <h2>New API key</h2>
+  <p>Copy it now: it is not stored and will not be shown again.</p>
+  <input class="key" value="{{$v.NewKey}}" readonly aria-label="New API key">
+  <p class="hint">Clients send it as <code>Authorization: Bearer &lt;key&gt;</code> to the endpoint above.</p>
+</section>
+{{end}}
+
+<form method="post" action="/admin/namespaces/{{$v.NS.ID}}" class="card form">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <label for="name">Name</label>
+  <input id="name" name="name" value="{{$v.NS.Name}}" required>
+  <label for="slug">Slug</label>
+  <input id="slug" name="slug" value="{{$v.NS.Slug}}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*">
+  <label for="description">Description (MCP instructions)</label>
+  <textarea id="description" name="description" rows="6" maxlength="4096">{{$v.NS.Description}}</textarea>
+  <p class="hint">Sent to clients as the server instructions, to tell the model what this namespace is for. At most 4096 characters. Some clients show only the first 512, so make that part self-contained. Sessions that are already open keep the text they got; new sessions get the current one.</p>
+  <label class="check"><input type="checkbox" name="keep_unavailable_tools" value="on"{{if $v.NS.KeepUnavailableTools}} checked{{end}}>
+    Keep listing tools of unavailable servers</label>
+  <p class="hint">Clients keep seeing a server's last known tools while it is down; calling one returns an error that says why.</p>
+  <label class="check"><input type="checkbox" name="lazy_tools" value="on"{{if $v.NS.LazyTools}} checked{{end}}>
+    Lazy tools: expose search_tools and call_tool instead of every tool</label>
+  <p class="hint">Keeps the tool list small for clients with many tools: the model searches for a tool, then calls it by name. Prompts and resources are not affected.</p>
+  <fieldset>
+    <legend>Servers</legend>
+    {{range $v.Servers}}
+    <label class="check"><input type="checkbox" name="server" value="{{.ID}}"{{if .Checked}} checked{{end}}>
+      {{.Name}} <span class="badge state-{{.State}}">{{stateText .State}}</span></label>
+    {{else}}
+    <p class="hint">No servers yet. <a href="/admin/servers/new">Add one</a> first.</p>
+    {{end}}
+  </fieldset>
+  <div class="buttons"><button type="submit">Save</button></div>
+</form>
+
+<section class="card">
+  <h2>API keys</h2>
+  {{if $v.Keys}}
+  <table class="list">
+    <thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+    <tbody>
+    {{range $v.Keys}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td><code>{{.Prefix}}...</code></td>
+        <td>{{ago .CreatedAt}}</td>
+        <td>{{ago .LastUsedAt}}</td>
+        <td>
+          <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/keys/{{.ID}}/delete" hx-confirm="Revoke {{.Name}}? Clients using it are refused from their next request.">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <button type="submit" class="danger small">Revoke</button>
+          </form>
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No keys yet. Clients need a key to use this namespace.</p>
+  {{end}}
+  <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/keys" class="inline">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="key_name">New key name</label>
+    <input id="key_name" name="key_name" required placeholder="laptop">
+    <button type="submit">Create key</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Tailnet access</h2>
+  <p class="hint">Without a key, a caller on the tailnet listener is served this namespace when its Tailscale login name or one of its tags is listed here. If an identity is listed on more than one namespace, or on none, the caller needs a key. A key sent with the request always wins. Never used on the plain or Funnel listeners.</p>
+  {{if $v.Identities}}
+  <table class="list">
+    <thead><tr><th>Identity</th><th></th></tr></thead>
+    <tbody>
+    {{range $v.Identities}}
+      <tr>
+        <td><code>{{.}}</code></td>
+        <td>
+          <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/identities/delete" hx-confirm="Remove {{.}}? Callers identified by it are refused from their next request.">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="identity" value="{{.}}">
+            <button type="submit" class="danger small">Remove</button>
+          </form>
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No identities yet.</p>
+  {{end}}
+  <form method="post" action="/admin/namespaces/{{$v.NS.ID}}/identities" class="inline">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="identity">Login name or tag</label>
+    <input id="identity" name="identity" required placeholder="user@example.com or tag:example">
+    <button type="submit">Add</button>
+  </form>
+</section>
+{{end}}

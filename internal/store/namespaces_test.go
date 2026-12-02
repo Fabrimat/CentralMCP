@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -174,4 +175,99 @@ func TestNamespaceServers(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("%d mappings left after namespace delete", n)
 	}
+}
+
+func TestNamespaceKeepUnavailableTools(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	on := &Namespace{Slug: "on", Name: "On", KeepUnavailableTools: true}
+	off := &Namespace{Slug: "off", Name: "Off"}
+	for _, ns := range []*Namespace{on, off} {
+		if err := s.CreateNamespace(ctx, ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []*Namespace{on, off} {
+		got, err := s.GetNamespace(ctx, want.ID)
+		if err != nil || got.KeepUnavailableTools != want.KeepUnavailableTools {
+			t.Fatalf("GetNamespace(%s) = %+v, %v", want.Slug, got, err)
+		}
+	}
+	off.KeepUnavailableTools = true
+	if err := s.UpdateNamespace(ctx, off); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := s.ListNamespaces(ctx)
+	for _, ns := range list {
+		if !ns.KeepUnavailableTools {
+			t.Fatalf("%s: keep = false after update", ns.Slug)
+		}
+	}
+	got, _ := s.GetNamespaceBySlug(ctx, "off")
+	if !got.KeepUnavailableTools {
+		t.Fatal("GetNamespaceBySlug lost the flag")
+	}
+}
+
+func TestNamespaceLazyTools(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	lazy := &Namespace{Slug: "lazy", Name: "Lazy", LazyTools: true}
+	plain := &Namespace{Slug: "plain", Name: "Plain"}
+	for _, ns := range []*Namespace{lazy, plain} {
+		if err := s.CreateNamespace(ctx, ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []*Namespace{lazy, plain} {
+		got, err := s.GetNamespace(ctx, want.ID)
+		if err != nil || got.LazyTools != want.LazyTools {
+			t.Fatalf("GetNamespace(%s) = %+v, %v", want.Slug, got, err)
+		}
+	}
+	plain.LazyTools = true
+	lazy.LazyTools = false
+	for _, ns := range []*Namespace{lazy, plain} {
+		if err := s.UpdateNamespace(ctx, ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := s.GetNamespaceBySlug(ctx, "plain")
+	if !got.LazyTools {
+		t.Fatal("update lost the flag")
+	}
+	list, _ := s.ListNamespaces(ctx)
+	for _, ns := range list {
+		if ns.LazyTools != (ns.Slug == "plain") {
+			t.Fatalf("%s: lazy = %v", ns.Slug, ns.LazyTools)
+		}
+	}
+}
+
+func TestNamespaceDescription(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	ns := &Namespace{Slug: "d", Name: "D", Description: "Use me for notes."}
+	if err := s.CreateNamespace(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetNamespaceBySlug(ctx, "d")
+	if got.Description != "Use me for notes." {
+		t.Fatalf("got %q", got.Description)
+	}
+	got.Description = "Changed."
+	if err := s.UpdateNamespace(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.GetNamespace(ctx, got.ID); got.Description != "Changed." {
+		t.Fatalf("after update %q", got.Description)
+	}
+	// The limit counts characters, not bytes.
+	got.Description = strings.Repeat("é", MaxDescriptionChars)
+	if err := s.UpdateNamespace(ctx, got); err != nil {
+		t.Fatalf("exactly the limit: %v", err)
+	}
+	got.Description += "é"
+	isErr(t, s.UpdateNamespace(ctx, got), ErrInvalid)
+	isErr(t, s.CreateNamespace(ctx, &Namespace{Slug: "e", Name: "E", Description: strings.Repeat("x", MaxDescriptionChars+1)}), ErrInvalid)
 }

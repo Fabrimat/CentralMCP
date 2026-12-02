@@ -1,0 +1,24 @@
+{{define "content"}}
+<h1>New namespace</h1>
+<form method="post" action="/admin/namespaces" class="card form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label for="name">Name</label>
+  <input id="name" name="name" value="{{.Data.Name}}" required>
+  <label for="slug">Slug</label>
+  <input id="slug" name="slug" value="{{.Data.Slug}}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*">
+  <p class="hint">Clients use <code>/mcp</code> and their API key selects the namespace; the slug also gives the alias <code>/n/slug/mcp</code>. Lowercase letters, digits and single <code>-</code>.</p>
+  <label for="description">Description (MCP instructions)</label>
+  <textarea id="description" name="description" rows="6" maxlength="4096">{{.Data.Description}}</textarea>
+  <p class="hint">Sent to clients as the server instructions, to tell the model what this namespace is for. At most 4096 characters. Some clients show only the first 512, so make that part self-contained. Sessions that are already open keep the text they got; new sessions get the current one.</p>
+  <label class="check"><input type="checkbox" name="keep_unavailable_tools" value="on"{{if .Data.KeepUnavailableTools}} checked{{end}}>
+    Keep listing tools of unavailable servers</label>
+  <p class="hint">Clients keep seeing a server's last known tools while it is down; calling one returns an error that says why.</p>
+  <label class="check"><input type="checkbox" name="lazy_tools" value="on"{{if .Data.LazyTools}} checked{{end}}>
+    Lazy tools: expose search_tools and call_tool instead of every tool</label>
+  <p class="hint">Keeps the tool list small for clients with many tools: the model searches for a tool, then calls it by name. Prompts and resources are not affected.</p>
+  <div class="buttons">
+    <button type="submit">Add namespace</button>
+    <a href="/admin/namespaces" class="link">Cancel</a>
+  </div>
+</form>
+{{end}}

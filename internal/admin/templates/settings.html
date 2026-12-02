@@ -1,0 +1,59 @@
+{{define "content"}}
+{{$v := .Data}}
+<div class="heading"><h1>Settings</h1></div>
+
+<section class="card" id="permissions">
+  <h2>Who may change permissions</h2>
+  <p>{{if $v.HumanOnly}}<span class="badge state-down">human-only</span> Permissions can be changed only here, by a person signed in to this admin UI.{{else}}<span class="badge state-ok">open</span> The admin MCP endpoint and config apply can change permissions, except locked rules.{{end}}</p>
+  <p class="hint">Human-only refuses every permission change made through the admin MCP endpoint, <code>centralmcp apply</code> or <code>centralmcp import</code>: tool filters, access rules, kind switches, adding, deleting or re-pointing servers, namespace members, API keys and tailnet identities. Refusals are logged. Single rules can be locked on each server page instead. This protects against a client that holds an admin key; it does not protect against anyone who can read the admin password or the database on the host.</p>
+  <form method="post" action="/admin/settings/human-only">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="on" value="{{if $v.HumanOnly}}0{{else}}1{{end}}">
+    <button type="submit" class="{{if $v.HumanOnly}}secondary{{else}}danger{{end}}">{{if $v.HumanOnly}}Allow automation again{{else}}Make permissions human-only{{end}}</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Admin API keys</h2>
+  <p>Keys for the admin MCP endpoint <code>{{$v.Endpoint}}</code>, which lets an MCP client manage servers, namespaces and namespace keys. They open nothing else, and namespace keys do not open it.
+  {{if $v.MCPEnabled}}The endpoint is on.{{else}}The endpoint is off: set <code>CENTRALMCP_ADMIN_MCP=true</code> and restart to turn it on.{{end}}</p>
+
+  {{if $v.NewKey}}
+  <div class="newkey">
+    <p>Copy it now: it is not stored and will not be shown again.</p>
+    <input class="key" value="{{$v.NewKey}}" readonly aria-label="New admin API key">
+    <p class="hint">Clients send it as <code>Authorization: Bearer &lt;key&gt;</code> to the endpoint above.</p>
+  </div>
+  {{end}}
+
+  {{if $v.Keys}}
+  <table class="list">
+    <thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+    <tbody>
+    {{range $v.Keys}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td><code>{{.Prefix}}...</code></td>
+        <td>{{ago .CreatedAt}}</td>
+        <td>{{ago .LastUsedAt}}</td>
+        <td>
+          <form method="post" action="/admin/settings/keys/{{.ID}}/delete" hx-confirm="Revoke {{.Name}}? Clients using it are refused from their next request.">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <button type="submit" class="danger small">Revoke</button>
+          </form>
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No admin keys yet.</p>
+  {{end}}
+  <form method="post" action="/admin/settings/keys" class="inline">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="key_name">New key name</label>
+    <input id="key_name" name="key_name" required placeholder="automation">
+    <button type="submit">Create key</button>
+  </form>
+</section>
+{{end}}
