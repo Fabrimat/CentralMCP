@@ -21,11 +21,12 @@ type ruleInfo struct {
 	Conditions []conditionInfo `json:"conditions,omitempty" jsonschema:"all must hold for a call to be refused; none: the tool is blocked and hidden"`
 	Note       string          `json:"note,omitempty"`
 	Namespace  string          `json:"namespace,omitempty" jsonschema:"the namespace (key profile) the rule applies in; empty: every namespace"`
+	Locked     bool            `json:"locked,omitempty" jsonschema:"only a person in the admin UI can unlock, change or remove it; this endpoint is refused"`
 	Corrupt    bool            `json:"corrupt,omitempty" jsonschema:"the stored rule is unreadable: every tool of the server is hidden until it is removed"`
 }
 
 func (h *Handler) toRuleInfo(ctx context.Context, r store.Rule) ruleInfo {
-	out := ruleInfo{ID: r.ID, Target: string(r.Target), Pattern: r.Pattern, Note: r.Note, Corrupt: r.Corrupt()}
+	out := ruleInfo{ID: r.ID, Target: string(r.Target), Pattern: r.Pattern, Note: r.Note, Corrupt: r.Corrupt(), Locked: r.Locked}
 	if r.NamespaceID != 0 {
 		out.Namespace = fmt.Sprintf("#%d", r.NamespaceID)
 		if ns, err := h.svc.Store.GetNamespace(ctx, r.NamespaceID); err == nil {
@@ -44,6 +45,8 @@ type serverNameIn struct {
 
 type rulesOut struct {
 	Rules []ruleInfo `json:"rules"`
+	// HumanOnly: every permission change through this endpoint is refused.
+	HumanOnly bool `json:"permissions_human_only" jsonschema:"true: permissions can be changed only by a person in the admin UI, and every change here is refused"`
 }
 
 type addRuleIn struct {
@@ -68,7 +71,7 @@ type setToolBlockedIn struct {
 
 func (h *Handler) registerRuleTools() {
 	tool(h, "list_rules",
-		"List a server's access rules: tools, prompts and resources blocked outright, and tool calls refused when their arguments match (for example one operation of a tool that runs many).",
+		"List a server's access rules (locked ones can be changed only by a person in the admin UI): tools, prompts and resources blocked outright, and tool calls refused when their arguments match (for example one operation of a tool that runs many).",
 		true, func(ctx context.Context, in serverNameIn) (rulesOut, string, error) {
 			sv, err := h.svc.ServerByName(ctx, in.Server)
 			if err != nil {
@@ -78,7 +81,7 @@ func (h *Handler) registerRuleTools() {
 			if err != nil {
 				return rulesOut{}, "", err
 			}
-			out := rulesOut{Rules: []ruleInfo{}}
+			out := rulesOut{Rules: []ruleInfo{}, HumanOnly: h.svc.HumanOnly(ctx)}
 			for _, r := range rules {
 				out.Rules = append(out.Rules, h.toRuleInfo(ctx, r))
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"strings"
 	"testing"
 
@@ -387,5 +388,44 @@ func TestApplyEmptiesWhatTheFileLeavesEmpty(t *testing.T) {
 	again, _ := exportJSON(t, b)
 	if again != text {
 		t.Fatalf("after applying onto a fuller store:\n%s\n---\n%s", text, again)
+	}
+}
+
+// Apply never changes what is locked: it skips it, says so, writes the
+// rest and returns ErrSkipped.
+func TestApplySkipsLockedChanges(t *testing.T) {
+	st := newStore(t)
+	seed(t, st)
+	ctx := context.Background()
+	gh, _ := st.GetServerByName(ctx, "gh")
+	if err := st.CreateRule(ctx, &store.Rule{ServerID: gh.ID, Target: store.RuleTool, Pattern: "get_me", Locked: true}); err != nil {
+		t.Fatal(err)
+	}
+	f := parse(t, `{"version": 1, "servers": [
+		{"name": "gh", "url": "https://gh.example.test/other", "tool_timeout": 5},
+		{"name": "local", "tool_timeout": 7}
+	], "namespaces": []}`)
+	rep, err := Apply(ctx, st, f, ApplyOptions{Prune: true, Getenv: func(string) string { return "" }})
+	if !errors.Is(err, ErrSkipped) {
+		t.Fatalf("err = %v", err)
+	}
+	text := strings.Join(rep.Lines, "\n")
+	if !strings.Contains(text, "SKIPPED (locked): updating server gh") {
+		t.Fatalf("report:\n%s", text)
+	}
+	if got, _ := st.GetServerByName(ctx, "gh"); got.URL != gh.URL || got.ToolTimeout == 5 {
+		t.Fatalf("the locked server was changed: %+v", got)
+	}
+	if got, _ := st.GetServerByName(ctx, "local"); got.ToolTimeout != 7 {
+		t.Fatal("the unlocked change was not written")
+	}
+	// Pruning a server with locked rules is skipped too.
+	f = parse(t, `{"version": 1, "servers": [{"name": "local"}], "namespaces": []}`)
+	rep, err = Apply(ctx, st, f, ApplyOptions{Prune: true})
+	if !errors.Is(err, ErrSkipped) || !strings.Contains(strings.Join(rep.Lines, "\n"), "SKIPPED (locked): deleting server gh") {
+		t.Fatalf("prune: %v\n%s", err, strings.Join(rep.Lines, "\n"))
+	}
+	if _, err := st.GetServerByName(ctx, "gh"); err != nil {
+		t.Fatal("the locked server was pruned")
 	}
 }

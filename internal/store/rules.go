@@ -86,6 +86,9 @@ type Rule struct {
 	Conditions  []Condition
 	Note        string
 	CreatedAt   time.Time
+	// Locked: the rule can be unlocked, and so changed or removed, only by
+	// a person in the admin UI. DeleteRule refuses a locked rule.
+	Locked bool
 
 	// corrupt is set on a stored rule that could not be decoded or does
 	// not validate. Such a rule makes its server's policy fail closed.
@@ -767,7 +770,7 @@ func (a *Access) ToolRules(name string) []Rule {
 	return out
 }
 
-// Describe is the rule for a person or an agent reading an error: its ID,
+// Describe is the rule for a person or a client reading an error: its ID,
 // what it covers and its conditions. It carries no upstream text.
 func (r *Rule) Describe() string {
 	var b strings.Builder
@@ -787,14 +790,14 @@ func (r *Rule) Describe() string {
 	return b.String()
 }
 
-const ruleColumns = "id, server_id, target, pattern, conditions, note, created_at, namespace_id"
+const ruleColumns = "id, server_id, target, pattern, conditions, note, created_at, namespace_id, locked"
 
 func scanRule(row rowScanner) (*Rule, error) {
 	var r Rule
 	var conds string
 	var created int64
 	var nsID sql.NullInt64
-	if err := row.Scan(&r.ID, &r.ServerID, &r.Target, &r.Pattern, &conds, &r.Note, &created, &nsID); err != nil {
+	if err := row.Scan(&r.ID, &r.ServerID, &r.Target, &r.Pattern, &conds, &r.Note, &created, &nsID, &r.Locked); err != nil {
 		return nil, mapErr(err)
 	}
 	r.NamespaceID = nsID.Int64
@@ -841,8 +844,8 @@ func (s *Store) CreateRule(ctx context.Context, r *Rule) error {
 	}
 	ts := now()
 	res, err := tx.ExecContext(ctx,
-		"INSERT INTO access_rules (server_id, target, pattern, conditions, note, created_at, namespace_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		r.ServerID, r.Target, r.Pattern, conds, r.Note, ts, sql.NullInt64{Int64: r.NamespaceID, Valid: r.NamespaceID != 0})
+		"INSERT INTO access_rules (server_id, target, pattern, conditions, note, created_at, namespace_id, locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		r.ServerID, r.Target, r.Pattern, conds, r.Note, ts, sql.NullInt64{Int64: r.NamespaceID, Valid: r.NamespaceID != 0}, r.Locked)
 	if err != nil {
 		if strings.Contains(err.Error(), "FOREIGN KEY") {
 			return ErrNotFound
@@ -861,9 +864,28 @@ func (s *Store) GetRule(ctx context.Context, id int64) (*Rule, error) {
 	return scanRule(s.db.QueryRowContext(ctx, "SELECT "+ruleColumns+" FROM access_rules WHERE id = ?", id))
 }
 
-// DeleteRule removes one rule.
+// ErrLocked is returned for a change to a locked rule or setting. Unlock it
+// first, which only the admin UI does.
+var ErrLocked = errors.New("store: locked")
+
+// DeleteRule removes one rule. A locked rule is refused with ErrLocked.
 func (s *Store) DeleteRule(ctx context.Context, id int64) error {
-	return affected(s.db.ExecContext(ctx, "DELETE FROM access_rules WHERE id = ?", id))
+	res, err := s.db.ExecContext(ctx, "DELETE FROM access_rules WHERE id = ? AND locked = 0", id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, gerr := s.GetRule(ctx, id); gerr == nil {
+			return ErrLocked
+		}
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetRuleLocked locks or unlocks one rule.
+func (s *Store) SetRuleLocked(ctx context.Context, id int64, locked bool) error {
+	return affected(s.db.ExecContext(ctx, "UPDATE access_rules SET locked = ? WHERE id = ?", locked, id))
 }
 
 // ListRules returns the rules of a server in the order they were made.
