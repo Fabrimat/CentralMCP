@@ -891,3 +891,28 @@ func TestOAuthAllowPrivateThroughMCP(t *testing.T) {
 		t.Fatal("a partial update switched it off")
 	}
 }
+
+// The admin test call goes through the same rules: a blocked action and a
+// blocked tool are refused, other calls run.
+func TestTestToolHonoursRules(t *testing.T) {
+	up := fakeUpstream(t)
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	ok(t, cs, "create_server", map[string]any{"name": "up", "url": up.URL, "auth_mode": "none"}, nil)
+	ok(t, cs, "add_rule", map[string]any{"server": "up", "tool": "echo",
+		"conditions": []any{map[string]any{"path": "msg", "values": []string{"rm*"}}}}, nil)
+	var out testToolOut
+	ok(t, cs, "test_tool", map[string]any{"server": "up", "tool": "echo", "arguments": map[string]any{"msg": "RM -rf"}}, &out)
+	if out.Called || !strings.Contains(out.Text, "refused by the gateway's rule") {
+		t.Fatalf("blocked action: %+v", out)
+	}
+	ok(t, cs, "test_tool", map[string]any{"server": "up", "tool": "echo", "arguments": map[string]any{"msg": "ls"}}, &out)
+	if !out.Called || out.IsError || out.Text != "echo: ls" {
+		t.Fatalf("allowed action: %+v", out)
+	}
+	ok(t, cs, "set_tool_blocked", map[string]any{"server": "up", "tool": "echo", "blocked": true}, nil)
+	ok(t, cs, "test_tool", map[string]any{"server": "up", "tool": "echo", "arguments": map[string]any{"msg": "ls"}}, &out)
+	if out.Called || !strings.Contains(out.Text, "disabled") {
+		t.Fatalf("blocked tool: %+v", out)
+	}
+}

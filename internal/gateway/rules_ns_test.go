@@ -12,7 +12,7 @@ import (
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
-// A rule scoped to one namespace blocks the agents of that namespace (its
+// A rule scoped to one namespace blocks the clients of that namespace (its
 // keys) and not those of another namespace on the same server.
 func TestRuleScopedToANamespace(t *testing.T) {
 	modes(t, func(t *testing.T, lazy bool) {
