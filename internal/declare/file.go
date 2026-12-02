@@ -27,6 +27,10 @@ type File struct {
 	Version    int         `json:"version"`
 	Servers    []Server    `json:"servers"`
 	Namespaces []Namespace `json:"namespaces"`
+	// PermissionsHumanOnly is the admin UI's "permissions are human-only"
+	// setting. Export writes it; apply never changes it (only the admin UI
+	// can) and reports a difference as skipped.
+	PermissionsHumanOnly *bool `json:"permissions_human_only,omitempty"`
 }
 
 // Server is one upstream server. Fields that are absent keep what is stored
@@ -60,6 +64,32 @@ type Server struct {
 	ToolsDeny     *[]string `json:"tools_deny,omitempty"`
 	RedactResults *bool     `json:"redact_results,omitempty"`
 	RedactKeys    *[]string `json:"redact_keys,omitempty"`
+
+	// BlockKind and KindExcept are the kind switch. KindLocked is its lock:
+	// export writes it, apply never changes it and reports a difference.
+	BlockKind  *store.BlockKind `json:"block_kind,omitempty"`
+	KindExcept *[]string        `json:"kind_except,omitempty"`
+	KindLocked *bool            `json:"kind_locked,omitempty"`
+
+	// Rules, when present, replace the server's access rules: rules not in
+	// the list are removed and new ones added. A rule is identified by its
+	// target, pattern, conditions and namespace. Locked rules are never
+	// removed, added or changed by an apply: those changes are reported as
+	// skipped.
+	Rules *[]Rule `json:"rules,omitempty"`
+}
+
+// Rule is one access rule of a server.
+type Rule struct {
+	Target     store.RuleTarget  `json:"target"`
+	Pattern    string            `json:"pattern"`
+	Conditions []store.Condition `json:"conditions,omitempty"`
+	// Namespace is the slug of the namespace the rule applies in; empty
+	// for every namespace.
+	Namespace string `json:"namespace,omitempty"`
+	Note      string `json:"note,omitempty"`
+	// Locked is written by export; apply refuses to change it.
+	Locked bool `json:"locked,omitempty"`
 }
 
 // OAuth is the OAuth client of a server. Its grant is never in the file.
