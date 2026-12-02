@@ -101,7 +101,7 @@ func TestLockedRuleBypasses(t *testing.T) {
 	e.refused(t, "oauth scopes", second(e.bot.UpdateServer(ctx, id, ServerInput{OAuthScopes: ptr("admin")})))
 	e.refused(t, "oauth params", second(e.bot.UpdateServer(ctx, id, ServerInput{OAuthAuthorizeParams: map[string]string{"prompt": "consent"}})))
 	// A second server for the same upstream, under any spelling of the URL.
-	for _, u := range []string{"https://cu.test/mcp", "HTTPS://CU.TEST/mcp/", "https://cu.test./mcp", "https://cu.test:443/%6Dcp", "https://cu.test/other?x=1"} {
+	for _, u := range []string{"https://cu.test/mcp", "HTTPS://CU.TEST/mcp/", "https://cu.test./mcp", "https://cu.test:443/%6Dcp", "https://cu.test:0443/mcp", "https://cu.test/other?x=1"} {
 		_, err := e.bot.CreateServer(ctx, ServerInput{Name: ptr("cu2"), URL: ptr(u), Transport: ptr(store.TransportStreamableHTTP),
 			AuthMode: &none, Enabled: ptr(true)})
 		e.refused(t, "twin "+u, err)
@@ -270,3 +270,18 @@ func (e errString) Error() string { return string(e) }
 func second[A, B any](_ A, _ B, err error) error { return err }
 
 func errOf[A any](_ A, err error) error { return err }
+
+func TestSameUpstream(t *testing.T) {
+	for _, c := range [][2]string{
+		{"https://[::ffff:10.0.0.1]/x", "https://10.0.0.1:443/y"},
+		{"http://[2001:DB8::0:1]:080/", "http://[2001:db8::1]/"},
+		{"https://Host.test.:8443/a", "https://host.test:08443/b"},
+	} {
+		if SameUpstream(c[0]) != SameUpstream(c[1]) {
+			t.Errorf("%s and %s differ: %q %q", c[0], c[1], SameUpstream(c[0]), SameUpstream(c[1]))
+		}
+	}
+	if SameUpstream("https://a.test/") == SameUpstream("https://b.test/") || SameUpstream("https://a.test:8443/") == SameUpstream("https://a.test/") {
+		t.Fatal("different hosts or ports match")
+	}
+}

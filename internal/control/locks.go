@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Fabrimat/CentralMCP/internal/store"
@@ -91,20 +93,28 @@ func HasLocks(sv *store.Server) bool {
 // many spellings to tell upstreams apart safely.
 func sameUpstream(raw string) string { return SameUpstream(raw) }
 
-// SameUpstream is sameUpstream, for other packages that guard writes.
+// SameUpstream is sameUpstream, for other packages that guard writes. The
+// port is compared as a number and an IP address in its canonical form. Two
+// different names for one host (a DNS alias, a proxy) are not detected: the
+// human-only setting covers those.
 func SameUpstream(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
 		return "unparsed:" + strings.ToLower(strings.TrimSpace(raw))
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	port := u.Port()
-	scheme := strings.ToLower(u.Scheme)
-	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
-		port = ""
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().String()
 	}
-	if port != "" {
-		host += ":" + port
+	scheme := strings.ToLower(u.Scheme)
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return "unparsed:" + strings.ToLower(strings.TrimSpace(raw))
+		}
+		if !(scheme == "https" && n == 443) && !(scheme == "http" && n == 80) {
+			host += ":" + strconv.Itoa(n)
+		}
 	}
 	return host
 }
