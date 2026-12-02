@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -39,39 +38,11 @@ func main() {
 	slog.SetDefault(logger)
 
 	// The runtime image has no shell or curl, so the container health check
-	// calls the binary itself.
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		os.Exit(healthcheck())
-	}
-	if len(os.Args) > 1 && os.Args[1] == "health" {
-		os.Exit(runHealth(os.Args[2:], os.Stdout, os.Stderr, os.Getenv, time.Now()))
-	}
-	if len(os.Args) > 1 && (os.Args[1] == "export" || os.Args[1] == "apply") {
-		var err error
-		if os.Args[1] == "export" {
-			err = exportConfig(os.Args[2:], os.Stdout, os.Stderr)
-		} else {
-			err = applyConfig(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
-		if err := hashPassword(os.Stdin, os.Stdout); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "import-metamcp" {
-		if err := importMetaMCP(os.Args[2:]); err != nil {
-			logger.Error("import failed", "err", err)
-			os.Exit(1)
-		}
-		return
+	// calls the binary itself (healthcheck). Every argument is a subcommand,
+	// help or an error: only a bare invocation starts the gateway.
+	code, serve := dispatch(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
+	if !serve {
+		os.Exit(code)
 	}
 
 	if err := run(); err != nil {
