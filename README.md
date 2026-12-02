@@ -20,6 +20,8 @@ export CENTRALMCP_ADMIN_PASSWORD=change-me
 docker compose -f compose.example.yml up --build
 ```
 
+Only `centralmcp` without arguments starts the gateway. `centralmcp help` (or `-h`, `--help`) lists the commands and `centralmcp version` prints the version; an unknown command or flag prints the same list and exits with status 2, without opening the database or a port. So `docker exec centralmcp /centralmcp --help` is safe on a running container.
+
 `compose.example.yml` is hardened. If you used an earlier copy, this is what changes:
 
 - **Port on loopback only** (`127.0.0.1:8080:8080`): the gateway is no longer reachable from other hosts on port 8080. Put a reverse proxy with TLS in front, use the built-in Tailscale listener, or write `8080:8080` to publish it as before (and keep `/admin` off the public internet).
