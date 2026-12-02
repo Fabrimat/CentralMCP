@@ -1,6 +1,6 @@
 # Configuration file
 
-`centralmcp export` writes the configuration as JSON and `centralmcp apply FILE` applies it. Both use the server's environment (`CENTRALMCP_DATA_DIR`, `CENTRALMCP_SECRET_KEY`); run them in the container or with the same data volume. Restart the gateway after an apply that changed something.
+`centralmcp export` writes the configuration as JSON and `centralmcp apply FILE` applies it (`-` reads standard input). Both use the server's environment (`CENTRALMCP_DATA_DIR`, `CENTRALMCP_SECRET_KEY`); run them in the container or with the same data volume. Restart the gateway after an apply that changed something. `export` and `apply -dry-run` change no configuration and refuse a data dir without a database, so a wrong `CENTRALMCP_DATA_DIR` is an error, not an empty file. (Opening the database still applies pending schema migrations, as the gateway does at start.)
 
 ## Format
 
@@ -52,8 +52,9 @@
 - Unknown fields, another `version` and trailing data are refused.
 - A server is matched by `name`, a namespace by `slug`. Renaming is not supported: a new name is a new object.
 - Absent fields keep what is stored (for a new server: streamable HTTP, auth `none`, enabled, redaction on; for a new namespace: keep unavailable tools on). A list or map that is present replaces the stored one; an empty one (`[]`, `{}`) clears it.
+- An export writes every field, with `[]`, `{}` or `""` where there is nothing, so applying it onto another store removes members, identities, filters and secrets that the exported store does not have.
 - `url` gives the URL in the clear, `url_env` the variable that holds it (not both). `url_origin` is optional; when set, the URL must have that scheme and host, which catches a variable that points at the wrong server.
-- `bearer_env`, `headers_env` and `oauth.client_secret_env` name the variables of the secrets. A variable that is not set keeps the stored value; for a new server, or a secret that is not stored yet, it is an error.
+- `bearer_env`, `headers_env` and `oauth.client_secret_env` name the variables of the secrets; `""` removes the secret. A variable that is not set keeps the stored value; for a new server, or a secret that is not stored yet, it is an error.
 
 ## Rules of an apply
 

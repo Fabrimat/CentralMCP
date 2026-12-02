@@ -117,13 +117,13 @@ timeout 20 docker exec centralmcp /centralmcp health --json
 
 ```sh
 docker exec centralmcp /centralmcp export > centralmcp.json        # variables it refers to are listed on stderr
-docker exec -i centralmcp /centralmcp apply -dry-run /dev/stdin < centralmcp.json
+docker exec -i centralmcp /centralmcp apply -dry-run - < centralmcp.json   # - reads standard input
 ```
 
 - No secret is ever written: bearer tokens, header values and OAuth client secrets, and by default server URLs (which can carry a key), are written as the names of environment variables (`CENTRALMCP_SERVER_<NAME>_...`). `-plain-urls` writes URLs in the clear, except those with a query or a fragment.
 - An apply checks the whole file first and writes nothing unless all of it is valid; it uses the same rules as the admin UI. A variable that is not set keeps the stored value, so an apply needs only the secrets it changes.
 - API keys and OAuth grants are never in the file and are kept. Servers and namespaces that are not in the file are kept and listed; `-prune` deletes them, and `-dry-run` says which API keys and grants that would remove.
-- Applying the same file twice changes nothing the second time. Restart the gateway after an apply that changed something, as after `import-metamcp`.
+- An export lists every field, empty ones included, so applying it makes another store match it exactly. Applying the same file twice changes nothing the second time. Restart the gateway after an apply that changed something, as after `import-metamcp`.
 
 ## Profiles by blast radius
 

@@ -49,7 +49,7 @@ func main() {
 		if os.Args[1] == "export" {
 			err = exportConfig(os.Args[2:], os.Stdout, os.Stderr)
 		} else {
-			err = applyConfig(os.Args[2:], os.Stdout, os.Stderr, os.Getenv)
+			err = applyConfig(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

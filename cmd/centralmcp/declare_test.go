@@ -43,16 +43,31 @@ func TestExportThenApplyElsewhere(t *testing.T) {
 	values := map[string]string{"CENTRALMCP_SERVER_GH_URL": "https://gh.example.test/mcp", "CENTRALMCP_SERVER_GH_BEARER": "BEARER-MARK-99"}
 	getenv := func(k string) string { return values[k] }
 	out.Reset()
-	if err := applyConfig([]string{"-dry-run", file}, &out, &errOut, getenv); err != nil || !strings.Contains(out.String(), "Dry run: 1 change(s) planned") {
-		t.Fatalf("dry run: %v\n%s", err, out.String())
+	// No database yet: a dry run refuses instead of creating one.
+	if err := applyConfig([]string{"-dry-run", file}, nil, &out, &errOut, getenv); err == nil || !strings.Contains(err.Error(), "no database") {
+		t.Fatalf("dry run without a database: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, store.FileName)); err == nil {
+		t.Fatal("the dry run created a database")
 	}
 	out.Reset()
-	if err := applyConfig([]string{file}, &out, &errOut, getenv); err != nil || !strings.Contains(out.String(), "1 change(s) written") {
+	if err := applyConfig([]string{file}, nil, &out, &errOut, getenv); err != nil || !strings.Contains(out.String(), "1 change(s) written") {
 		t.Fatalf("apply: %v\n%s", err, out.String())
 	}
+	// From standard input, as a dry run and then for real: nothing left to do.
 	out.Reset()
-	if err := applyConfig([]string{file}, &out, &errOut, getenv); err != nil || !strings.Contains(out.String(), "Nothing to change.") {
+	if err := applyConfig([]string{"-dry-run", "-"}, bytes.NewReader(b), &out, &errOut, getenv); err != nil || !strings.Contains(out.String(), "Dry run: 0 change(s) planned") {
+		t.Fatalf("dry run from stdin: %v\n%s", err, out.String())
+	}
+	out.Reset()
+	if err := applyConfig([]string{"-"}, bytes.NewReader(b), &out, &errOut, getenv); err != nil || !strings.Contains(out.String(), "Nothing to change.") {
 		t.Fatalf("second apply: %v\n%s", err, out.String())
+	}
+
+	// Export refuses a data dir without a database.
+	t.Setenv("CENTRALMCP_DATA_DIR", t.TempDir())
+	if err := exportConfig(nil, &out, &errOut); err == nil || !strings.Contains(err.Error(), "no database") {
+		t.Fatalf("export without a database: %v", err)
 	}
 	if strings.Contains(out.String()+errOut.String(), "BEARER-MARK-99") {
 		t.Fatal("a secret was printed")

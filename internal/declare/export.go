@@ -3,6 +3,7 @@ package declare
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -59,7 +60,7 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 		out := Server{
 			Name: sv.Name, Transport: ptr(sv.Transport), Auth: ptr(sv.AuthMode), Enabled: ptr(sv.Enabled),
 			ToolTimeout: ptr(sv.ToolTimeout), RedactResults: ptr(sv.RedactResults),
-			ToolsAllow: sv.ToolsAllow, ToolsDeny: sv.ToolsDeny, RedactKeys: sv.RedactKeys,
+			ToolsAllow: list(sv.ToolsAllow), ToolsDeny: list(sv.ToolsDeny), RedactKeys: list(sv.RedactKeys),
 		}
 		if opts.PlainURLs && clearURL(sv.URL) {
 			out.URL = sv.URL
@@ -67,20 +68,27 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 			out.URLEnv = envFor(sv.Name, "URL", "URL of server "+sv.Name)
 			out.URLOrigin = origin(sv.URL)
 		}
-		if sv.StaticBearer != "" {
-			out.BearerEnv = envFor(sv.Name, "BEARER", "bearer token of server "+sv.Name)
-		}
-		if len(sv.StaticHeaders) > 0 {
-			out.HeadersEnv = map[string]string{}
-			for _, h := range sortedKeys(sv.StaticHeaders) {
-				out.HeadersEnv[h] = envFor(sv.Name, "HEADER_"+envWord(h), "value of header "+h+" of server "+sv.Name)
+		// The secrets of the server's auth mode are always written, "" or
+		// {} when there are none, so an apply removes what the file does
+		// not have. Those of other modes are dropped by the mode itself.
+		if sv.AuthMode == store.AuthStatic {
+			out.BearerEnv = ptr("")
+			if sv.StaticBearer != "" {
+				out.BearerEnv = ptr(envFor(sv.Name, "BEARER", "bearer token of server "+sv.Name))
 			}
+			headers := map[string]string{}
+			for _, h := range sortedKeys(sv.StaticHeaders) {
+				headers[h] = envFor(sv.Name, "HEADER_"+envWord(h), "value of header "+h+" of server "+sv.Name)
+			}
+			out.HeadersEnv = &headers
 		}
 		if sv.AuthMode == store.AuthOAuth {
+			params := map[string]string{}
+			maps.Copy(params, sv.OAuthAuthorizeParams)
 			o := &OAuth{ClientID: ptr(sv.OAuthClientID), Scopes: ptr(sv.OAuthScopes), RedirectURI: ptr(sv.OAuthRedirectURI),
-				AuthorizeParams: sv.OAuthAuthorizeParams}
+				AuthorizeParams: &params, ClientSecretEnv: ptr("")}
 			if sv.OAuthClientSecret != "" {
-				o.ClientSecretEnv = envFor(sv.Name, "CLIENT_SECRET", "OAuth client secret of server "+sv.Name)
+				o.ClientSecretEnv = ptr(envFor(sv.Name, "CLIENT_SECRET", "OAuth client secret of server "+sv.Name))
 			}
 			out.OAuth = o
 		}
@@ -107,16 +115,20 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 			return nil, nil, err
 		}
 		out := Namespace{Slug: ns.Slug, Name: ptr(ns.Name), Description: ptr(ns.Description),
-			LazyTools: ptr(ns.LazyTools), KeepUnavailableTools: ptr(ns.KeepUnavailableTools), Servers: names}
-		if len(ids) > 0 {
-			out.TailnetIdentities = slices.Sorted(slices.Values(ids))
-		}
+			LazyTools: ptr(ns.LazyTools), KeepUnavailableTools: ptr(ns.KeepUnavailableTools), Servers: &names,
+			TailnetIdentities: list(slices.Sorted(slices.Values(ids)))}
 		f.Namespaces = append(f.Namespaces, out)
 	}
 	return f, vars, nil
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// list is l as a present list: empty, never absent.
+func list(l []string) *[]string {
+	out := append([]string{}, l...)
+	return &out
+}
 
 // clearURL reports whether a URL may be written in the clear: no user info,
 // query or fragment, which is where keys usually travel.

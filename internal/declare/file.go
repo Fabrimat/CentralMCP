@@ -31,7 +31,9 @@ type File struct {
 
 // Server is one upstream server. Fields that are absent keep what is stored
 // (for a new server: the defaults); a list or map that is present replaces
-// the stored one, an empty one clears it.
+// the stored one, an empty one clears it, and a secret reference that is
+// present but empty ("") removes the secret. Export writes every field, so
+// applying an export makes a store match it exactly.
 type Server struct {
 	Name string `json:"name"`
 	// URL in the clear, or URLEnv: the name of an environment variable
@@ -49,36 +51,36 @@ type Server struct {
 	// BearerEnv and HeadersEnv name the environment variables of the
 	// static secrets: header name to variable name. A variable that is not
 	// set keeps the stored value.
-	BearerEnv  string            `json:"bearer_env,omitempty"`
-	HeadersEnv map[string]string `json:"headers_env,omitempty"`
+	BearerEnv  *string            `json:"bearer_env,omitempty"`
+	HeadersEnv *map[string]string `json:"headers_env,omitempty"`
 
 	OAuth *OAuth `json:"oauth,omitempty"`
 
-	ToolsAllow    []string `json:"tools_allow,omitempty"`
-	ToolsDeny     []string `json:"tools_deny,omitempty"`
-	RedactResults *bool    `json:"redact_results,omitempty"`
-	RedactKeys    []string `json:"redact_keys,omitempty"`
+	ToolsAllow    *[]string `json:"tools_allow,omitempty"`
+	ToolsDeny     *[]string `json:"tools_deny,omitempty"`
+	RedactResults *bool     `json:"redact_results,omitempty"`
+	RedactKeys    *[]string `json:"redact_keys,omitempty"`
 }
 
 // OAuth is the OAuth client of a server. Its grant is never in the file.
 type OAuth struct {
-	ClientID        *string           `json:"client_id,omitempty"`
-	ClientSecretEnv string            `json:"client_secret_env,omitempty"`
-	Scopes          *string           `json:"scopes,omitempty"`
-	RedirectURI     *string           `json:"redirect_uri,omitempty"`
-	AuthorizeParams map[string]string `json:"authorize_params,omitempty"`
+	ClientID        *string            `json:"client_id,omitempty"`
+	ClientSecretEnv *string            `json:"client_secret_env,omitempty"`
+	Scopes          *string            `json:"scopes,omitempty"`
+	RedirectURI     *string            `json:"redirect_uri,omitempty"`
+	AuthorizeParams *map[string]string `json:"authorize_params,omitempty"`
 }
 
 // Namespace is one namespace. Absent fields keep what is stored; Servers
 // and TailnetIdentities, when present, replace the stored lists.
 type Namespace struct {
-	Slug                 string   `json:"slug"`
-	Name                 *string  `json:"name,omitempty"`
-	Description          *string  `json:"description,omitempty"`
-	LazyTools            *bool    `json:"lazy_tools,omitempty"`
-	KeepUnavailableTools *bool    `json:"keep_unavailable_tools,omitempty"`
-	Servers              []string `json:"servers,omitempty"`
-	TailnetIdentities    []string `json:"tailnet_identities,omitempty"`
+	Slug                 string    `json:"slug"`
+	Name                 *string   `json:"name,omitempty"`
+	Description          *string   `json:"description,omitempty"`
+	LazyTools            *bool     `json:"lazy_tools,omitempty"`
+	KeepUnavailableTools *bool     `json:"keep_unavailable_tools,omitempty"`
+	Servers              *[]string `json:"servers,omitempty"`
+	TailnetIdentities    *[]string `json:"tailnet_identities,omitempty"`
 }
 
 // Parse reads a file strictly: unknown fields, trailing data and other

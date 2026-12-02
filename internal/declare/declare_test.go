@@ -359,3 +359,33 @@ func TestMovingHostNeedsTheSecretsAgain(t *testing.T) {
 		t.Fatalf("gh = %+v", gh)
 	}
 }
+
+// An export applied onto a store that holds more (members, identities,
+// filters, secrets) makes it match: what the file leaves empty is emptied,
+// not kept.
+func TestApplyEmptiesWhatTheFileLeavesEmpty(t *testing.T) {
+	ctx := context.Background()
+	a := newStore(t)
+	if err := a.CreateServer(ctx, &store.Server{Name: "gh", URL: "https://gh.example.test/mcp", Transport: store.TransportStreamableHTTP,
+		AuthMode: store.AuthStatic, StaticHeaders: map[string]string{"X-Key": headerMark}, Enabled: true, RedactResults: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CreateServer(ctx, &store.Server{Name: "cal", URL: "https://cal.example.test/mcp", Transport: store.TransportSSE,
+		AuthMode: store.AuthOAuth, OAuthClientID: "client-1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CreateNamespace(ctx, &store.Namespace{Slug: "dev", Name: "Dev", KeepUnavailableTools: true}); err != nil {
+		t.Fatal(err)
+	}
+	text, vars := exportJSON(t, a)
+
+	b := newStore(t)
+	seed(t, b) // gh with a bearer and a tools_deny, cal with a secret and params, dev with members and an identity
+	if _, err := Apply(ctx, b, parse(t, text), ApplyOptions{Getenv: env(vars), Prune: true}); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := exportJSON(t, b)
+	if again != text {
+		t.Fatalf("after applying onto a fuller store:\n%s\n---\n%s", text, again)
+	}
+}

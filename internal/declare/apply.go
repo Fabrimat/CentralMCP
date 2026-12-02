@@ -276,7 +276,7 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 	p := &serverPlan{name: fs.Name, existing: existing}
 	in := control.ServerInput{
 		Transport: fs.Transport, AuthMode: fs.Auth, Enabled: fs.Enabled, ToolTimeout: fs.ToolTimeout,
-		ToolsAllow: fs.ToolsAllow, ToolsDeny: fs.ToolsDeny, RedactResults: fs.RedactResults, RedactKeys: fs.RedactKeys,
+		ToolsAllow: present(fs.ToolsAllow), ToolsDeny: present(fs.ToolsDeny), RedactResults: fs.RedactResults, RedactKeys: present(fs.RedactKeys),
 	}
 	base := existing
 	if existing == nil {
@@ -318,20 +318,16 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 	if existing != nil && in.URL != nil && origin(*in.URL) != origin(existing.URL) {
 		moved = true
 	}
-	if fs.BearerEnv != "" {
-		if v := strings.TrimSpace(getenv(fs.BearerEnv)); v != "" {
-			in.StaticBearer = v
-		} else if existing == nil || existing.StaticBearer == "" {
-			bad("%s is not set and no bearer token is stored", fs.BearerEnv)
-		}
+	if fs.BearerEnv != nil {
+		in.StaticBearer, in.ClearBearer = secret(*fs.BearerEnv, existing != nil && existing.StaticBearer != "", moved, "bearer token", getenv, bad)
 	}
 	if fs.HeadersEnv != nil {
-		if len(fs.HeadersEnv) == 0 {
+		if len(*fs.HeadersEnv) == 0 {
 			in.ClearHeaders = true
 		} else {
 			headers := map[string]string{}
-			for _, h := range sortedKeys(fs.HeadersEnv) {
-				env := fs.HeadersEnv[h]
+			for _, h := range sortedKeys(*fs.HeadersEnv) {
+				env := (*fs.HeadersEnv)[h]
 				if v := strings.TrimSpace(getenv(env)); v != "" {
 					headers[h] = v
 				} else if moved && existing.StaticHeaders[h] != "" {
@@ -347,13 +343,12 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 	}
 	if o := fs.OAuth; o != nil {
 		in.OAuthClientID, in.OAuthScopes, in.OAuthRedirectURI = o.ClientID, o.Scopes, o.RedirectURI
-		in.OAuthAuthorizeParams = o.AuthorizeParams
-		if o.ClientSecretEnv != "" {
-			if v := strings.TrimSpace(getenv(o.ClientSecretEnv)); v != "" {
-				in.OAuthClientSecret = v
-			} else if existing == nil || existing.OAuthClientSecret == "" {
-				bad("%s is not set and no client secret is stored", o.ClientSecretEnv)
-			}
+		if o.AuthorizeParams != nil {
+			in.OAuthAuthorizeParams = map[string]string{}
+			maps.Copy(in.OAuthAuthorizeParams, *o.AuthorizeParams)
+		}
+		if o.ClientSecretEnv != nil {
+			in.OAuthClientSecret, in.ClearClientSecret = secret(*o.ClientSecretEnv, existing != nil && existing.OAuthClientSecret != "", moved, "client secret", getenv, bad)
 		}
 	}
 	if len(errs) > 0 {
@@ -377,6 +372,34 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 		p.changed = serverChanges(existing, updated)
 	}
 	return p, nil
+}
+
+// secret resolves one secret reference: "" removes the secret; a set
+// variable gives the new value; an unset one keeps the stored value, which
+// is an error when nothing is stored or the server moves to another host.
+func secret(env string, stored, moved bool, what string, getenv func(string) string, bad func(string, ...any)) (value string, clear bool) {
+	if env == "" {
+		return "", true
+	}
+	if v := strings.TrimSpace(getenv(env)); v != "" {
+		return v, false
+	}
+	switch {
+	case !stored:
+		bad("%s is not set and no %s is stored", env, what)
+	case moved:
+		bad("%s is not set: the server moves to another host, so the %s must be given again", env, what)
+	}
+	return "", false
+}
+
+// present turns a present list into control input: non-nil, so an empty
+// list clears; an absent one (nil) keeps what is stored.
+func present(l *[]string) []string {
+	if l == nil {
+		return nil
+	}
+	return append([]string{}, *l...)
 }
 
 // serverChanges names the fields that differ, never their values.
@@ -439,7 +462,7 @@ func planNamespace(ctx context.Context, st Store, fn Namespace, existing *store.
 	if fn.Servers != nil {
 		seen := map[string]bool{}
 		p.members = []string{}
-		for _, name := range fn.Servers {
+		for _, name := range *fn.Servers {
 			switch {
 			case seen[name]:
 				bad("server %s is listed twice", name)
@@ -453,7 +476,7 @@ func planNamespace(ctx context.Context, st Store, fn Namespace, existing *store.
 	}
 	if fn.TailnetIdentities != nil {
 		p.ids = []string{}
-		for _, raw := range fn.TailnetIdentities {
+		for _, raw := range *fn.TailnetIdentities {
 			id, err := store.NormalizeIdentity(raw)
 			if err != nil {
 				bad("%s", strings.TrimPrefix(err.Error(), store.ErrInvalid.Error()+": "))
