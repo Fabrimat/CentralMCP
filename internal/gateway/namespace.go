@@ -317,7 +317,7 @@ func (ns *namespace) reconcile() {
 			ns.g.log.Warn("skipping upstream "+w.kind, "name", w.name, "err", err)
 			return
 		}
-		w.fingerprint = string(fp)
+		w.fingerprint = digest(string(fp))
 		desired[k] = w
 	}
 	table := map[string]toolEntry{}
