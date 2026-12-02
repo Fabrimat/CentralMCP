@@ -88,7 +88,7 @@ With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<
 
 `docker exec centralmcp /centralmcp health` prints one line per server, `OK|WARN|FAIL <server>: <reason>`, and a summary; `--json` prints the full status, a `findings` array and `status` (`ok`, `problems`, `unreachable`). It reads a read-only unix socket, `<CENTRALMCP_DATA_DIR>/control.sock` (mode 0600, not on any TCP listener); `--socket PATH` overrides it.
 
-Exit codes: 0 all healthy (WARN alone is healthy), 1 at least one FAIL, 2 gateway unreachable or bad answer. FAIL is a down or needs_auth server, an oauth grant that ended or failed 3 times in a row. WARN is degraded for over 10 minutes, oauth refresh failures, no refresh token with expiry within 24 hours, or unknown expiry. Disabled servers are ignored. The rules are in `docs/design.md`.
+Exit codes: 0 all healthy (WARN alone is healthy), 1 at least one FAIL, 2 gateway unreachable or bad answer. FAIL is an unreachable database, a down or needs_auth server, an oauth grant that ended or failed 3 times in a row. WARN is degraded for over 10 minutes, oauth refresh failures, no refresh token with expiry within 24 hours, or unknown expiry. Disabled servers are ignored. The rules are in `docs/design.md`.
 
 For a host-side monitor whose precheck treats exit 0 as "there is a problem", invert the default mode in the wrapper, so that anything that stops the command from running (container stopped or missing, Docker daemon down, OOM kill, timeout) also counts as a problem:
 
