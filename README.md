@@ -20,6 +20,12 @@ export CENTRALMCP_ADMIN_PASSWORD=change-me
 docker compose -f compose.example.yml up --build
 ```
 
+`compose.example.yml` is hardened. If you used an earlier copy, this is what changes:
+
+- **Port on loopback only** (`127.0.0.1:8080:8080`): the gateway is no longer reachable from other hosts on port 8080. Put a reverse proxy with TLS in front, use the built-in Tailscale listener, or write `8080:8080` to publish it as before (and keep `/admin` off the public internet).
+- **Read-only root filesystem** with a 16 MB `tmpfs` on `/tmp`: only the `/data` volume is writable (database, control socket, Tailscale state), so a compromised process cannot change the binary or plant files. `docker exec centralmcp /centralmcp health`, `export` and `apply` still work.
+- **`cap_drop: ALL` and `no-new-privileges`:** the process runs as `nonroot` and needs no Linux capability. Remove these lines only if you add something to the container that does.
+
 Upstream servers that listen only on the host's loopback need host networking: see the commented `network_mode: host` variant in `compose.example.yml` and "Deployment" in [docs/design.md](docs/design.md). With host networking, bind `CENTRALMCP_ADDR` to `127.0.0.1:8080`.
 
 | Variable | Default | Purpose |
