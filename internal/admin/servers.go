@@ -144,10 +144,12 @@ type serverView struct {
 	// provider-specific OAuth settings.
 	LoopbackRedirect string
 	AuthorizeParams  string
-	HasBearer        bool
-	HeaderNames      []string
-	HasClientSecret  bool
-	Health           *upstream.Health
+	// OAuthAllowPrivate: the OAuth flows may reach private addresses.
+	OAuthAllowPrivate bool
+	HasBearer         bool
+	HeaderNames       []string
+	HasClientSecret   bool
+	Health            *upstream.Health
 	// OAuth is set for saved oauth servers when OAuth is enabled.
 	OAuth *oauth.Status
 	// OAuthURL is the provider link of an authorization just started.
@@ -160,25 +162,26 @@ type serverView struct {
 
 func viewOf(sv *store.Server) serverView {
 	v := serverView{
-		ID:               sv.ID,
-		Name:             sv.Name,
-		URL:              sv.URL,
-		Transport:        sv.Transport,
-		AuthMode:         sv.AuthMode,
-		Enabled:          sv.Enabled,
-		OAuthClientID:    sv.OAuthClientID,
-		OAuthScopes:      sv.OAuthScopes,
-		ToolTimeout:      sv.ToolTimeout,
-		ToolsAllow:       strings.Join(sv.ToolsAllow, "\n"),
-		ToolsDeny:        strings.Join(sv.ToolsDeny, "\n"),
-		BlockKind:        sv.BlockKind,
-		KindExcept:       strings.Join(sv.KindExcept, "\n"),
-		RedactResults:    sv.RedactResults,
-		RedactKeys:       strings.Join(sv.RedactKeys, "\n"),
-		LoopbackRedirect: sv.OAuthRedirectURI,
-		AuthorizeParams:  control.FormatParams(sv.OAuthAuthorizeParams),
-		HasBearer:        sv.StaticBearer != "",
-		HasClientSecret:  sv.OAuthClientSecret != "",
+		ID:                sv.ID,
+		Name:              sv.Name,
+		URL:               sv.URL,
+		Transport:         sv.Transport,
+		AuthMode:          sv.AuthMode,
+		Enabled:           sv.Enabled,
+		OAuthClientID:     sv.OAuthClientID,
+		OAuthScopes:       sv.OAuthScopes,
+		ToolTimeout:       sv.ToolTimeout,
+		ToolsAllow:        strings.Join(sv.ToolsAllow, "\n"),
+		ToolsDeny:         strings.Join(sv.ToolsDeny, "\n"),
+		BlockKind:         sv.BlockKind,
+		KindExcept:        strings.Join(sv.KindExcept, "\n"),
+		RedactResults:     sv.RedactResults,
+		RedactKeys:        strings.Join(sv.RedactKeys, "\n"),
+		LoopbackRedirect:  sv.OAuthRedirectURI,
+		OAuthAllowPrivate: sv.OAuthAllowPrivate,
+		AuthorizeParams:   control.FormatParams(sv.OAuthAuthorizeParams),
+		HasBearer:         sv.StaticBearer != "",
+		HasClientSecret:   sv.OAuthClientSecret != "",
 	}
 	for name := range sv.StaticHeaders {
 		v.HeaderNames = append(v.HeaderNames, name)
@@ -587,6 +590,11 @@ func serverInputFromForm(r *http.Request) (control.ServerInput, error) {
 		ClearHeaders:      r.PostFormValue("clear_headers") == "on",
 		OAuthClientSecret: r.PostFormValue("oauth_client_secret"),
 		ClearClientSecret: r.PostFormValue("clear_client_secret") == "on",
+	}
+	// The checkbox is read only when the form carries the OAuth section.
+	if _, present := r.PostForm["oauth_client_id"]; present {
+		allow := r.PostFormValue("oauth_allow_private") == "on"
+		in.OAuthAllowPrivate = &allow
 	}
 	if _, present := r.PostForm["tool_timeout"]; present {
 		raw := strings.TrimSpace(r.PostFormValue("tool_timeout"))

@@ -100,6 +100,9 @@ type OAuth struct {
 	Scopes          *string            `json:"scopes,omitempty"`
 	RedirectURI     *string            `json:"redirect_uri,omitempty"`
 	AuthorizeParams *map[string]string `json:"authorize_params,omitempty"`
+	// AllowPrivate lets the OAuth flows reach private and tailnet
+	// addresses.
+	AllowPrivate *bool `json:"allow_private,omitempty"`
 }
 
 // Namespace is one namespace. Absent fields keep what is stored; Servers

@@ -212,3 +212,24 @@ func TestLocksInTheUI(t *testing.T) {
 		t.Fatalf("settings after: %s", body)
 	}
 }
+
+func TestOAuthAllowPrivateCheckbox(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	base := url.Values{"name": {"lan"}, "url": {"https://auth.lan/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"oauth"}, "enabled": {"on"},
+		"oauth_client_id": {""}, "oauth_allow_private": {"on"}}
+	e.post("/admin/servers", base)
+	sv, err := e.store().GetServerByName(context.Background(), "lan")
+	if err != nil || !sv.OAuthAllowPrivate {
+		t.Fatalf("stored %+v %v", sv, err)
+	}
+	_, body := e.get("/admin/servers/" + itoa(sv.ID))
+	if !strings.Contains(body, `name="oauth_allow_private" checked`) {
+		t.Fatal("checkbox not shown checked")
+	}
+	base.Del("oauth_allow_private")
+	e.post("/admin/servers/"+itoa(sv.ID), base)
+	if sv, _ := e.store().GetServerByName(context.Background(), "lan"); sv.OAuthAllowPrivate {
+		t.Fatal("unticking did not switch it off")
+	}
+}
