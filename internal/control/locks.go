@@ -85,18 +85,28 @@ func HasLocks(sv *store.Server) bool {
 	return false
 }
 
-// sameUpstream reduces a URL to what tells upstreams apart for the locks:
-// scheme and host in lower case, the path without a trailing slash, the
-// query. Two servers with the same key reach the same upstream.
+// sameUpstream reduces a URL to the host it reaches, for the locks: lower
+// case, without a trailing dot or a default port. Two servers on one host
+// are treated as one upstream, since paths, queries and escapes have too
+// many spellings to tell upstreams apart safely.
 func sameUpstream(raw string) string { return SameUpstream(raw) }
 
 // SameUpstream is sameUpstream, for other packages that guard writes.
 func SameUpstream(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return strings.ToLower(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "unparsed:" + strings.ToLower(strings.TrimSpace(raw))
 	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.EscapedPath(), "/") + "?" + u.RawQuery
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	port := u.Port()
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return host
 }
 
 // lockedTwin returns a server with locks that reaches the same upstream as
@@ -168,7 +178,7 @@ func (s *Service) guardServerCreate(ctx context.Context, sv *store.Server) error
 		return err
 	}
 	if twin != nil {
-		return s.refuse("adding server "+sv.Name, fmt.Sprintf("Server %s reaches the same upstream and has locked rules.", twin.Name))
+		return s.refuse("adding server "+sv.Name, fmt.Sprintf("Server %s is on the same host and has locked rules.", twin.Name))
 	}
 	return nil
 }
@@ -178,7 +188,9 @@ func (s *Service) guardServerCreate(ctx context.Context, sv *store.Server) error
 // tools.
 func connectionChanged(a, b *store.Server) bool {
 	return a.URL != b.URL || a.Transport != b.Transport || a.AuthMode != b.AuthMode ||
-		!reflect.DeepEqual(nonEmpty(a.StaticHeaders), nonEmpty(b.StaticHeaders))
+		!reflect.DeepEqual(nonEmpty(a.StaticHeaders), nonEmpty(b.StaticHeaders)) ||
+		a.OAuthClientID != b.OAuthClientID || a.OAuthScopes != b.OAuthScopes || a.OAuthRedirectURI != b.OAuthRedirectURI ||
+		!reflect.DeepEqual(nonEmpty(a.OAuthAuthorizeParams), nonEmpty(b.OAuthAuthorizeParams))
 }
 
 func nonEmpty(m map[string]string) map[string]string {
@@ -206,7 +218,7 @@ func (s *Service) guardServerUpdate(ctx context.Context, existing, updated *stor
 	}
 	if connectionChanged(existing, updated) {
 		if hasLocks(existing) {
-			return s.refuse("changing the URL, transport, authentication mode or headers of "+name, "The server has locked rules.")
+			return s.refuse("changing the URL, transport, authentication, headers or OAuth client settings of "+name, "The server has locked rules.")
 		}
 		if err := s.guardPermission(ctx, "changing the URL, transport, authentication mode or headers of "+name); err != nil {
 			return err
@@ -217,7 +229,7 @@ func (s *Service) guardServerUpdate(ctx context.Context, existing, updated *stor
 				return err
 			}
 			if twin != nil {
-				return s.refuse("pointing "+name+" at another URL", fmt.Sprintf("Server %s reaches that upstream and has locked rules.", twin.Name))
+				return s.refuse("pointing "+name+" at another URL", fmt.Sprintf("Server %s is on that host and has locked rules.", twin.Name))
 			}
 		}
 	}

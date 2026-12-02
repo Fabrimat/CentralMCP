@@ -98,8 +98,10 @@ func TestLockedRuleBypasses(t *testing.T) {
 	e.refused(t, "transport", second(e.bot.UpdateServer(ctx, id, ServerInput{Transport: ptr(store.TransportSSE)})))
 	e.refused(t, "auth mode", second(e.bot.UpdateServer(ctx, id, ServerInput{AuthMode: &none})))
 	e.refused(t, "headers", second(e.bot.UpdateServer(ctx, id, ServerInput{StaticHeaders: map[string]string{"X-Toolsets": "all"}})))
+	e.refused(t, "oauth scopes", second(e.bot.UpdateServer(ctx, id, ServerInput{OAuthScopes: ptr("admin")})))
+	e.refused(t, "oauth params", second(e.bot.UpdateServer(ctx, id, ServerInput{OAuthAuthorizeParams: map[string]string{"prompt": "consent"}})))
 	// A second server for the same upstream, under any spelling of the URL.
-	for _, u := range []string{"https://cu.test/mcp", "HTTPS://CU.TEST/mcp/"} {
+	for _, u := range []string{"https://cu.test/mcp", "HTTPS://CU.TEST/mcp/", "https://cu.test./mcp", "https://cu.test:443/%6Dcp", "https://cu.test/other?x=1"} {
 		_, err := e.bot.CreateServer(ctx, ServerInput{Name: ptr("cu2"), URL: ptr(u), Transport: ptr(store.TransportStreamableHTTP),
 			AuthMode: &none, Enabled: ptr(true)})
 		e.refused(t, "twin "+u, err)

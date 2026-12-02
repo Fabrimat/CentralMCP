@@ -306,7 +306,7 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 			continue
 		}
 		if twin, ok := lockedUpstream[control.SameUpstream(sv.URL)]; ok {
-			rep.add("skip server %q: server %q reaches the same upstream and has locked rules; add it in the admin UI", s.Name, twin)
+			rep.add("skip server %q: server %q is on the same host and has locked rules; add it in the admin UI", s.Name, twin)
 			delete(takenNames, name)
 			continue
 		}

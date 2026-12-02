@@ -273,7 +273,7 @@ func TestImportRespectsLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep, err := Import(ctx, st, e, false)
-	if err != nil || !strings.Contains(strings.Join(rep.Lines, "\n"), "reaches the same upstream and has locked rules") {
+	if err != nil || !strings.Contains(strings.Join(rep.Lines, "\n"), "is on the same host and has locked rules") {
 		t.Fatalf("twin: %v %v", err, rep)
 	}
 	if svs, _ := st.ListServers(ctx); len(svs) != 1 {
