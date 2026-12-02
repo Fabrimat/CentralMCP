@@ -20,6 +20,7 @@ import (
 	"github.com/Fabrimat/CentralMCP/internal/control"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
+	"github.com/Fabrimat/CentralMCP/internal/metrics"
 	"github.com/Fabrimat/CentralMCP/internal/notify"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
 	"github.com/Fabrimat/CentralMCP/internal/status"
@@ -137,7 +138,19 @@ func run() error {
 	// stopped before the pool and the database are closed.
 	tokens.StartKeepAlive()
 	defer tokens.Close()
-	gw := gateway.New(db, pool, gateway.Options{Version: version})
+	// Metrics are off unless switched on. The token is a secret: only
+	// whether it is set is logged.
+	var mtr *metrics.Metrics
+	gwOpts := gateway.Options{Version: version}
+	if cfg.Metrics {
+		mtr = metrics.New(metrics.Sources{
+			Servers: db.ListServers, Health: pool.HealthAll, OAuth: tokens.Status,
+			Version: version, Started: time.Now(),
+		}, cfg.MetricsToken, slog.Default())
+		gwOpts.OnCall = func(c gateway.Call) { mtr.ObserveCall(c.Server, string(c.Outcome), c.Duration) }
+		slog.Info("metrics enabled", "path", "/metrics", "token", cfg.MetricsToken != "")
+	}
+	gw := gateway.New(db, pool, gwOpts)
 	defer gw.Close()
 	if err := gw.Reload(ctx); err != nil {
 		return err
@@ -169,6 +182,9 @@ func run() error {
 	deps := httpserver.Deps{
 		DB: db, Upstreams: pool, Gateway: gw, Admin: adminUI, AdminMCP: adminMCPHandler(adminMCP), OAuthCallback: tokens.CallbackHandler(),
 		OAuthClientMetadata: tokens.ClientMetadataHandler(),
+	}
+	if mtr != nil {
+		deps.Metrics = mtr
 	}
 	// The Tailscale node is created (and its state directory made) only when
 	// enabled. Creating it does not touch the network.

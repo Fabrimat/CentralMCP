@@ -32,6 +32,8 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | `CENTRALMCP_WEBHOOK_AFTER` | `5m` | How long a server must stay down before the webhook is called |
 | `CENTRALMCP_OAUTH_CIMD` | `false` | Use a client ID metadata document with providers that support it. Needs an https public URL and `<PUBLIC_URL>/oauth/client-metadata.json` reachable by the provider |
 | `CENTRALMCP_ADMIN_MCP` | `false` | `true` turns on the admin MCP endpoint at `/admin/mcp`, for MCP clients that manage the gateway. It needs an admin API key created in the admin UI under Settings. Off: the path answers 404 |
+| `CENTRALMCP_METRICS` | `false` | `true` serves `/metrics` (Prometheus text format) on the private listeners, never on Funnel. See "Metrics" below |
+| `CENTRALMCP_METRICS_TOKEN` | unset | Optional. When set, `/metrics` needs `Authorization: Bearer <token>`. Treated as a secret: never logged or shown |
 | `CENTRALMCP_TS_ENABLE` | `false` | `true` starts a built-in Tailscale node (tsnet) next to the plain listener. See "Tailscale" below |
 | `CENTRALMCP_TS_HOSTNAME` | `centralmcp` | Name of the node on the tailnet |
 | `CENTRALMCP_TS_AUTHKEY` | unset | Auth key that registers the node on first start. Optional once `<DATA_DIR>/tsnet` holds the node state. Treated as a secret: never logged or shown |
@@ -122,6 +124,17 @@ Use one `/mcp` URL and let the key choose the profile, with one namespace per pr
 - `bots`: unattended agents, the same as `default` or stricter.
 
 A tool outside the caller's namespace does not exist for it, so the limit is enforced by the gateway, not by client-side rules. Admin stays separate: admin keys and `/admin/mcp`.
+
+## Metrics
+
+With `CENTRALMCP_METRICS=true`, `GET /metrics` serves Prometheus text format on the plain and tailnet listeners (never on Funnel). Set `CENTRALMCP_METRICS_TOKEN` to require a bearer token; admin keys and namespace keys do not open it. Series are labelled by server name and by a fixed outcome or state only, never by tool or caller:
+
+- `centralmcp_upstream_state{server,state}` (1 for the current state), `centralmcp_upstream_tools`, `centralmcp_upstream_last_success_seconds`
+- `centralmcp_tool_calls_total{server,outcome}` and the histogram `centralmcp_tool_call_duration_seconds{server}`; outcomes: `ok`, `tool_error`, `error`, `unavailable`, `timeout`, `disabled`, `canceled`
+- `centralmcp_oauth_connected`, `centralmcp_oauth_token_expiry_seconds`, `centralmcp_oauth_refresh_failures` for oauth servers
+- `centralmcp_build_info{version}`, `centralmcp_start_time_seconds`, `centralmcp_database_up`, `centralmcp_heap_alloc_bytes`, `centralmcp_sys_bytes`, `centralmcp_goroutines`
+
+Call counters live in memory and start at zero after a restart; the series of a deleted or renamed server disappear at the next scrape.
 
 ## Develop
 

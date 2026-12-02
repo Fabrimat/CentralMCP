@@ -253,6 +253,13 @@ A single `/mcp` endpoint serves several namespaces; the API key selects the name
 
 Enforcement is by membership in the gateway: a tool that is not in the namespace of the key does not exist for that caller, whatever the client is told or configured to do. Do not rely on client-side permission settings for this. Administration stays separate: admin keys and `/admin/mcp`, which namespace keys never open.
 
+## Metrics
+
+- Off unless `CENTRALMCP_METRICS=true`. `internal/metrics` serves `GET /metrics` in the Prometheus text format with the standard library, on the private handler (plain and tailnet listeners); the public handler never has the route. An optional `CENTRALMCP_METRICS_TOKEN` is checked in constant time; admin and namespace keys never open it.
+- States, tool counts, last success and OAuth token health are read at scrape time from the pool, the store and the OAuth manager; nothing is kept for them. If the store cannot be read, the scrape still returns the process series with `centralmcp_database_up 0`.
+- Calls are counted through `gateway.Options.OnCall`, which the gateway calls once per tool call on every path (a registered tool, `call_tool` of a lazy namespace, a kept tool of a server in an outage, a filtered tool, an unavailable member), after it finished, with the namespace, server, tool, start, duration, outcome and caller (API key ID and prefix). It never carries arguments or results. Metrics use the server and the outcome only: tool names are upstream text and unbounded, so they never become labels. Per server there is one counter per outcome and one histogram with fixed buckets (0.05 s to 120 s).
+- Call series of a server that no longer exists are dropped at the next scrape, so memory stays bounded by the configured servers.
+
 ## Memory budget
 
 - No CGO, pure Go SQLite, `GOMEMLIMIT=40MiB` in the image.
