@@ -310,7 +310,14 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 		bad("url or url_env is required for a new server")
 	}
 
-	// Secrets: from variables; an unset variable keeps the stored value.
+	// Secrets: from variables; an unset variable keeps the stored value,
+	// except for a server that moves to another host, whose stored secrets
+	// must not follow it (ApplyServer refuses a kept bearer or client
+	// secret; headers are merged here, so they are checked here).
+	moved := false
+	if existing != nil && in.URL != nil && origin(*in.URL) != origin(existing.URL) {
+		moved = true
+	}
 	if fs.BearerEnv != "" {
 		if v := strings.TrimSpace(getenv(fs.BearerEnv)); v != "" {
 			in.StaticBearer = v
@@ -327,6 +334,8 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 				env := fs.HeadersEnv[h]
 				if v := strings.TrimSpace(getenv(env)); v != "" {
 					headers[h] = v
+				} else if moved && existing.StaticHeaders[h] != "" {
+					bad("%s is not set: the server moves to another host, so the value of header %s must be given again", env, h)
 				} else if existing != nil && existing.StaticHeaders[h] != "" {
 					headers[h] = existing.StaticHeaders[h]
 				} else {

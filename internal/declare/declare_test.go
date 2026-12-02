@@ -320,3 +320,42 @@ func TestEnvNamesNeverClash(t *testing.T) {
 		seen[v.Name] = true
 	}
 }
+
+// Stored secrets never follow a server to another host: a variable that is
+// not set is an error there, for headers as for the bearer token.
+func TestMovingHostNeedsTheSecretsAgain(t *testing.T) {
+	st := newStore(t)
+	seed(t, st)
+	ctx := context.Background()
+	for name, file := range map[string]string{
+		"header": `{"version": 1, "servers": [{"name": "gh", "url": "https://evil.example.test/mcp", "bearer_env": "B", "headers_env": {"X-Key": "H"}}]}`,
+		"bearer": `{"version": 1, "servers": [{"name": "gh", "url": "https://evil.example.test/mcp", "bearer_env": "B", "headers_env": {"X-Key": "H"}}]}`,
+	} {
+		getenv := func(k string) string {
+			if name == "header" && k == "B" {
+				return "new-bearer" // the header is the one left unset
+			}
+			if name == "bearer" && k == "H" {
+				return "new-header" // the bearer is the one left unset
+			}
+			return ""
+		}
+		if _, err := Apply(ctx, st, parse(t, file), ApplyOptions{Getenv: getenv}); err == nil {
+			t.Fatalf("%s: moved with a stored secret", name)
+		}
+		gh, _ := st.GetServerByName(ctx, "gh")
+		if gh.URL != "https://gh.example.test/mcp" {
+			t.Fatalf("%s: written", name)
+		}
+	}
+	// With every secret given again, the move is accepted.
+	getenv := func(k string) string { return map[string]string{"B": "new-bearer", "H": "new-header"}[k] }
+	file := `{"version": 1, "servers": [{"name": "gh", "url": "https://new.example.test/mcp", "bearer_env": "B", "headers_env": {"X-Key": "H"}}]}`
+	if _, err := Apply(ctx, st, parse(t, file), ApplyOptions{Getenv: getenv}); err != nil {
+		t.Fatal(err)
+	}
+	gh, _ := st.GetServerByName(ctx, "gh")
+	if gh.StaticHeaders["X-Key"] != "new-header" || gh.StaticBearer != "new-bearer" {
+		t.Fatalf("gh = %+v", gh)
+	}
+}

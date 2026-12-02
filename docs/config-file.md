@@ -58,6 +58,7 @@
 ## Rules of an apply
 
 - The whole file is checked before anything is written: variables resolved, every server merged and validated with the same code as the admin UI and the admin MCP (header names, reserved headers, authorize parameters, tool patterns, the rule that moving a server to another host needs its secrets again), namespaces validated, members and identities checked. Any error stops the apply with every problem listed and nothing written. Error messages name variables and fields, never values.
+- A server that moves to another host (its URL changes scheme or host) must get its secrets again: an unset variable is then an error, never the stored value, so stored secrets are not sent to the new host. This is the admin's rule too.
 - OAuth grants are dropped only where the admin would drop them: when a server's URL, client ID, client secret or auth mode changes.
 - API keys are never in the file and never changed.
 - Servers and namespaces that are not in the file are kept and listed. `-prune` deletes them; the plan (also with `-dry-run`) says how many API keys each namespace has and which servers have an OAuth grant.
