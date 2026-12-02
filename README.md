@@ -125,6 +125,17 @@ Rules block prompts and resources the same way, without conditions. In the add-r
 
 Annotations are the upstream's own claims, not a guarantee. A tool without annotations counts as writing and destructive. Explicit denies (filter, rules) always win: the switch can only hide more. `Kind exceptions` (`kind_except`) lists patterns the switch leaves alone, for example one write tool you want on a read-only server. The pool checks the annotations of the live session on every call.
 
+## Locking permissions
+
+An agent holding an admin key (admin MCP endpoint) or running `centralmcp apply` or `centralmcp import` could otherwise unblock itself. Two controls stop that:
+
+- **Locked rules.** Tick **Lock it** when adding a rule, or use **Lock** in the rule list; the kind switch has its own lock in the same section. A locked rule can be unlocked, and so changed or removed, only on the server page by a person signed in to the admin UI (unlock first, then remove). While a server has a locked rule or kind switch, automation also cannot delete the server, change its URL, transport, authentication mode or headers, or add or move another server onto the same upstream. A locked rule for one namespace also locks who uses namespaces: automation cannot mint API keys, map tailnet identities or add servers to a namespace.
+- **Permissions are human-only** (Settings). Every permission change from automation is refused: tool filters, rules, kind switches, adding, deleting or re-pointing servers, namespaces, their members, API keys and identities. The import is refused as a whole. Only the admin UI can switch it on or off.
+
+Refusals return an error saying it must be done in the admin UI, and are logged at warning level (`permission change refused`, with the action and the caller). `centralmcp apply` applies the other changes, prints `SKIPPED (locked): ...` for each refused one and exits with an error; its dry run does not check locks. `list_rules` and `get_server` show the lock state.
+
+What a person is: a request with the admin UI session cookie, which needs `CENTRALMCP_ADMIN_PASSWORD`. Anything that can read that password, or the database and the secret key on the host (for example through `docker exec` or the Docker volume), can bypass every lock. Locks protect against agents that only hold MCP or admin keys, not against agents with a shell on the host.
+
 ## Admin MCP endpoint
 
 With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them, and moving a server to another host requires re-entering or clearing its secrets. See `docs/design.md`.

@@ -2,6 +2,17 @@
 {{$v := .Data}}
 <div class="heading"><h1>Settings</h1></div>
 
+<section class="card" id="permissions">
+  <h2>Who may change permissions</h2>
+  <p>{{if $v.HumanOnly}}<span class="badge state-down">human-only</span> Permissions can be changed only here, by a person signed in to this admin UI.{{else}}<span class="badge state-ok">open</span> The admin MCP endpoint and config apply can change permissions, except locked rules.{{end}}</p>
+  <p class="hint">Human-only refuses every permission change made through the admin MCP endpoint, <code>centralmcp apply</code> or <code>centralmcp import</code>: tool filters, access rules, kind switches, adding, deleting or re-pointing servers, namespace members, API keys and tailnet identities. Refusals are logged. Single rules can be locked on each server page instead. This protects against an agent that holds an admin key; it does not protect against anyone who can read the admin password or the database on the host.</p>
+  <form method="post" action="/admin/settings/human-only">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="on" value="{{if $v.HumanOnly}}0{{else}}1{{end}}">
+    <button type="submit" class="{{if $v.HumanOnly}}secondary{{else}}danger{{end}}">{{if $v.HumanOnly}}Allow automation again{{else}}Make permissions human-only{{end}}</button>
+  </form>
+</section>
+
 <section class="card">
   <h2>Admin API keys</h2>
   <p>Keys for the admin MCP endpoint <code>{{$v.Endpoint}}</code>, which lets an MCP client manage servers, namespaces and namespace keys. They open nothing else, and namespace keys do not open it.

@@ -36,7 +36,15 @@ type ApplyOptions struct {
 type Report struct {
 	Lines   []string
 	Changes int
+	// Skipped are the changes the control layer refused because they are
+	// locked or human-only; Apply then returns ErrSkipped.
+	Skipped []string
 }
+
+// ErrSkipped is returned, with the report, when some changes were refused
+// because they are locked or permissions are human-only. The other changes
+// were written.
+var ErrSkipped = errors.New("some changes were refused because they are locked or human-only (see SKIPPED above); make them in the admin UI")
 
 func (r *Report) add(change bool, format string, args ...any) {
 	r.Lines = append(r.Lines, fmt.Sprintf(format, args...))
@@ -201,7 +209,18 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 
 	// The writes, through the control layer. The gateway is not running in
 	// this process: no reload, and OAuth grants are removed in the store.
-	svc := &control.Service{Store: st, OAuth: storeOAuth{st}}
+	svc := &control.Service{Store: st, OAuth: storeOAuth{st}, Actor: "config apply"}
+	// skipped records a refusal of a locked or human-only change and lets
+	// the rest go on; any other error stops the apply.
+	skipped := func(err error, what string) error {
+		if !control.Is(err, control.KindForbidden) {
+			return err
+		}
+		line := "SKIPPED (locked): " + what + ": " + err.Error()
+		rep.Lines = append(rep.Lines, line)
+		rep.Skipped = append(rep.Skipped, line)
+		return nil
+	}
 	ids := map[string]int64{}
 	for _, sv := range current {
 		ids[sv.Name] = sv.ID
@@ -211,12 +230,17 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 		case p.existing == nil:
 			sv, err := svc.CreateServer(ctx, p.in)
 			if err != nil {
-				return rep, fmt.Errorf("creating server %s: %w", p.name, err)
+				if err := skipped(err, "creating server "+p.name); err != nil {
+					return rep, fmt.Errorf("creating server %s: %w", p.name, err)
+				}
+				continue
 			}
 			ids[p.name] = sv.ID
 		case len(p.changed) > 0:
 			if _, _, err := svc.UpdateServer(ctx, p.existing.ID, p.in); err != nil {
-				return rep, fmt.Errorf("updating server %s: %w", p.name, err)
+				if err := skipped(err, "updating server "+p.name); err != nil {
+					return rep, fmt.Errorf("updating server %s: %w", p.name, err)
+				}
 			}
 		}
 	}
@@ -224,7 +248,9 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 		if p.members != nil {
 			memberIDs := make([]int64, 0, len(p.members))
 			for _, m := range p.members {
-				memberIDs = append(memberIDs, ids[m])
+				if id, ok := ids[m]; ok {
+					memberIDs = append(memberIDs, id)
+				}
 			}
 			p.in.Servers = &memberIDs
 		}
@@ -233,18 +259,25 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 		case p.existing == nil:
 			ns, err := svc.CreateNamespace(ctx, p.in)
 			if err != nil {
-				return rep, fmt.Errorf("creating namespace %s: %w", p.file.Slug, err)
+				if err := skipped(err, "creating namespace "+p.file.Slug); err != nil {
+					return rep, fmt.Errorf("creating namespace %s: %w", p.file.Slug, err)
+				}
+				continue
 			}
 			nsID = ns.ID
 		case len(p.changed) > 0:
 			nsID = p.existing.ID
 			if _, err := svc.UpdateNamespace(ctx, nsID, p.in); err != nil {
-				return rep, fmt.Errorf("updating namespace %s: %w", p.file.Slug, err)
+				if err := skipped(err, "updating namespace "+p.file.Slug); err != nil {
+					return rep, fmt.Errorf("updating namespace %s: %w", p.file.Slug, err)
+				}
 			}
 		}
 		for _, id := range p.addIDs {
 			if err := svc.AddNamespaceIdentity(ctx, nsID, id); err != nil {
-				return rep, fmt.Errorf("namespace %s: adding %s: %w", p.file.Slug, id, err)
+				if err := skipped(err, "namespace "+p.file.Slug+": adding "+id); err != nil {
+					return rep, fmt.Errorf("namespace %s: adding %s: %w", p.file.Slug, id, err)
+				}
 			}
 		}
 		for _, id := range p.removeIDs {
@@ -255,13 +288,20 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 	}
 	for _, ns := range pruneNS {
 		if err := svc.DeleteNamespace(ctx, ns.ID); err != nil {
-			return rep, fmt.Errorf("deleting namespace %s: %w", ns.Slug, err)
+			if err := skipped(err, "deleting namespace "+ns.Slug); err != nil {
+				return rep, fmt.Errorf("deleting namespace %s: %w", ns.Slug, err)
+			}
 		}
 	}
 	for _, sv := range pruneSV {
 		if err := svc.DeleteServer(ctx, sv.ID); err != nil {
-			return rep, fmt.Errorf("deleting server %s: %w", sv.Name, err)
+			if err := skipped(err, "deleting server "+sv.Name); err != nil {
+				return rep, fmt.Errorf("deleting server %s: %w", sv.Name, err)
+			}
 		}
+	}
+	if len(rep.Skipped) > 0 {
+		return rep, ErrSkipped
 	}
 	return rep, nil
 }

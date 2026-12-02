@@ -208,7 +208,7 @@ func run() error {
 	// the same layer as the web admin.
 	var adminMCP *adminmcp.Handler
 	if cfg.AdminMCP {
-		svc := &control.Service{Store: db, Upstreams: pool, OAuth: tokens, Reloader: gw}
+		svc := &control.Service{Store: db, Upstreams: pool, OAuth: tokens, Reloader: gw, Actor: "admin MCP"}
 		adminMCP = adminmcp.New(svc, db, adminmcp.Options{Version: version, PublicURL: cfg.PublicURL.String(), Usage: usageSource(calls, db)})
 		defer adminMCP.Close()
 		slog.Info("admin MCP endpoint enabled", "path", "/admin/mcp")

@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Fabrimat/CentralMCP/internal/control"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 )
 
@@ -115,7 +116,13 @@ type Store interface {
 	ListNamespaces(ctx context.Context) ([]*store.Namespace, error)
 	CreateNamespace(ctx context.Context, ns *store.Namespace) error
 	SetNamespaceServers(ctx context.Context, namespaceID int64, serverIDs []int64) error
+	HumanOnly(ctx context.Context) (bool, error)
 }
+
+// ErrHumanOnly refuses an import while permissions are human-only: an
+// import adds servers and namespace members, which is then reserved to a
+// person in the admin UI.
+var ErrHumanOnly = errors.New("permissions are set to human-only in the admin UI (Settings): the import is refused; add the servers there, or switch the setting off first")
 
 // Report lists what the import did (or would do), one line per decision.
 // It never contains secret values.
@@ -182,9 +189,23 @@ func unique(base string, taken map[string]bool, lower bool) string {
 // is written.
 func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, error) {
 	rep := &Report{}
+	if on, err := st.HumanOnly(ctx); err != nil || on {
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrHumanOnly
+	}
 	existingServers, err := st.ListServers(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// A server for the same upstream as one with locked rules would offer
+	// the locked tools without the rules.
+	lockedUpstream := map[string]string{}
+	for _, sv := range existingServers {
+		if control.HasLocks(sv) {
+			lockedUpstream[control.SameUpstream(sv.URL)] = sv.Name
+		}
 	}
 	existingNS, err := st.ListNamespaces(ctx)
 	if err != nil {
@@ -281,6 +302,11 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 
 		if err := sv.Validate(); err != nil {
 			rep.add("skip server %q: %v", s.Name, err)
+			delete(takenNames, name)
+			continue
+		}
+		if twin, ok := lockedUpstream[control.SameUpstream(sv.URL)]; ok {
+			rep.add("skip server %q: server %q reaches the same upstream and has locked rules; add it in the admin UI", s.Name, twin)
 			delete(takenNames, name)
 			continue
 		}

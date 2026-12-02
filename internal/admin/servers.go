@@ -93,6 +93,7 @@ func (a *Admin) loadServerRows(ctx context.Context) ([]serverRow, error) {
 // ruleRow is one access rule as the server page shows it.
 type ruleRow struct {
 	ID      int64
+	Locked  bool
 	Scope   string // "every namespace" or the namespace's slug
 	Text    string
 	Note    string
@@ -135,6 +136,10 @@ type serverView struct {
 	Rules []ruleRow
 	// Namespaces are the choices of the add-rule form's scope.
 	Namespaces []*store.Namespace
+	// KindLocked: the kind switch is locked. HumanOnly: every permission
+	// change is human-only.
+	KindLocked bool
+	HumanOnly  bool
 	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
 	// provider-specific OAuth settings.
 	LoopbackRedirect string
@@ -241,6 +246,8 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 		}
 		nss, _ := a.store.ListNamespaces(context.Background())
 		v.Namespaces = nss
+		v.KindLocked = sv.KindLocked
+		v.HumanOnly = a.svc().HumanOnly(context.Background())
 		slug := map[int64]string{}
 		for _, ns := range nss {
 			slug[ns.ID] = ns.Slug
@@ -250,7 +257,7 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 			if r.NamespaceID != 0 {
 				scope = slug[r.NamespaceID]
 			}
-			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Scope: scope, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
+			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Locked: r.Locked, Scope: scope, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
 		}
 	}
 	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth && sv.ID != 0 {
@@ -296,6 +303,7 @@ func (a *Admin) addRule(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: target, NamespaceID: nsID,
+			Locked:  r.PostFormValue("locked") == "on",
 			Pattern: r.PostFormValue("pattern"), Conditions: conds, Note: r.PostFormValue("note")})
 	}
 	a.afterRuleChange(w, r, sv, err)
@@ -313,6 +321,29 @@ func (a *Admin) deleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.afterRuleChange(w, r, sv, a.svc().RemoveRule(r.Context(), sv.ID, id))
+}
+
+// lockRule locks or unlocks a rule.
+func (a *Admin) lockRule(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	id, perr := strconv.ParseInt(r.PathValue("rid"), 10, 64)
+	if perr != nil {
+		http.NotFound(w, r)
+		return
+	}
+	a.afterRuleChange(w, r, sv, a.svc().SetRuleLocked(r.Context(), sv.ID, id, r.PostFormValue("locked") == "1"))
+}
+
+// lockKind locks or unlocks the server's kind switch.
+func (a *Admin) lockKind(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	a.afterRuleChange(w, r, sv, a.svc().SetKindLocked(r.Context(), sv.ID, r.PostFormValue("locked") == "1"))
 }
 
 // afterRuleChange goes back to the server page, showing the error of a
@@ -517,6 +548,9 @@ func (a *Admin) serverFromPath(w http.ResponseWriter, r *http.Request) (*store.S
 func formStatus(err error) int {
 	if control.Is(err, control.KindConflict) {
 		return http.StatusConflict
+	}
+	if control.Is(err, control.KindForbidden) {
+		return http.StatusForbidden
 	}
 	return http.StatusBadRequest
 }

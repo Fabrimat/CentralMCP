@@ -825,3 +825,51 @@ func TestKindSwitchThroughMCP(t *testing.T) {
 	}
 	fails(t, cs, "update_server", map[string]any{"name": "k", "block_kind": "everything"})
 }
+
+// Locked rules and the human-only setting refuse the admin MCP endpoint.
+func TestLocksRefuseTheAdminMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var out serverOut
+	ok(t, cs, "create_server", map[string]any{"name": "cu", "url": "https://cu.test/mcp", "auth_mode": "none"}, &out)
+	ctx := context.Background()
+	sv, _ := e.st.GetServerByName(ctx, "cu")
+	r := &store.Rule{ServerID: sv.ID, Target: store.RuleTool, Pattern: "get_me", Locked: true}
+	if err := e.st.CreateRule(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	var list rulesOut
+	ok(t, cs, "list_rules", map[string]any{"server": "cu"}, &list)
+	if len(list.Rules) != 1 || !list.Rules[0].Locked || list.HumanOnly {
+		t.Fatalf("list = %+v", list)
+	}
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"remove_rule", map[string]any{"server": "cu", "id": r.ID}},
+		{"set_tool_blocked", map[string]any{"server": "cu", "tool": "get_me", "blocked": false}},
+		{"delete_server", map[string]any{"name": "cu", "confirm": true}},
+		{"update_server", map[string]any{"name": "cu", "url": "https://cu.test/other"}},
+		{"create_server", map[string]any{"name": "cu2", "url": "https://cu.test/mcp", "auth_mode": "none"}},
+		{"add_rule", map[string]any{"server": "cu", "tool": "y", "locked": true}},
+	} {
+		msg := fails(t, cs, c.tool, c.args)
+		if c.tool == "set_tool_blocked" {
+			continue // the exact-name rule is locked: removing it is refused below
+		}
+		if !strings.Contains(msg, "admin UI") && c.tool != "add_rule" {
+			t.Errorf("%s: %q", c.tool, msg)
+		}
+	}
+	if err := e.st.SetHumanOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	msg := fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "z"})
+	if !strings.Contains(msg, "human-only") {
+		t.Fatalf("human-only: %q", msg)
+	}
+	if got, _ := e.st.GetServerByName(ctx, "cu"); len(got.Rules) != 1 {
+		t.Fatalf("rules changed: %+v", got.Rules)
+	}
+}

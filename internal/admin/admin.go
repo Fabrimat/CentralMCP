@@ -152,6 +152,8 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/servers/{id}/tools/block", a.setToolBlocked)
 	mux.HandleFunc("POST /admin/servers/{id}/rules", a.addRule)
 	mux.HandleFunc("POST /admin/servers/{id}/rules/{rid}/delete", a.deleteRule)
+	mux.HandleFunc("POST /admin/servers/{id}/rules/{rid}/lock", a.lockRule)
+	mux.HandleFunc("POST /admin/servers/{id}/kind-lock", a.lockKind)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/connect", a.oauthConnect)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/complete", a.oauthComplete)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/disconnect", a.oauthDisconnect)
@@ -170,6 +172,7 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("GET /admin/settings", a.settings)
 	mux.HandleFunc("GET /admin/usage", a.usage)
 	mux.HandleFunc("POST /admin/settings/keys", a.createAdminKey)
+	mux.HandleFunc("POST /admin/settings/human-only", a.setHumanOnly)
 	mux.HandleFunc("POST /admin/settings/keys/{kid}/delete", a.deleteAdminKey)
 
 	cop := http.NewCrossOriginProtection()
@@ -263,7 +266,10 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // svc returns the write layer over the admin's current collaborators.
 func (a *Admin) svc() *control.Service {
-	s := &control.Service{Store: a.store, Upstreams: a.upstreams, Reloader: a.reloader, Log: a.log}
+	// Human: every handler that writes sits behind requireSession, so the
+	// request comes from a person signed in with the admin password. This
+	// is the only place that may set it (see control/locks.go).
+	s := &control.Service{Store: a.store, Upstreams: a.upstreams, Reloader: a.reloader, Log: a.log, Human: true}
 	if a.opts.OAuth != nil {
 		s.OAuth = a.opts.OAuth
 	}

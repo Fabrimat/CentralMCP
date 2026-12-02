@@ -105,6 +105,14 @@
   <p class="hint">The tool list is not known yet: use Check now to connect the server.</p>
   {{end}}
 
+  <h3>Locks</h3>
+  <p class="hint">A locked rule can be unlocked, and so changed or removed, only here by a signed-in person: never through the admin MCP endpoint, config apply or import. While a server has a locked rule, automation also cannot delete it, change its URL, transport, authentication mode or headers, or add another server for the same upstream. {{if $s.HumanOnly}}<strong>Permissions are human-only</strong>: every permission change is reserved to this UI (Settings).{{else}}To reserve every permission change to this UI, use Settings.{{end}}</p>
+  <form method="post" action="/admin/servers/{{$s.ID}}/kind-lock">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="locked" value="{{if $s.KindLocked}}0{{else}}1{{end}}">
+    <p>Kind switch: <code>{{if $s.BlockKind}}{{$s.BlockKind}}{{else}}off{{end}}</code> {{if $s.KindLocked}}<span class="badge state-down">locked</span>{{end}}
+    <button type="submit" class="secondary">{{if $s.KindLocked}}Unlock{{else}}Lock{{end}} the kind switch</button></p>
+  </form>
+
   <h3>Prompts and resources</h3>
   {{if $s.ItemsKnown}}{{if $s.Items}}
   <table class="list">
@@ -141,14 +149,20 @@
     <tbody>
     {{range $s.Rules}}
     <tr>
-      <td><code>{{.Text}}</code>{{if .Corrupt}} <span class="badge state-down">unreadable: every tool is hidden until it is removed</span>{{end}}</td>
+      <td>{{if .Locked}}<span class="badge state-down">locked</span> {{end}}<code>{{.Text}}</code>{{if .Corrupt}} <span class="badge state-down">unreadable: every tool is hidden until it is removed</span>{{end}}</td>
       <td>{{.Scope}}</td>
       <td>{{.Note}}</td>
       <td>
+        <form method="post" action="/admin/servers/{{$s.ID}}/rules/{{.ID}}/lock">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="locked" value="{{if .Locked}}0{{else}}1{{end}}">
+          <button type="submit" class="secondary">{{if .Locked}}Unlock{{else}}Lock{{end}}</button>
+        </form>
+        {{if not .Locked}}
         <form method="post" action="/admin/servers/{{$s.ID}}/rules/{{.ID}}/delete" hx-confirm="Remove this rule?">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
           <button type="submit" class="secondary">Remove</button>
         </form>
+        {{end}}
       </td>
     </tr>
     {{end}}
@@ -180,6 +194,7 @@
     <p class="hint">A namespace is a key profile: a rule for one namespace blocks the agents that use its keys or tailnet identities, and not the others. The tool list above shows the rules of every namespace; the per-tool buttons always apply everywhere.</p>
     <label for="rule_note">Note</label>
     <input id="rule_note" name="note" maxlength="200" autocomplete="off" placeholder="why">
+    <label class="check"><input type="checkbox" name="locked"> Lock it: only a person in this UI can unlock or remove it</label>
     <div class="buttons"><button type="submit">Add rule</button></div>
   </form>
 </section>

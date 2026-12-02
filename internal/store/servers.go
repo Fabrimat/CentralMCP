@@ -92,6 +92,10 @@ type Server struct {
 	// leaves alone.
 	BlockKind  BlockKind
 	KindExcept []string
+	// KindLocked: the kind switch and its exceptions can be changed only by
+	// a person in the admin UI. It is written only by SetKindLocked;
+	// UpdateServer keeps the stored value.
+	KindLocked bool
 
 	// Rules are the server's access rules, filled in by the methods that
 	// read servers. They are written only through CreateRule and
@@ -303,6 +307,11 @@ func (s *Store) UpdateServer(ctx context.Context, sv *Server) error {
 	return nil
 }
 
+// SetKindLocked locks or unlocks a server's kind switch.
+func (s *Store) SetKindLocked(ctx context.Context, serverID int64, locked bool) error {
+	return affected(s.db.ExecContext(ctx, "UPDATE servers SET kind_locked = ? WHERE id = ?", locked, serverID))
+}
+
 // DeleteServer removes a server. Its namespace mappings and OAuth state are
 // removed with it.
 // Its access rules are removed too, in the same transaction.
@@ -324,7 +333,7 @@ func (s *Store) DeleteServer(ctx context.Context, id int64) error {
 const serverColumns = `s.id, s.name, s.url, s.transport, s.auth_mode, s.static_bearer_enc,
 	s.static_headers_enc, s.oauth_client_id, s.oauth_client_secret_enc, s.oauth_scopes,
 	s.enabled, s.created_at, s.updated_at, s.oauth_redirect_uri, s.oauth_authorize_params, s.tool_timeout,
-	s.tools_allow, s.tools_deny, s.redact_results, s.redact_keys, s.block_kind, s.kind_except`
+	s.tools_allow, s.tools_deny, s.redact_results, s.redact_keys, s.block_kind, s.kind_except, s.kind_locked`
 
 // GetServer returns the server with the given ID.
 func (s *Store) GetServer(ctx context.Context, id int64) (*Server, error) {
@@ -377,7 +386,7 @@ func (s *Store) scanServer(row rowScanner) (*Server, error) {
 	err := row.Scan(&sv.ID, &sv.Name, &sv.URL, &sv.Transport, &sv.AuthMode, &bearer,
 		&headers, &sv.OAuthClientID, &clientSecret, &sv.OAuthScopes,
 		&sv.Enabled, &created, &updated, &sv.OAuthRedirectURI, &params, &sv.ToolTimeout,
-		&allow, &deny, &sv.RedactResults, &redactKeys, &sv.BlockKind, &kindExcept)
+		&allow, &deny, &sv.RedactResults, &redactKeys, &sv.BlockKind, &kindExcept, &sv.KindLocked)
 	if err != nil {
 		return nil, mapErr(err)
 	}
