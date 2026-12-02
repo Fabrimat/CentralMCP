@@ -308,3 +308,36 @@ func TestResourceRuleSpellings(t *testing.T) {
 		}
 	}
 }
+
+func TestNamespaceScopedRules(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	sv := &Server{Name: "tt", URL: "https://t.test/mcp", Transport: TransportStreamableHTTP, AuthMode: AuthNone, Enabled: true}
+	if err := s.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	ns := &Namespace{Slug: "bots", Name: "bots"}
+	if err := s.CreateNamespace(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateRule(ctx, &Rule{ServerID: sv.ID, NamespaceID: ns.ID, Target: RuleTool, Pattern: "get_me"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateRule(ctx, &Rule{ServerID: sv.ID, NamespaceID: 999, Target: RuleTool, Pattern: "x"}); err == nil {
+		t.Fatal("a rule for a missing namespace was stored")
+	}
+	got, _ := s.GetServer(ctx, sv.ID)
+	if len(got.Rules) != 1 || got.Rules[0].NamespaceID != ns.ID {
+		t.Fatalf("rules = %+v", got.Rules)
+	}
+	if NewAccessFor(got, ns.ID).ToolExposed("get_me") || !NewAccessFor(got, ns.ID+1).ToolExposed("get_me") ||
+		!NewAccessFor(got, 0).ToolExposed("get_me") || NewAccess(got).ToolExposed("get_me") {
+		t.Fatal("scoping")
+	}
+	if err := s.DeleteNamespace(ctx, ns.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetServer(ctx, sv.ID); len(got.Rules) != 0 {
+		t.Fatalf("the namespace's rules outlived it: %+v", got.Rules)
+	}
+}

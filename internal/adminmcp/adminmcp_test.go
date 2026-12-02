@@ -789,6 +789,14 @@ func TestRuleToolsThroughMCP(t *testing.T) {
 	}
 	ok(t, cs, "remove_rule", map[string]any{"server": "cu", "id": pr.ID}, nil)
 	fails(t, cs, "add_rule", map[string]any{"server": "cu", "target": "nope", "tool": "x"})
+	ok(t, cs, "create_namespace", map[string]any{"slug": "bots", "name": "Bots"}, nil)
+	var scoped ruleInfo
+	ok(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "x", "namespace": "bots"}, &scoped)
+	if scoped.Namespace != "bots" {
+		t.Fatalf("scoped %+v", scoped)
+	}
+	ok(t, cs, "remove_rule", map[string]any{"server": "cu", "id": scoped.ID}, nil)
+	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "x", "namespace": "nope"})
 	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "x", "conditions": []any{map[string]any{"path": "", "values": []string{"a"}}}})
 	fails(t, cs, "remove_rule", map[string]any{"server": "cu", "id": 999})
 	ok(t, cs, "set_tool_blocked", map[string]any{"server": "cu", "tool": "get_me", "blocked": false}, nil)

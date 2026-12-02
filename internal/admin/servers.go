@@ -93,6 +93,7 @@ func (a *Admin) loadServerRows(ctx context.Context) ([]serverRow, error) {
 // ruleRow is one access rule as the server page shows it.
 type ruleRow struct {
 	ID      int64
+	Scope   string // "every namespace" or the namespace's slug
 	Text    string
 	Note    string
 	Corrupt bool
@@ -132,6 +133,8 @@ type serverView struct {
 	ItemsKnown bool
 	// Rules are the server's access rules.
 	Rules []ruleRow
+	// Namespaces are the choices of the add-rule form's scope.
+	Namespaces []*store.Namespace
 	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
 	// provider-specific OAuth settings.
 	LoopbackRedirect string
@@ -236,8 +239,18 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 		if items, known, err := a.svc().ServerItems(context.Background(), sv.ID); err == nil {
 			v.Items, v.ItemsKnown = items, known
 		}
+		nss, _ := a.store.ListNamespaces(context.Background())
+		v.Namespaces = nss
+		slug := map[int64]string{}
+		for _, ns := range nss {
+			slug[ns.ID] = ns.Slug
+		}
 		for _, r := range sv.Rules {
-			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
+			scope := "every namespace"
+			if r.NamespaceID != 0 {
+				scope = slug[r.NamespaceID]
+			}
+			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Scope: scope, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
 		}
 	}
 	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth && sv.ID != 0 {
@@ -275,7 +288,14 @@ func (a *Admin) addRule(w http.ResponseWriter, r *http.Request) {
 		if target == "" {
 			target = store.RuleTool
 		}
-		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: target,
+		var nsID int64
+		if v := r.PostFormValue("namespace"); v != "" {
+			nsID, _ = strconv.ParseInt(v, 10, 64)
+			if nsID <= 0 {
+				nsID = -1 // not a namespace: refused below
+			}
+		}
+		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: target, NamespaceID: nsID,
 			Pattern: r.PostFormValue("pattern"), Conditions: conds, Note: r.PostFormValue("note")})
 	}
 	a.afterRuleChange(w, r, sv, err)

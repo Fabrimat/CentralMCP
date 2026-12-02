@@ -20,11 +20,18 @@ type ruleInfo struct {
 	Pattern    string          `json:"pattern" jsonschema:"glob over upstream tool or prompt names, or resource URIs"`
 	Conditions []conditionInfo `json:"conditions,omitempty" jsonschema:"all must hold for a call to be refused; none: the tool is blocked and hidden"`
 	Note       string          `json:"note,omitempty"`
+	Namespace  string          `json:"namespace,omitempty" jsonschema:"the namespace (key profile) the rule applies in; empty: every namespace"`
 	Corrupt    bool            `json:"corrupt,omitempty" jsonschema:"the stored rule is unreadable: every tool of the server is hidden until it is removed"`
 }
 
-func toRuleInfo(r store.Rule) ruleInfo {
+func (h *Handler) toRuleInfo(ctx context.Context, r store.Rule) ruleInfo {
 	out := ruleInfo{ID: r.ID, Target: string(r.Target), Pattern: r.Pattern, Note: r.Note, Corrupt: r.Corrupt()}
+	if r.NamespaceID != 0 {
+		out.Namespace = fmt.Sprintf("#%d", r.NamespaceID)
+		if ns, err := h.svc.Store.GetNamespace(ctx, r.NamespaceID); err == nil {
+			out.Namespace = ns.Slug
+		}
+	}
 	for _, c := range r.Conditions {
 		out.Conditions = append(out.Conditions, conditionInfo{Path: c.Path, NotIn: c.NotIn, Values: nonNil(c.Values)})
 	}
@@ -45,6 +52,7 @@ type addRuleIn struct {
 	Tool       string          `json:"tool" jsonschema:"glob over upstream tool or prompt names (without the server prefix), e.g. clickup_execute_operator or delete_*, or over resource URIs (templates match by their URI template)"`
 	Conditions []conditionInfo `json:"conditions,omitempty" jsonschema:"argument conditions, all of which must hold for a call to be refused. Omit to block the tool outright, which also hides it"`
 	Note       string          `json:"note,omitempty" jsonschema:"why the rule exists"`
+	Namespace  string          `json:"namespace,omitempty" jsonschema:"slug of the namespace (key profile) the rule applies in; omit for every namespace"`
 }
 
 type removeRuleIn struct {
@@ -72,7 +80,7 @@ func (h *Handler) registerRuleTools() {
 			}
 			out := rulesOut{Rules: []ruleInfo{}}
 			for _, r := range rules {
-				out.Rules = append(out.Rules, toRuleInfo(r))
+				out.Rules = append(out.Rules, h.toRuleInfo(ctx, r))
 			}
 			return out, fmt.Sprintf("%d rules.", len(out.Rules)), nil
 		})
@@ -89,6 +97,13 @@ func (h *Handler) registerRuleTools() {
 				target = store.RuleTool
 			}
 			ri := control.RuleInput{Target: target, Pattern: in.Tool, Note: in.Note}
+			if in.Namespace != "" {
+				ns, err := h.svc.NamespaceBySlug(ctx, in.Namespace)
+				if err != nil {
+					return ruleInfo{}, "", err
+				}
+				ri.NamespaceID = ns.ID
+			}
 			for _, c := range in.Conditions {
 				ri.Conditions = append(ri.Conditions, store.Condition{Path: c.Path, NotIn: c.NotIn, Values: c.Values})
 			}
@@ -97,9 +112,9 @@ func (h *Handler) registerRuleTools() {
 				return ruleInfo{}, "", err
 			}
 			if err != nil {
-				return toRuleInfo(*r), "", err
+				return h.toRuleInfo(ctx, *r), "", err
 			}
-			return toRuleInfo(*r), fmt.Sprintf("Added %s.", r.Describe()), nil
+			return h.toRuleInfo(ctx, *r), fmt.Sprintf("Added %s.", r.Describe()), nil
 		})
 
 	tool(h, "remove_rule",

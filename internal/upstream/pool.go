@@ -94,12 +94,50 @@ type Pool struct {
 // called and which keys of the results are redacted. It is kept apart from
 // the upstream's config because changing it must not restart the session.
 type policy struct {
+	// access applies every rule of the server, for callers that name no
+	// namespace (the admin test). shared applies the rules of every
+	// namespace, for a namespace that has none of its own; byNS has the
+	// policy of each namespace that has rules of its own.
 	access   *store.Access
+	shared   *store.Access
+	byNS     map[int64]*store.Access
 	redactor *resultRedactor // nil: results are returned as they are
 }
 
+// accessFor is the policy for a call: the namespace's own when the context
+// names one, every rule otherwise.
+func (pol *policy) accessFor(ctx context.Context) *store.Access {
+	id, ok := NamespaceFrom(ctx)
+	if !ok {
+		return pol.access
+	}
+	if a := pol.byNS[id]; a != nil {
+		return a
+	}
+	return pol.shared
+}
+
+type namespaceKey struct{}
+
+// WithNamespace marks a context as a call made through a namespace, so the
+// pool applies that namespace's access rules.
+func WithNamespace(ctx context.Context, namespaceID int64) context.Context {
+	return context.WithValue(ctx, namespaceKey{}, namespaceID)
+}
+
+// NamespaceFrom returns the namespace a context was marked with.
+func NamespaceFrom(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(namespaceKey{}).(int64)
+	return id, ok
+}
+
 func (p *Pool) newPolicy(sv *store.Server) *policy {
-	pol := &policy{access: store.NewAccess(sv)}
+	pol := &policy{access: store.NewAccess(sv), shared: store.NewAccessFor(sv, 0), byNS: map[int64]*store.Access{}}
+	for _, r := range sv.Rules {
+		if r.NamespaceID != 0 && pol.byNS[r.NamespaceID] == nil {
+			pol.byNS[r.NamespaceID] = store.NewAccessFor(sv, r.NamespaceID)
+		}
+	}
 	if sv.RedactResults {
 		pol.redactor = newResultRedactor(sv.RedactKeys)
 		pol.redactor.log, pol.redactor.server = p.log, sv.Name
@@ -229,7 +267,7 @@ func (p *Pool) CachedCatalog(serverID int64) (Catalog, bool) {
 // GetPrompt gets a prompt from a server, with the same error handling as
 // CallTool.
 func (p *Pool) GetPrompt(ctx context.Context, serverID int64, params *mcp.GetPromptParams) (*mcp.GetPromptResult, error) {
-	if pol := p.toolPolicy(serverID); pol == nil || !pol.access.PromptExposed(params.Name) {
+	if pol := p.toolPolicy(serverID); pol == nil || !pol.accessFor(ctx).PromptExposed(params.Name) {
 		if pol == nil {
 			return nil, ErrUnknownServer
 		}
@@ -251,7 +289,7 @@ func (p *Pool) GetPrompt(ctx context.Context, serverID int64, params *mcp.GetPro
 // ReadResource reads a resource from a server, with the same error
 // handling as CallTool.
 func (p *Pool) ReadResource(ctx context.Context, serverID int64, params *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
-	if pol := p.toolPolicy(serverID); pol == nil || !pol.access.ResourceExposed(params.URI) {
+	if pol := p.toolPolicy(serverID); pol == nil || !pol.accessFor(ctx).ResourceExposed(params.URI) {
 		if pol == nil {
 			return nil, ErrUnknownServer
 		}
@@ -501,7 +539,8 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	}
 	// The last line of defence of the tool filter: whatever registered the
 	// call, a tool the server's configuration hides is never forwarded.
-	if b := pol.access.CheckCall(params.Name, params.Arguments); b != nil {
+	acc := pol.accessFor(ctx)
+	if b := acc.CheckCall(params.Name, params.Arguments); b != nil {
 		if b.Rule == nil {
 			return nil, ErrToolDisabled
 		}
@@ -521,7 +560,7 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	if err != nil {
 		return nil, err
 	}
-	if pol.access.KindActive() {
+	if acc.KindActive() {
 		// The kind switch needs the tool's annotations, from the list of
 		// the session the call goes to. A tool missing from it has none.
 		var hints store.ToolHints
@@ -531,7 +570,7 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 				break
 			}
 		}
-		if !pol.access.KindAllows(params.Name, hints) {
+		if !acc.KindAllows(params.Name, hints) {
 			return nil, ErrToolDisabled
 		}
 	}

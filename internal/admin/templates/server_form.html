@@ -137,11 +137,12 @@
   <h3>Rules</h3>
   {{if $s.Rules}}
   <table class="list">
-    <thead><tr><th>Rule</th><th>Note</th><th></th></tr></thead>
+    <thead><tr><th>Rule</th><th>Applies in</th><th>Note</th><th></th></tr></thead>
     <tbody>
     {{range $s.Rules}}
     <tr>
       <td><code>{{.Text}}</code>{{if .Corrupt}} <span class="badge state-down">unreadable: every tool is hidden until it is removed</span>{{end}}</td>
+      <td>{{.Scope}}</td>
       <td>{{.Note}}</td>
       <td>
         <form method="post" action="/admin/servers/{{$s.ID}}/rules/{{.ID}}/delete" hx-confirm="Remove this rule?">
@@ -171,6 +172,12 @@
     <label for="rule_conditions">Block only calls where (optional)</label>
     <textarea id="rule_conditions" name="conditions" rows="3" autocomplete="off" placeholder="model in automation&#10;operator in delete, delete_many"></textarea>
     <p class="hint">Tools only. One condition per line, all must hold: <code>argument in value, value</code> blocks those values; <code>argument not in value, value</code> allows only those values and blocks the rest, a missing argument included. Nested arguments are written <code>body.type</code>. Values ignore case and accept <code>*</code>. Empty blocks the whole tool.</p>
+    <label for="rule_namespace">Applies in</label>
+    <select id="rule_namespace" name="namespace">
+      <option value="" selected>Every namespace</option>
+      {{range $s.Namespaces}}<option value="{{.ID}}">{{.Slug}}</option>{{end}}
+    </select>
+    <p class="hint">A namespace is a key profile: a rule for one namespace blocks the agents that use its keys or tailnet identities, and not the others. The tool list above shows the rules of every namespace; the per-tool buttons always apply everywhere.</p>
     <label for="rule_note">Note</label>
     <input id="rule_note" name="note" maxlength="200" autocomplete="off" placeholder="why">
     <div class="buttons"><button type="submit">Add rule</button></div>

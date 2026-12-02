@@ -20,6 +20,8 @@ type RuleInput struct {
 	Pattern    string
 	Conditions []store.Condition
 	Note       string
+	// NamespaceID limits the rule to one namespace; 0 is every namespace.
+	NamespaceID int64
 }
 
 // ListRules returns a server's access rules.
@@ -42,8 +44,13 @@ func (s *Service) AddRule(ctx context.Context, serverID int64, in RuleInput) (*s
 	if in.Target == "" {
 		in.Target = store.RuleTool
 	}
+	if in.NamespaceID != 0 {
+		if _, err := s.Store.GetNamespace(ctx, in.NamespaceID); err != nil {
+			return nil, fromStore(err)
+		}
+	}
 	r := &store.Rule{ServerID: serverID, Target: in.Target, Pattern: strings.TrimSpace(in.Pattern),
-		Conditions: in.Conditions, Note: strings.TrimSpace(in.Note)}
+		Conditions: in.Conditions, Note: strings.TrimSpace(in.Note), NamespaceID: in.NamespaceID}
 	if err := s.Store.CreateRule(ctx, r); err != nil {
 		return nil, fromStore(err)
 	}
@@ -103,7 +110,7 @@ func (s *Service) SetBlocked(ctx context.Context, serverID int64, target store.R
 	}
 	var exact []store.Rule
 	for _, r := range rules {
-		if r.Target == target && r.Whole() && r.Pattern == pattern {
+		if r.Target == target && r.Whole() && r.Pattern == pattern && r.NamespaceID == 0 {
 			exact = append(exact, r)
 		}
 	}
@@ -153,11 +160,13 @@ func (s *Service) ServerItems(ctx context.Context, serverID int64) (items []Item
 	if !ok {
 		return nil, false, nil
 	}
-	acc := store.NewAccess(sv)
+	// The status in every namespace: rules scoped to one namespace are
+	// listed with the rules, not reflected here.
+	acc := store.NewAccessFor(sv, 0)
 	exact := func(target store.RuleTarget, name string) bool {
 		p := ToolPattern(name)
 		for _, r := range sv.Rules {
-			if r.Target == target && r.Whole() && r.Pattern == p {
+			if r.Target == target && r.Whole() && r.Pattern == p && r.NamespaceID == 0 {
 				return true
 			}
 		}
@@ -235,13 +244,16 @@ func (s *Service) ServerTools(ctx context.Context, serverID int64) (tools []Tool
 	if list == nil && !live {
 		return nil, false, false, nil
 	}
-	acc := store.NewAccess(sv)
+	// The status in every namespace: rules scoped to one namespace are
+	// listed with the rules, not reflected here.
+	acc := store.NewAccessFor(sv, 0)
+	every := store.NewAccess(sv)
 	for _, t := range list {
 		if t == nil {
 			continue
 		}
 		hints := upstream.Hints(t)
-		st := ToolStatus{Name: t.Name, Description: t.Description, Rules: acc.ToolRules(t.Name),
+		st := ToolStatus{Name: t.Name, Description: t.Description, Rules: every.ToolRules(t.Name),
 			Exposed: acc.ToolExposed(t.Name) && acc.KindAllows(t.Name, hints)}
 		if a := t.Annotations; a != nil {
 			ro := a.ReadOnlyHint
@@ -250,7 +262,7 @@ func (s *Service) ServerTools(ctx context.Context, serverID int64) (tools []Tool
 		}
 		pattern := ToolPattern(t.Name)
 		for _, r := range sv.Rules {
-			if r.Target == store.RuleTool && r.Whole() && r.Pattern == pattern {
+			if r.Target == store.RuleTool && r.Whole() && r.Pattern == pattern && r.NamespaceID == 0 {
 				st.BlockedByRule = true
 			}
 		}

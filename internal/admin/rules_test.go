@@ -124,3 +124,37 @@ func TestPromptAndResourceRulesForm(t *testing.T) {
 		t.Fatalf("conditions on a prompt rule: %d", resp.StatusCode)
 	}
 }
+
+func TestRuleScopeForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	sv := &store.Server{Name: "s", URL: "https://s.test/mcp", Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true}
+	if err := e.store().CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	ns := &store.Namespace{Slug: "bots", Name: "Bots"}
+	if err := e.store().CreateNamespace(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	path := "/admin/servers/" + itoa(sv.ID)
+	_, body := e.get(path)
+	if !strings.Contains(body, `<option value="`+itoa(ns.ID)+`">bots</option>`) {
+		t.Fatalf("no namespace choice: %s", body)
+	}
+	e.post(path+"/rules", url.Values{"pattern": {"get_me"}, "namespace": {itoa(ns.ID)}})
+	got, _ := e.store().GetServer(ctx, sv.ID)
+	if len(got.Rules) != 1 || got.Rules[0].NamespaceID != ns.ID {
+		t.Fatalf("rules = %+v", got.Rules)
+	}
+	_, body = e.get(path)
+	if !strings.Contains(body, "<td>bots</td>") {
+		t.Fatalf("scope not shown: %s", body)
+	}
+	resp, _ := e.post(path+"/rules", url.Values{"pattern": {"x"}, "namespace": {"999"}})
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusSeeOther {
+		if g, _ := e.store().GetServer(ctx, sv.ID); len(g.Rules) != 1 {
+			t.Fatalf("a rule for a missing namespace was stored: %+v", g.Rules)
+		}
+	}
+}

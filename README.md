@@ -103,6 +103,10 @@ operator in delete, delete_many
 - The tool stays listed; a refused call returns a tool error naming the rule (`blocked by the gateway's rule 3 (tool clickup_execute_operator when operator in delete)`). It is reported as `blocked` in the metrics and the call log.
 - Rules are enforced in the upstream pool, so they cover direct calls, lazy `call_tool` and the admin `test_tool`. A rule that cannot be read back (a hand-edited row) hides every tool of its server until it is removed.
 
+### Rules for one key profile
+
+A rule applies in every namespace, or only in one (the **Applies in** select of the add-rule form, `namespace` in `add_rule`). A namespace is a key profile (`default`, `ops`, `bots`): its rules block the agents that use its API keys or tailnet identities, and not the agents of another namespace on the same server. Calls that name no namespace, such as the admin `test_tool`, get every rule of the server. The tool filter and the kind switch stay per server. There is no rule per single API key: keys of one namespace share its rules, so give an agent that needs different limits a namespace of its own.
+
 ### Prompts and resources
 
 Rules block prompts and resources the same way, without conditions. In the add-rule form pick **Resources (URI)** or **Prompts**; the section also lists the prompts, resources and resource templates of a connected server with a Block button each.
