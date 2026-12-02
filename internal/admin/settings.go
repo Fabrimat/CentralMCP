@@ -17,6 +17,8 @@ type settingsView struct {
 	// MCPEnabled says whether the admin MCP endpoint is switched on.
 	MCPEnabled bool
 	Endpoint   string
+	// HumanOnly: every permission change is reserved to this UI.
+	HumanOnly bool
 }
 
 func (a *Admin) settingsView(r *http.Request) (*settingsView, error) {
@@ -27,6 +29,7 @@ func (a *Admin) settingsView(r *http.Request) (*settingsView, error) {
 	return &settingsView{
 		Keys:       keys,
 		MCPEnabled: a.opts.AdminMCP,
+		HumanOnly:  a.svc().HumanOnly(r.Context()),
 		Endpoint:   strings.TrimRight(a.opts.PublicURL, "/") + "/admin/mcp",
 	}, nil
 }
@@ -81,6 +84,15 @@ func (a *Admin) deleteAdminKey(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		a.fail(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+}
+
+// setHumanOnly switches "permissions are human-only".
+func (a *Admin) setHumanOnly(w http.ResponseWriter, r *http.Request) {
+	if err := a.svc().SetHumanOnly(r.Context(), r.PostFormValue("on") == "1"); err != nil {
 		a.fail(w, r, err)
 		return
 	}

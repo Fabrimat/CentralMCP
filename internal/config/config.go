@@ -28,8 +28,11 @@ type Config struct {
 	// SecretKey encrypts secrets at rest (bearer tokens, OAuth tokens).
 	// 32 bytes, base64 encoded in the environment.
 	SecretKey []byte
-	// AdminPassword protects the admin UI.
-	AdminPassword string
+	// AdminPassword protects the admin UI. AdminPasswordHash is the
+	// alternative: a bcrypt hash of the password, so the password itself is
+	// not in the environment. Exactly one of them is set.
+	AdminPassword     string
+	AdminPasswordHash string
 	// LazyConnect opens upstream sessions on first use instead of when a
 	// server is added or changed.
 	LazyConnect bool
@@ -43,6 +46,10 @@ type Config struct {
 	// provider fetches <PublicURL>/oauth/client-metadata.json itself, so
 	// that path must be reachable by it.
 	OAuthCIMD bool
+	// OAuthAllowPrivate lets the OAuth flows of every server reach private
+	// and tailnet addresses (CENTRALMCP_OAUTH_ALLOW_PRIVATE). Default off;
+	// a server can also opt in by itself.
+	OAuthAllowPrivate bool
 	// AdminMCP turns on the admin MCP endpoint at /admin/mcp. Default off.
 	AdminMCP bool
 	// Metrics serves /metrics (Prometheus text format) on the private
@@ -88,9 +95,10 @@ func Load() (*Config, error) {
 
 func load(getenv func(string) string) (*Config, error) {
 	cfg := &Config{
-		Addr:          valueOr(getenv("CENTRALMCP_ADDR"), ":8080"),
-		DataDir:       valueOr(getenv("CENTRALMCP_DATA_DIR"), "/data"),
-		AdminPassword: getenv("CENTRALMCP_ADMIN_PASSWORD"),
+		Addr:              valueOr(getenv("CENTRALMCP_ADDR"), ":8080"),
+		DataDir:           valueOr(getenv("CENTRALMCP_DATA_DIR"), "/data"),
+		AdminPassword:     getenv("CENTRALMCP_ADMIN_PASSWORD"),
+		AdminPasswordHash: strings.TrimSpace(getenv("CENTRALMCP_ADMIN_PASSWORD_HASH")),
 	}
 
 	var errs []error
@@ -101,6 +109,14 @@ func load(getenv func(string) string) (*Config, error) {
 			errs = append(errs, fmt.Errorf("CENTRALMCP_OAUTH_CIMD must be true or false, got %q", v))
 		}
 		cfg.OAuthCIMD = b
+	}
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_OAUTH_ALLOW_PRIVATE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_OAUTH_ALLOW_PRIVATE must be true or false, got %q", v))
+		}
+		cfg.OAuthAllowPrivate = b
 	}
 
 	if v := strings.TrimSpace(getenv("CENTRALMCP_ADMIN_MCP")); v != "" {
@@ -252,8 +268,16 @@ func load(getenv func(string) string) (*Config, error) {
 		}
 	}
 
-	if cfg.AdminPassword == "" {
-		errs = append(errs, errors.New("CENTRALMCP_ADMIN_PASSWORD is required"))
+	switch {
+	case cfg.AdminPassword != "" && cfg.AdminPasswordHash != "":
+		errs = append(errs, errors.New("set CENTRALMCP_ADMIN_PASSWORD or CENTRALMCP_ADMIN_PASSWORD_HASH, not both"))
+	case cfg.AdminPasswordHash != "":
+		// The hash is not quoted: it is a secret too.
+		if err := ValidatePasswordHash(cfg.AdminPasswordHash); err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_ADMIN_PASSWORD_HASH: %w", err))
+		}
+	case cfg.AdminPassword == "":
+		errs = append(errs, errors.New("CENTRALMCP_ADMIN_PASSWORD (or CENTRALMCP_ADMIN_PASSWORD_HASH) is required"))
 	}
 
 	if err := errors.Join(errs...); err != nil {

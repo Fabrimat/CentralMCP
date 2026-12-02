@@ -21,6 +21,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
@@ -1128,8 +1129,8 @@ func TestToolFilterForm(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, body = e.get(path)
-	if !strings.Contains(body, "2 hidden by the filter") || !strings.Contains(body, "<code>get_me</code> <span") ||
-		strings.Contains(body, "<code>get_task</code> <span") {
+	if !strings.Contains(body, "3 tools, 2 hidden, from the last-known-good list") ||
+		strings.Count(body, "hidden by the tool filter") != 2 || strings.Count(body, `<span class="badge state-ok">allowed</span>`) != 1 {
 		t.Fatalf("hidden markers wrong: %s", body)
 	}
 	if !strings.Contains(body, "list_*\nget_*\ntrack_task") {
@@ -1190,5 +1191,20 @@ func TestRequestBodyLimit(t *testing.T) {
 	}
 
 	// Normal forms still work.
+	e.login()
+}
+
+// A bcrypt hash can replace the plain password; the plain one keeps working
+// when no hash is set (every other test).
+func TestLoginWithPasswordHash(t *testing.T) {
+	h, err := config.HashPassword("correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnvWith(t, func(o *Options, _ *store.Store) { o.Password, o.PasswordHash = "", h })
+	resp, _ := e.do(e.client, "POST", "/admin/login", url.Values{"password": {"wrong"}}, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password: %d", resp.StatusCode)
+	}
 	e.login()
 }

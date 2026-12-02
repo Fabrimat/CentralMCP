@@ -89,10 +89,21 @@ func (s *Store) UpdateNamespace(ctx context.Context, ns *Namespace) error {
 		ns.Slug, ns.Name, boolInt(ns.KeepUnavailableTools), boolInt(ns.LazyTools), ns.Description, ns.ID))
 }
 
-// DeleteNamespace removes a namespace together with its server mappings and
-// API keys.
+// DeleteNamespace removes a namespace together with its server mappings,
+// API keys and the access rules scoped to it, in one transaction.
 func (s *Store) DeleteNamespace(ctx context.Context, id int64) error {
-	return affected(s.db.ExecContext(ctx, "DELETE FROM namespaces WHERE id = ?", id))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM access_rules WHERE namespace_id = ?", id); err != nil {
+		return err
+	}
+	if err := affected(tx.ExecContext(ctx, "DELETE FROM namespaces WHERE id = ?", id)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetNamespace returns the namespace with the given ID.
@@ -191,5 +202,5 @@ func (s *Store) ListNamespaceServers(ctx context.Context, namespaceID int64) ([]
 	if err != nil {
 		return nil, err
 	}
-	return s.scanServers(rows)
+	return s.scanServers(ctx, rows)
 }

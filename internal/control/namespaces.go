@@ -32,6 +32,13 @@ type NamespaceInput struct {
 func (s *Service) CreateNamespace(ctx context.Context, in NamespaceInput) (*store.Namespace, error) {
 	ns := &store.Namespace{KeepUnavailableTools: true}
 	applyNamespace(ns, in)
+	if in.Servers != nil && len(*in.Servers) > 0 {
+		if err := s.guardProfiles(ctx, "creating namespace "+ns.Slug+" with servers"); err != nil {
+			return ns, err
+		}
+	} else if err := s.guardPermission(ctx, "creating namespace "+ns.Slug); err != nil {
+		return ns, err
+	}
 	if err := s.Store.CreateNamespace(ctx, ns); err != nil {
 		return ns, fromStore(err)
 	}
@@ -74,6 +81,11 @@ func (s *Service) UpdateNamespace(ctx context.Context, id int64, in NamespaceInp
 	}
 	updated := *ns
 	applyNamespace(&updated, in)
+	if in.Servers != nil {
+		if err := s.guardMembers(ctx, ns, *in.Servers); err != nil {
+			return ns, err
+		}
+	}
 	if err := s.Store.UpdateNamespace(ctx, &updated); err != nil {
 		return ns, fromStore(err)
 	}
@@ -90,10 +102,53 @@ func (s *Service) UpdateNamespace(ctx context.Context, id int64, in NamespaceInp
 
 // DeleteNamespace removes a namespace with its keys.
 func (s *Service) DeleteNamespace(ctx context.Context, id int64) error {
+	ns, err := s.Store.GetNamespace(ctx, id)
+	if err != nil {
+		return fromStore(err)
+	}
+	if err := s.guardPermission(ctx, "deleting namespace "+ns.Slug); err != nil {
+		return err
+	}
+	if !s.Human {
+		all, err := s.Store.ListServers(ctx)
+		if err != nil {
+			return fromStore(err)
+		}
+		for _, sv := range all {
+			for _, r := range sv.Rules {
+				if r.Locked && r.NamespaceID == id {
+					return s.refuse("deleting namespace "+ns.Slug, "Locked rules apply to it.")
+				}
+			}
+		}
+	}
 	if err := s.Store.DeleteNamespace(ctx, id); err != nil {
 		return fromStore(err)
 	}
 	return s.reload(ctx)
+}
+
+// guardMembers checks a new member list: adding servers to a namespace is
+// a profile change (see guardProfiles); removing them only takes access
+// away and is always allowed.
+func (s *Service) guardMembers(ctx context.Context, ns *store.Namespace, ids []int64) error {
+	if s.Human {
+		return nil
+	}
+	current, err := s.Store.ListNamespaceServers(ctx, ns.ID)
+	if err != nil {
+		return fromStore(err)
+	}
+	have := map[int64]bool{}
+	for _, sv := range current {
+		have[sv.ID] = true
+	}
+	for _, id := range ids {
+		if !have[id] {
+			return s.guardProfiles(ctx, "adding servers to namespace "+ns.Slug)
+		}
+	}
+	return nil
 }
 
 // NamespaceBySlug returns a stored namespace.
@@ -112,6 +167,9 @@ func (s *Service) NamespaceBySlug(ctx context.Context, slug string) (*store.Name
 // and cannot be retrieved again. Keys need no gateway reload: they are
 // checked against the store per request.
 func (s *Service) CreateAPIKey(ctx context.Context, namespaceID int64, name string) (*store.APIKey, string, error) {
+	if err := s.guardProfiles(ctx, "creating an API key"); err != nil {
+		return nil, "", err
+	}
 	k, plain, err := s.Store.CreateAPIKey(ctx, namespaceID, strings.TrimSpace(name))
 	if err != nil {
 		return nil, "", fromStore(err)
@@ -135,6 +193,9 @@ func (s *Service) RevokeAPIKey(ctx context.Context, namespaceID, keyID int64) er
 // the namespace without a key, on the tailnet listener. The gateway reads
 // the mappings per request, so no reload is needed.
 func (s *Service) AddNamespaceIdentity(ctx context.Context, namespaceID int64, identity string) error {
+	if err := s.guardProfiles(ctx, "mapping a tailnet identity"); err != nil {
+		return err
+	}
 	return fromStore(s.Store.AddNamespaceIdentity(ctx, namespaceID, identity))
 }
 
