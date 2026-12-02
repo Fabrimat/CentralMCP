@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
@@ -27,6 +28,20 @@ type member struct {
 	enabled bool
 	// toolTimeout is the per-call timeout, 0 for none.
 	toolTimeout time.Duration
+	// access is the server's tool filter and access rules, over upstream
+	// names.
+	access *store.Access
+}
+
+// exposes reports whether the tool filter and the access rules let the
+// upstream tool through. Rules with conditions do not hide a tool; they
+// are checked per call.
+func (m member) exposes(tool string) bool { return m.access.ToolExposed(tool) }
+
+// offers is exposes plus the kind switch, which needs the tool's
+// annotations: it decides what reconcile lists.
+func (m member) offers(t *mcp.Tool) bool {
+	return m.access.ToolExposed(t.Name) && m.access.KindAllows(t.Name, upstream.Hints(t))
 }
 
 // registered is a tool currently exposed on the namespace server.
@@ -188,7 +203,9 @@ func (ns *namespace) warmBeforeList(next mcp.MethodHandler) mcp.MethodHandler {
 		case "tools/list", "prompts/list", "resources/list", "resources/templates/list":
 			ns.warm(ctx)
 		case "tools/call":
-			if res := ns.unavailableTool(req); res != nil {
+			start := time.Now()
+			if res, server, tool, outcome := ns.unavailableTool(req); res != nil {
+				ns.observe(ctx, 0, server, tool, start, outcome)
 				return res, nil
 			}
 		case "resources/read":
@@ -209,37 +226,54 @@ func (ns *namespace) warmBeforeList(next mcp.MethodHandler) mcp.MethodHandler {
 // member but currently has no tools registered (it is down, disabled or
 // not authorized). Clients that ignore list-changed get a clear tool error
 // instead of "unknown tool".
-func (ns *namespace) unavailableTool(req mcp.Request) *mcp.CallToolResult {
+func (ns *namespace) unavailableTool(req mcp.Request) (res *mcp.CallToolResult, server, tool string, outcome Outcome) {
 	call, ok := req.(*mcp.CallToolRequest)
 	if !ok || call.Params == nil {
-		return nil
+		return nil, "", "", ""
 	}
 	name := call.Params.Name
 	ns.recMu.Lock()
 	_, registeredNow := ns.items["tool:"+name]
 	ns.recMu.Unlock()
 	if registeredNow {
-		return nil
+		return nil, "", "", ""
 	}
 	return ns.unavailableByName(name)
 }
 
+// disabledResult is the tool error for a tool the server's tool filter
+// hides. It names the tool the caller asked for and nothing else.
+func disabledResult(serverName, tool string) *mcp.CallToolResult {
+	return toolError("tool %q of server %q is disabled by the gateway's configuration", tool, serverName)
+}
+
+// blockedResult is the tool error for a call an access rule refuses. It
+// names the rule, so the caller can tell which action is blocked and stop
+// retrying it, and carries no upstream text.
+func blockedResult(serverName, tool string, r *store.Rule) *mcp.CallToolResult {
+	return toolError("this call to tool %q of server %q is blocked by the gateway's %s; other calls to the tool may still work", tool, serverName, r.Describe())
+}
+
 // unavailableByName is the part of unavailableTool that needs no request:
-// the tool error for a name of a member server that is not available, or nil.
-func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
-	serverName, _, ok := strings.Cut(name, ToolSeparator)
+// the tool error for a name of a member server that is not available, or nil,
+// with the server, the tool and the outcome to report.
+func (ns *namespace) unavailableByName(name string) (res *mcp.CallToolResult, server, tool string, outcome Outcome) {
+	serverName, tool, ok := strings.Cut(name, ToolSeparator)
 	if !ok {
-		return nil
+		return nil, "", "", ""
 	}
 	_, members, _, _ := ns.config()
 	for _, m := range members {
 		if m.name != serverName {
 			continue
 		}
+		if !m.exposes(tool) {
+			return disabledResult(serverName, tool), serverName, tool, OutcomeDisabled
+		}
 		reason := "unavailable"
 		if h, ok := ns.g.pool.Health(m.id); ok {
 			if h.State == upstream.StateOK {
-				return nil // healthy: the tool really does not exist
+				return nil, "", "", "" // healthy: the tool really does not exist
 			}
 			reason = string(h.State)
 		}
@@ -248,9 +282,9 @@ func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
 			Content: []mcp.Content{&mcp.TextContent{
 				Text: fmt.Sprintf("upstream server %q is %s; its tools are not available right now", serverName, reason),
 			}},
-		}
+		}, serverName, tool, OutcomeUnavailable
 	}
-	return nil
+	return nil, "", "", ""
 }
 
 func (ns *namespace) warm(ctx context.Context) {
@@ -302,7 +336,7 @@ func (ns *namespace) reconcile() {
 			ns.g.log.Warn("skipping upstream "+w.kind, "name", w.name, "err", err)
 			return
 		}
-		w.fingerprint = string(fp)
+		w.fingerprint = digest(string(fp))
 		desired[k] = w
 	}
 	table := map[string]toolEntry{}
@@ -314,6 +348,9 @@ func (ns *namespace) reconcile() {
 			tools, ok = ns.g.cats.tools(m.id, m.url)
 		}
 		for _, t := range tools {
+			if !m.offers(t) {
+				continue
+			}
 			exposed := *t // copy: the pool's values are shared
 			exposed.Name = m.name + ToolSeparator + t.Name
 			h := ns.callHandler(m.id, t.Name)
@@ -325,6 +362,9 @@ func (ns *namespace) reconcile() {
 		}
 		cat, _ := ns.g.pool.CachedCatalog(m.id)
 		for _, pr := range cat.Prompts {
+			if !m.access.PromptExposed(pr.Name) {
+				continue
+			}
 			exposed := *pr
 			exposed.Name = m.name + ToolSeparator + pr.Name
 			h := ns.promptHandler(m.id, pr.Name)
@@ -332,12 +372,18 @@ func (ns *namespace) reconcile() {
 				add: func() error { return safely(func() { ns.server.AddPrompt(&exposed, h) }) }}, &exposed)
 		}
 		for _, r := range cat.Resources {
+			if !m.access.ResourceExposed(r.URI) {
+				continue
+			}
 			exposed := *r
 			h := ns.resourceHandler(m.id)
 			put(want{kind: "resource", name: exposed.URI, serverID: m.id,
 				add: func() error { return safely(func() { ns.server.AddResource(&exposed, h) }) }}, &exposed)
 		}
 		for _, tpl := range cat.Templates {
+			if !m.access.ResourceExposed(tpl.URITemplate) {
+				continue
+			}
 			// Two members' templates whose literal prefixes (the text
 			// before the first expression) overlap could both match one
 			// URI: the first member keeps it.
@@ -434,7 +480,7 @@ func safely(f func()) (err error) {
 // promptHandler forwards prompts/get to the upstream prompt.
 func (ns *namespace) promptHandler(serverID int64, name string) mcp.PromptHandler {
 	return func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		res, err := ns.g.pool.GetPrompt(ctx, serverID, &mcp.GetPromptParams{Name: name, Arguments: req.Params.Arguments})
+		res, err := ns.g.pool.GetPrompt(upstream.WithNamespace(ctx, ns.id), serverID, &mcp.GetPromptParams{Name: name, Arguments: req.Params.Arguments})
 		return res, upstreamError(ctx, err)
 	}
 }
@@ -443,7 +489,7 @@ func (ns *namespace) promptHandler(serverID int64, name string) mcp.PromptHandle
 // to the server that listed it.
 func (ns *namespace) resourceHandler(serverID int64) mcp.ResourceHandler {
 	return func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		res, err := ns.g.pool.ReadResource(ctx, serverID, &mcp.ReadResourceParams{URI: req.Params.URI})
+		res, err := ns.g.pool.ReadResource(upstream.WithNamespace(ctx, ns.id), serverID, &mcp.ReadResourceParams{URI: req.Params.URI})
 		return res, upstreamError(ctx, err)
 	}
 }
@@ -457,6 +503,12 @@ func upstreamError(ctx context.Context, err error) error {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	switch {
+	case errors.Is(err, upstream.ErrPromptBlocked):
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "this prompt is blocked by the gateway's configuration"}
+	case errors.Is(err, upstream.ErrResourceBlocked):
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "this resource is blocked by the gateway's configuration"}
 	}
 	var rpcErr *jsonrpc.Error
 	if !unreachable(err) && errors.As(err, &rpcErr) {
@@ -477,17 +529,41 @@ func addTool(s *mcp.Server, t *mcp.Tool, h mcp.ToolHandler) (err error) {
 	return nil
 }
 
-// callHandler forwards a call to the upstream tool, without retrying.
+// callHandler forwards a call to the upstream tool, without retrying. Every
+// call through it is reported once to Options.OnCall.
 func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandler {
+	h := ns.forward(serverID, toolName)
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		start := time.Now()
+		res, outcome, err := h(ctx, req)
+		if ns.g.opts.OnCall != nil {
+			name := ""
+			if m, ok := ns.member(serverID); ok {
+				name = m.name
+			}
+			ns.observe(ctx, serverID, name, toolName, start, outcome)
+		}
+		return res, err
+	}
+}
+
+// forward is callHandler without the reporting: it returns the outcome of
+// the call along with its answer.
+func (ns *namespace) forward(serverID int64, toolName string) func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, Outcome, error) {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, Outcome, error) {
 		// A tool kept from the last-known-good list of a server that is
 		// having an outage: say so, without calling the pool. A healthy or
 		// not yet connected server gets the call as usual, so the same
 		// registration serves both and flapping causes no list changes.
 		if _, _, keep, _ := ns.config(); keep {
 			if h, ok := ns.g.pool.Health(serverID); ok && inOutage(h.State) {
-				return outageResult(h), nil
+				return outageResult(h), OutcomeUnavailable, nil
 			}
+		}
+		// A registration that outlived a filter change: check the filter
+		// as it is now, not as it was when the tool was registered.
+		if m, ok := ns.member(serverID); ok && !m.exposes(toolName) {
+			return disabledResult(m.name, toolName), OutcomeDisabled, nil
 		}
 		params := &mcp.CallToolParams{Name: toolName}
 		if len(req.Params.Arguments) > 0 {
@@ -495,19 +571,28 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 		}
 		res, timedOut, err := ns.callUpstream(ctx, req, serverID, params)
 		if err == nil {
-			return res, nil
+			return res, resultOutcome(res), nil
 		}
 		if timedOut != nil {
-			return timedOut, nil
+			return timedOut, OutcomeTimeout, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, OutcomeCanceled, ctx.Err()
+		}
+		if errors.Is(err, upstream.ErrToolDisabled) {
+			name, _ := ns.member(serverID)
+			return disabledResult(name.name, toolName), OutcomeDisabled, nil
+		}
+		var blocked *upstream.BlockedError
+		if errors.As(err, &blocked) {
+			name, _ := ns.member(serverID)
+			return blockedResult(name.name, toolName, &blocked.Rule), OutcomeBlocked, nil
 		}
 		var rpcErr *jsonrpc.Error
 		if !unreachable(err) && errors.As(err, &rpcErr) {
 			// The upstream's own JSON-RPC error: pass its code and message
 			// on, rebuilt so no SDK or transport detail leaks with it.
-			return nil, &jsonrpc.Error{Code: rpcErr.Code, Message: upstream.RedactURLs(rpcErr.Message)}
+			return nil, OutcomeError, &jsonrpc.Error{Code: rpcErr.Code, Message: upstream.RedactURLs(rpcErr.Message)}
 		}
 		// The upstream is unreachable: answer as a tool error so the model
 		// sees why, without leaking URLs. The call is not retried.
@@ -516,7 +601,7 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 			Content: []mcp.Content{&mcp.TextContent{
 				Text: "upstream server unavailable: " + upstream.RedactURLs(err.Error()),
 			}},
-		}, nil
+		}, OutcomeUnavailable, nil
 	}
 }
 
@@ -540,6 +625,8 @@ func (ns *namespace) member(serverID int64) (member, bool) {
 // to answer with; the call is not retried. A result that arrived always wins
 // over a timeout that fired at the same moment.
 func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest, serverID int64, params *mcp.CallToolParams) (res, timedOut *mcp.CallToolResult, err error) {
+	// The pool applies this namespace's access rules.
+	ctx = upstream.WithNamespace(ctx, ns.id)
 	m, _ := ns.member(serverID)
 	timeout := m.toolTimeout
 	var clientToken any

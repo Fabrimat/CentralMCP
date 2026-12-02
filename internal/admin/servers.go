@@ -89,6 +89,17 @@ func (a *Admin) loadServerRows(ctx context.Context) ([]serverRow, error) {
 	return rows, nil
 }
 
+// toolRow is an upstream tool in the server form.
+// ruleRow is one access rule as the server page shows it.
+type ruleRow struct {
+	ID      int64
+	Locked  bool
+	Scope   string // "every namespace" or the namespace's slug
+	Text    string
+	Note    string
+	Corrupt bool
+}
+
 // serverView is the server form. It never carries stored secret values,
 // only whether they are set.
 type serverView struct {
@@ -103,14 +114,42 @@ type serverView struct {
 	OAuthScopes   string
 	// ToolTimeout is the per-call timeout in seconds, 0 for none.
 	ToolTimeout int
+	// ToolsAllow, ToolsDeny and RedactKeys are one entry per line.
+	ToolsAllow    string
+	ToolsDeny     string
+	BlockKind     store.BlockKind
+	KindExcept    string
+	RedactResults bool
+	RedactKeys    string
+	// Tools are every tool of the server, the hidden ones included, from
+	// its live list or, when ToolsLive is false, its last-known-good list.
+	// ToolsKnown is false when neither is available.
+	Tools       []control.ToolStatus
+	ToolsLive   bool
+	ToolsKnown  bool
+	HiddenTools int
+	// Items are the prompts, resources and resource templates of a
+	// connected server; ItemsKnown is false when it is not connected.
+	Items      []control.ItemStatus
+	ItemsKnown bool
+	// Rules are the server's access rules.
+	Rules []ruleRow
+	// Namespaces are the choices of the add-rule form's scope.
+	Namespaces []*store.Namespace
+	// KindLocked: the kind switch is locked. HumanOnly: every permission
+	// change is human-only.
+	KindLocked bool
+	HumanOnly  bool
 	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
 	// provider-specific OAuth settings.
 	LoopbackRedirect string
 	AuthorizeParams  string
-	HasBearer        bool
-	HeaderNames      []string
-	HasClientSecret  bool
-	Health           *upstream.Health
+	// OAuthAllowPrivate: the OAuth flows may reach private addresses.
+	OAuthAllowPrivate bool
+	HasBearer         bool
+	HeaderNames       []string
+	HasClientSecret   bool
+	Health            *upstream.Health
 	// OAuth is set for saved oauth servers when OAuth is enabled.
 	OAuth *oauth.Status
 	// OAuthURL is the provider link of an authorization just started.
@@ -123,19 +162,26 @@ type serverView struct {
 
 func viewOf(sv *store.Server) serverView {
 	v := serverView{
-		ID:               sv.ID,
-		Name:             sv.Name,
-		URL:              sv.URL,
-		Transport:        sv.Transport,
-		AuthMode:         sv.AuthMode,
-		Enabled:          sv.Enabled,
-		OAuthClientID:    sv.OAuthClientID,
-		OAuthScopes:      sv.OAuthScopes,
-		ToolTimeout:      sv.ToolTimeout,
-		LoopbackRedirect: sv.OAuthRedirectURI,
-		AuthorizeParams:  control.FormatParams(sv.OAuthAuthorizeParams),
-		HasBearer:        sv.StaticBearer != "",
-		HasClientSecret:  sv.OAuthClientSecret != "",
+		ID:                sv.ID,
+		Name:              sv.Name,
+		URL:               sv.URL,
+		Transport:         sv.Transport,
+		AuthMode:          sv.AuthMode,
+		Enabled:           sv.Enabled,
+		OAuthClientID:     sv.OAuthClientID,
+		OAuthScopes:       sv.OAuthScopes,
+		ToolTimeout:       sv.ToolTimeout,
+		ToolsAllow:        strings.Join(sv.ToolsAllow, "\n"),
+		ToolsDeny:         strings.Join(sv.ToolsDeny, "\n"),
+		BlockKind:         sv.BlockKind,
+		KindExcept:        strings.Join(sv.KindExcept, "\n"),
+		RedactResults:     sv.RedactResults,
+		RedactKeys:        strings.Join(sv.RedactKeys, "\n"),
+		LoopbackRedirect:  sv.OAuthRedirectURI,
+		OAuthAllowPrivate: sv.OAuthAllowPrivate,
+		AuthorizeParams:   control.FormatParams(sv.OAuthAuthorizeParams),
+		HasBearer:         sv.StaticBearer != "",
+		HasClientSecret:   sv.OAuthClientSecret != "",
 	}
 	for name := range sv.StaticHeaders {
 		v.HeaderNames = append(v.HeaderNames, name)
@@ -164,7 +210,7 @@ func secretsNote(r *http.Request) string {
 }
 
 func (a *Admin) newServer(w http.ResponseWriter, r *http.Request) {
-	v := serverView{New: true, Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true}
+	v := serverView{New: true, Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true, RedactResults: true}
 	a.render(w, r, http.StatusOK, "server_form", page{Title: "New server", Nav: "servers", Data: v})
 }
 
@@ -188,12 +234,137 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 	if h, ok := a.upstreams.HealthAll()[sv.ID]; ok {
 		v.Health = &h
 	}
+	if sv.ID != 0 {
+		tools, live, known, err := a.svc().ServerTools(context.Background(), sv.ID)
+		if err == nil {
+			v.Tools, v.ToolsLive, v.ToolsKnown = tools, live, known
+			for _, t := range tools {
+				if !t.Exposed {
+					v.HiddenTools++
+				}
+			}
+		}
+		if items, known, err := a.svc().ServerItems(context.Background(), sv.ID); err == nil {
+			v.Items, v.ItemsKnown = items, known
+		}
+		nss, _ := a.store.ListNamespaces(context.Background())
+		v.Namespaces = nss
+		v.KindLocked = sv.KindLocked
+		v.HumanOnly = a.svc().HumanOnly(context.Background())
+		slug := map[int64]string{}
+		for _, ns := range nss {
+			slug[ns.ID] = ns.Slug
+		}
+		for _, r := range sv.Rules {
+			scope := "every namespace"
+			if r.NamespaceID != 0 {
+				scope = slug[r.NamespaceID]
+			}
+			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Locked: r.Locked, Scope: scope, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
+		}
+	}
 	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth && sv.ID != 0 {
 		st := a.opts.OAuth.Status(context.Background(), sv)
 		v.OAuth = &st
 		v.RedirectURI = a.opts.OAuthRedirectURI
 	}
 	return v
+}
+
+// setToolBlocked is the per-tool switch of the server page.
+func (a *Admin) setToolBlocked(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	blocked := r.PostFormValue("blocked") == "1"
+	target := store.RuleTarget(r.PostFormValue("target"))
+	if target == "" {
+		target = store.RuleTool
+	}
+	err := a.svc().SetBlocked(r.Context(), sv.ID, target, r.PostFormValue("tool"), blocked)
+	a.afterRuleChange(w, r, sv, err)
+}
+
+// addRule adds an access rule from the server page.
+func (a *Admin) addRule(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	conds, err := store.ParseConditions(r.PostFormValue("conditions"))
+	if err == nil {
+		target := store.RuleTarget(r.PostFormValue("target"))
+		if target == "" {
+			target = store.RuleTool
+		}
+		var nsID int64
+		if v := r.PostFormValue("namespace"); v != "" {
+			nsID, _ = strconv.ParseInt(v, 10, 64)
+			if nsID <= 0 {
+				nsID = -1 // not a namespace: refused below
+			}
+		}
+		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: target, NamespaceID: nsID,
+			Locked:  r.PostFormValue("locked") == "on",
+			Pattern: r.PostFormValue("pattern"), Conditions: conds, Note: r.PostFormValue("note")})
+	}
+	a.afterRuleChange(w, r, sv, err)
+}
+
+// deleteRule removes an access rule from the server page.
+func (a *Admin) deleteRule(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	id, perr := strconv.ParseInt(r.PathValue("rid"), 10, 64)
+	if perr != nil {
+		http.NotFound(w, r)
+		return
+	}
+	a.afterRuleChange(w, r, sv, a.svc().RemoveRule(r.Context(), sv.ID, id))
+}
+
+// lockRule locks or unlocks a rule.
+func (a *Admin) lockRule(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	id, perr := strconv.ParseInt(r.PathValue("rid"), 10, 64)
+	if perr != nil {
+		http.NotFound(w, r)
+		return
+	}
+	a.afterRuleChange(w, r, sv, a.svc().SetRuleLocked(r.Context(), sv.ID, id, r.PostFormValue("locked") == "1"))
+}
+
+// lockKind locks or unlocks the server's kind switch.
+func (a *Admin) lockKind(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	a.afterRuleChange(w, r, sv, a.svc().SetKindLocked(r.Context(), sv.ID, r.PostFormValue("locked") == "1"))
+}
+
+// afterRuleChange goes back to the server page, showing the error of a
+// change that was refused.
+func (a *Admin) afterRuleChange(w http.ResponseWriter, r *http.Request, sv *store.Server, err error) {
+	if err != nil && !control.Is(err, control.KindReload) {
+		if control.Is(err, control.KindNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		if fresh, gerr := a.store.GetServer(r.Context(), sv.ID); gerr == nil {
+			sv = fresh
+		}
+		a.render(w, r, formStatus(err), "server_form", page{Title: sv.Name, Nav: "servers",
+			Error: formMessage(err), Data: a.viewWithHealth(sv)})
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/admin/servers/%d?saved=1#tools", sv.ID), http.StatusSeeOther)
 }
 
 // oauthConnect starts an authorization and shows a link to the provider.
@@ -381,6 +552,9 @@ func formStatus(err error) int {
 	if control.Is(err, control.KindConflict) {
 		return http.StatusConflict
 	}
+	if control.Is(err, control.KindForbidden) {
+		return http.StatusForbidden
+	}
 	return http.StatusBadRequest
 }
 
@@ -417,6 +591,11 @@ func serverInputFromForm(r *http.Request) (control.ServerInput, error) {
 		OAuthClientSecret: r.PostFormValue("oauth_client_secret"),
 		ClearClientSecret: r.PostFormValue("clear_client_secret") == "on",
 	}
+	// The checkbox is read only when the form carries the OAuth section.
+	if _, present := r.PostForm["oauth_client_id"]; present {
+		allow := r.PostFormValue("oauth_allow_private") == "on"
+		in.OAuthAllowPrivate = &allow
+	}
 	if _, present := r.PostForm["tool_timeout"]; present {
 		raw := strings.TrimSpace(r.PostFormValue("tool_timeout"))
 		n := 0
@@ -427,6 +606,21 @@ func serverInputFromForm(r *http.Request) (control.ServerInput, error) {
 			}
 		}
 		in.ToolTimeout = &n
+	}
+	// The filter and redaction fields come together; a post without them
+	// (an older form) keeps what is stored, and a missing checkbox is only
+	// read as "off" when the other fields show the form carried it.
+	if _, present := r.PostForm["tools_allow"]; present {
+		redact := r.PostFormValue("redact_results") == "on"
+		in.ToolsAllow = control.ParseListLines(r.PostFormValue("tools_allow"))
+		in.ToolsDeny = control.ParseListLines(r.PostFormValue("tools_deny"))
+		in.RedactKeys = control.ParseListLines(r.PostFormValue("redact_keys"))
+		in.RedactResults = &redact
+	}
+	if _, present := r.PostForm["block_kind"]; present {
+		k := store.BlockKind(r.PostFormValue("block_kind"))
+		in.BlockKind = &k
+		in.KindExcept = control.ParseListLines(r.PostFormValue("kind_except"))
 	}
 	params, err := control.ParseParamLines(r.PostFormValue("oauth_authorize_params"))
 	if err != nil {

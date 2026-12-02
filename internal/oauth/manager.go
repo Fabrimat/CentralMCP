@@ -72,8 +72,14 @@ type Options struct {
 	// HTTPClient is used for discovery, registration and token requests.
 	// Defaults to a client with a 10s timeout.
 	HTTPClient *http.Client
-	Logger     *slog.Logger
-	Version    string
+	// AllowPrivate lets every server's OAuth flows reach private and
+	// tailnet addresses; store.Server.OAuthAllowPrivate does it for one
+	// server. PrivateHTTPClient is the client they then use (default: one
+	// that refuses only link-local, multicast and unspecified addresses).
+	AllowPrivate      bool
+	PrivateHTTPClient *http.Client
+	Logger            *slog.Logger
+	Version           string
 }
 
 // Manager runs OAuth flows and supplies tokens to the upstream pool. It is
@@ -83,8 +89,13 @@ type Manager struct {
 	redirect string
 	metaURL  string
 	http     *http.Client
-	log      *slog.Logger
-	version  string
+	// httpPrivate serves the servers allowed to reach private addresses.
+	// It is a separate client, so its connections are never reused for
+	// another server.
+	httpPrivate  *http.Client
+	allowPrivate bool
+	log          *slog.Logger
+	version      string
 
 	onChange func(serverID int64) // restarts the server's session
 
@@ -137,11 +148,14 @@ func New(st Store, opts Options) *Manager {
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = guardedClient()
 	}
+	if opts.PrivateHTTPClient == nil {
+		opts.PrivateHTTPClient = privateClient()
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
 	return &Manager{
-		store: st, redirect: opts.RedirectURI, metaURL: opts.ClientMetadataURL, http: opts.HTTPClient, log: opts.Logger, version: opts.Version,
+		store: st, redirect: opts.RedirectURI, metaURL: opts.ClientMetadataURL, http: opts.HTTPClient, httpPrivate: opts.PrivateHTTPClient, allowPrivate: opts.AllowPrivate, log: opts.Logger, version: opts.Version,
 		locks: map[int64]*sync.Mutex{}, cached: map[int64]*session{}, hasCr: map[int64]string{},
 		pending: map[int64]bool{}, kaMin: keepAliveMin, kaScan: keepAliveScan, kaBackoff: keepAliveBackoff,
 		persistBackoff: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond},
@@ -294,6 +308,7 @@ func (m *Manager) Start(ctx context.Context, serverID int64) (*StartResult, erro
 	if sv.AuthMode != store.AuthOAuth {
 		return nil, ErrNotOAuth
 	}
+	ctx = m.forServer(ctx, sv)
 	d, err := m.discover(ctx, sv.URL)
 	if err != nil {
 		return nil, fmt.Errorf("discovery: %w", err)
@@ -341,7 +356,7 @@ func (m *Manager) Start(ctx context.Context, serverID int64) (*StartResult, erro
 			ClientName:              "CentralMCP",
 			SoftwareVersion:         m.version,
 			Scope:                   strings.Join(ac.Scopes, " "),
-		}, m.http)
+		}, m.client(ctx))
 		if err != nil {
 			return nil, fmt.Errorf("dynamic client registration: %w", err)
 		}
@@ -552,7 +567,8 @@ func (m *Manager) complete(ctx context.Context, p *store.OAuthPending, ac *attem
 		return "", &CallbackError{Msg: "The server's settings changed after the authorization started; connect it again."}
 	}
 
-	tok, err := ac.config().Exchange(context.WithValue(ctx, oauth2.HTTPClient, m.http), code,
+	ctx = m.forServer(ctx, sv)
+	tok, err := ac.config().Exchange(context.WithValue(ctx, oauth2.HTTPClient, m.client(ctx)), code,
 		append([]oauth2.AuthCodeOption{oauth2.VerifierOption(p.CodeVerifier)}, ac.resourceOptions()...)...)
 	if err != nil {
 		return "", &CallbackError{Msg: "Exchanging the authorization code failed: " + sanitizeText(upstream.RedactURLs(oauthErrorText(err)), 300)}
@@ -633,45 +649,93 @@ func (m *Manager) Disconnect(ctx context.Context, serverID int64) error {
 	return nil
 }
 
+type privateKey struct{}
+
+// forServer marks the requests made for a server that may reach private
+// addresses, globally (Options.AllowPrivate) or by its own setting.
+func (m *Manager) forServer(ctx context.Context, sv *store.Server) context.Context {
+	if m.allowPrivate || sv.OAuthAllowPrivate {
+		return context.WithValue(ctx, privateKey{}, true)
+	}
+	return ctx
+}
+
+// client is the HTTP client for a request: the private one only for a
+// context marked by forServer, the guarded one otherwise.
+func (m *Manager) client(ctx context.Context) *http.Client {
+	if on, _ := ctx.Value(privateKey{}).(bool); on && m.httpPrivate != nil {
+		return m.httpPrivate
+	}
+	return m.http
+}
+
 // guardedClient refuses to connect to private, link-local and other
 // reserved addresses, like the SDK does for discovery, so a token endpoint
 // advertised by an upstream cannot point the gateway at the private
 // network. Loopback stays allowed, as in the SDK.
-func guardedClient() *http.Client {
+func guardedClient() *http.Client { return dialGuardedClient(false) }
+
+// privateClient is guardedClient that also reaches private (RFC 1918, ULA)
+// and tailnet (CGNAT) addresses. Link-local (cloud metadata), multicast and
+// unspecified addresses stay refused.
+func privateClient() *http.Client { return dialGuardedClient(true) }
+
+func dialGuardedClient(allowPrivate bool) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.DialContext = (&net.Dialer{
 		Timeout: 10 * time.Second,
 		Control: func(_, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				host = address
-			}
-			ip, err := netip.ParseAddr(host)
-			if err != nil {
-				return fmt.Errorf("non-ip address %q", host)
-			}
-			ip = ip.Unmap()
-			if ip.IsLoopback() {
-				return nil
-			}
-			if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
-				ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || cgnat.Contains(ip) {
-				return fmt.Errorf("refusing to connect to non-public address %s", ip)
-			}
-			return nil
+			return checkDialAddress(address, allowPrivate)
 		},
 	}).DialContext
 	return &http.Client{
-		Transport: tr,
-		Timeout:   10 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("too many redirects")
-			}
-			return nil
-		},
+		Transport:     tr,
+		Timeout:       10 * time.Second,
+		CheckRedirect: checkRedirect,
 	}
 }
 
+// checkRedirect follows at most 3 redirects, and only of GET requests
+// (discovery). Token, refresh and registration requests are POSTs whose body
+// carries codes, refresh tokens or client secrets: on a 307 or 308 Go would
+// send that body again to wherever the answer points, so a redirect of a POST
+// is an error instead.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 3 {
+		return errors.New("too many redirects")
+	}
+	if m := via[0].Method; m != http.MethodGet && m != http.MethodHead {
+		return fmt.Errorf("refusing to follow a redirect of a %s request to %s", m, req.URL.Redacted())
+	}
+	return nil
+}
+
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// checkDialAddress refuses link-local, multicast and unspecified addresses,
+// and, unless allowPrivate, private and tailnet (CGNAT) ones. Loopback is
+// allowed, as in the SDK. It runs on the resolved address, so a public name
+// resolving to a private address is refused too.
+func checkDialAddress(address string, allowPrivate bool) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("non-ip address %q", host)
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() {
+		return nil
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
+		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return fmt.Errorf("refusing to connect to non-public address %s", ip)
+	}
+	if !allowPrivate && (ip.IsPrivate() || cgnat.Contains(ip)) {
+		return fmt.Errorf("refusing to connect to private address %s (allow private addresses for this server's OAuth to use it)", ip)
+	}
+	return nil
+}

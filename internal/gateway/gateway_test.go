@@ -79,7 +79,10 @@ type env struct {
 	svIDs map[string]int64
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { t.Helper(); return newEnvWith(t, nil) }
+
+// newEnvWith is newEnv with changes to the gateway options.
+func newEnvWith(t *testing.T, opts func(*Options)) *env {
 	t.Helper()
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
@@ -93,7 +96,11 @@ func newEnv(t *testing.T) *env {
 		MinBackoff:  20 * time.Millisecond,
 		MaxBackoff:  50 * time.Millisecond,
 	})
-	gw := New(st, pool, Options{Logger: quiet(), ListTimeout: 2 * time.Second, TouchInterval: 50 * time.Millisecond})
+	o := Options{Logger: quiet(), ListTimeout: 2 * time.Second, TouchInterval: 50 * time.Millisecond}
+	if opts != nil {
+		opts(&o)
+	}
+	gw := New(st, pool, o)
 	mux := http.NewServeMux()
 	mux.Handle("/n/{slug}/mcp", gw)
 	mux.Handle("/mcp", gw)

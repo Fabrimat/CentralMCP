@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -184,7 +185,9 @@ func (ns *namespace) callToolHandler(ctx context.Context, req *mcp.CallToolReque
 	ns.warmIfCold(ctx)
 	entry, ok := ns.lookup(in.Name)
 	if !ok {
-		if res := ns.unavailableByName(in.Name); res != nil {
+		start := time.Now()
+		if res, server, tool, outcome := ns.unavailableByName(in.Name); res != nil {
+			ns.observe(ctx, 0, server, tool, start, outcome)
 			return res, nil
 		}
 		return toolError("tool %q is not in this namespace; use %s to list the tools available", in.Name, searchToolName), nil

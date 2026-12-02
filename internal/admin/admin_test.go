@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
@@ -50,7 +52,11 @@ type env struct {
 	noFollow *http.Client // same jar, does not follow redirects
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { t.Helper(); return newEnvWith(t, nil) }
+
+// newEnvWith is newEnv with changes to the admin options; the store is
+// passed so options can use it.
+func newEnvWith(t *testing.T, opts func(*Options, *store.Store)) *env {
 	t.Helper()
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
@@ -64,7 +70,11 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	rl := &countingReloader{gw: gw}
-	adm, err := New(st, pool, rl, Options{Password: "correct horse", PublicURL: "https://mcp.example.test", Logger: quiet()})
+	o := Options{Password: "correct horse", PublicURL: "https://mcp.example.test", Logger: quiet()}
+	if opts != nil {
+		opts(&o, st)
+	}
+	adm, err := New(st, pool, rl, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,6 +179,7 @@ var allRoutes = []struct{ method, path string }{
 	{"POST", "/admin/namespaces/1/identities"},
 	{"POST", "/admin/namespaces/1/identities/delete"},
 	{"GET", "/admin/settings"},
+	{"GET", "/admin/usage"},
 	{"POST", "/admin/settings/keys"},
 	{"POST", "/admin/settings/keys/1/delete"},
 	{"POST", "/admin/logout"},
@@ -1074,4 +1085,126 @@ func TestToolTimeoutForm(t *testing.T) {
 	if sv, _ = e.store().GetServerByName(ctx, "t"); sv.ToolTimeout != 0 {
 		t.Fatalf("blank field gave %d", sv.ToolTimeout)
 	}
+}
+
+func TestToolFilterForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	_, body := e.get("/admin/servers/new")
+	for _, want := range []string{`name="tools_allow"`, `name="tools_deny"`, `name="redact_results"`, `name="redact_keys"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("no %s field", want)
+		}
+	}
+	if !strings.Contains(body, `name="redact_results" checked`) {
+		t.Fatal("redaction is not on by default in the new server form")
+	}
+	base := url.Values{"name": {"tt"}, "url": {"https://t.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"}}
+	with := func(extra url.Values) url.Values {
+		v := url.Values{}
+		for k, s := range base {
+			v[k] = s
+		}
+		for k, s := range extra {
+			v[k] = s
+		}
+		return v
+	}
+	e.post("/admin/servers", with(url.Values{"tools_allow": {"list_*\r\nget_*\r\n\r\ntrack_task\r\n"}, "tools_deny": {"get_me"},
+		"redact_results": {"on"}, "redact_keys": {"session_key"}}))
+	sv, err := e.store().GetServerByName(ctx, "tt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sv.ToolsAllow, []string{"list_*", "get_*", "track_task"}) || !slices.Equal(sv.ToolsDeny, []string{"get_me"}) ||
+		!sv.RedactResults || !slices.Equal(sv.RedactKeys, []string{"session_key"}) {
+		t.Fatalf("stored %+v", sv)
+	}
+	path := "/admin/servers/" + itoa(sv.ID)
+
+	// The upstream tools last seen are listed, the hidden ones marked.
+	if err := e.store().PutServerCatalog(ctx, &store.ServerCatalog{ServerID: sv.ID, URL: sv.URL,
+		ToolsJSON: `[{"name":"get_me"},{"name":"get_task"},{"name":"delete_task"}]`}); err != nil {
+		t.Fatal(err)
+	}
+	_, body = e.get(path)
+	if !strings.Contains(body, "3 tools, 2 hidden, from the last-known-good list") ||
+		strings.Count(body, "hidden by the tool filter") != 2 || strings.Count(body, `<span class="badge state-ok">allowed</span>`) != 1 {
+		t.Fatalf("hidden markers wrong: %s", body)
+	}
+	if !strings.Contains(body, "list_*\nget_*\ntrack_task") {
+		t.Fatalf("patterns are not shown one per line")
+	}
+
+	// A form without the fields keeps them.
+	e.post(path, base)
+	if sv, _ = e.store().GetServerByName(ctx, "tt"); len(sv.ToolsAllow) != 3 || !sv.RedactResults {
+		t.Fatalf("a form without the fields changed them: %+v", sv)
+	}
+	// A form with the fields and an unchecked box turns redaction off and clears the lists.
+	e.post(path, with(url.Values{"tools_allow": {""}, "tools_deny": {""}, "redact_keys": {""}}))
+	if sv, _ = e.store().GetServerByName(ctx, "tt"); len(sv.ToolsAllow) != 0 || len(sv.ToolsDeny) != 0 || sv.RedactResults || len(sv.RedactKeys) != 0 {
+		t.Fatalf("cleared form: %+v", sv)
+	}
+	for _, bad := range []string{"a b", "[x", "x\\"} {
+		resp, body := e.post(path, with(url.Values{"tools_allow": {""}, "tools_deny": {bad}}))
+		if resp.StatusCode < 400 || !strings.Contains(body, "pattern") {
+			t.Fatalf("%q: %d %s", bad, resp.StatusCode, body)
+		}
+	}
+	if sv, _ = e.store().GetServerByName(ctx, "tt"); len(sv.ToolsDeny) != 0 {
+		t.Fatal("an invalid pattern was stored")
+	}
+}
+
+// Admin bodies are bounded: an announced oversized body is refused before it
+// is read, and a chunked one is cut, so its form is never used.
+func TestRequestBodyLimit(t *testing.T) {
+	e := newEnv(t)
+	big := "password=correct+horse&pad=" + strings.Repeat("a", maxBodyBytes)
+
+	req, _ := http.NewRequest("POST", e.srv.URL+"/admin/login", strings.NewReader(big))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := e.noFollow.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body: %d, want 413", resp.StatusCode)
+	}
+
+	// A reader of unknown length is sent chunked, without Content-Length,
+	// and cut at the limit.
+	req, _ = http.NewRequest("POST", e.srv.URL+"/admin/login", io.MultiReader(strings.NewReader(big)))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err = e.noFollow.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	for _, c := range resp.Cookies() {
+		if c.Name == cookieName && c.Value != "" {
+			t.Fatalf("an oversized chunked body signed in (%d)", resp.StatusCode)
+		}
+	}
+
+	// Normal forms still work.
+	e.login()
+}
+
+// A bcrypt hash can replace the plain password; the plain one keeps working
+// when no hash is set (every other test).
+func TestLoginWithPasswordHash(t *testing.T) {
+	h, err := config.HashPassword("correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnvWith(t, func(o *Options, _ *store.Store) { o.Password, o.PasswordHash = "", h })
+	resp, _ := e.do(e.client, "POST", "/admin/login", url.Values{"password": {"wrong"}}, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password: %d", resp.StatusCode)
+	}
+	e.login()
 }

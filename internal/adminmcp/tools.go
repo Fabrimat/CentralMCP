@@ -40,6 +40,10 @@ func trunc(s string, n int) (string, bool) {
 	return string(r[:n]) + "...", true
 }
 
+// eventTextWithheld replaces the text of an event that could not be
+// scrubbed because the store could not be read.
+const eventTextWithheld = "[withheld: the database could not be read to remove secrets]"
+
 // scrub replaces the server's own stored secret values (at least 8
 // characters) in text that came from the upstream, in case it echoes what
 // it received.
@@ -159,7 +163,7 @@ func (h *Handler) oauthInfo(ctx context.Context, sv *store.Server) *oauthInfo {
 		Connected: st.Connected, CanRefresh: st.CanRefresh, ConsecutiveFailures: st.ConsecutiveFailures,
 		LastErrorCode: st.LastErrorCode, PersistPending: st.PersistPending,
 		LastRefreshAt:  stamp(st.LastRefreshAt),
-		UntrustedScope: cut(st.GrantedScope, maxErrorText),
+		UntrustedScope: cut(scrub(sv, st.GrantedScope), maxErrorText),
 	}
 	if st.Connected {
 		o.TokenExpiry = "unknown"
@@ -172,7 +176,7 @@ func (h *Handler) oauthInfo(ctx context.Context, sv *store.Server) *oauthInfo {
 		o.LastRefreshResult = "ok"
 	case st.LastRefreshResult != "":
 		o.LastRefreshResult = "failed"
-		o.UntrustedErr = cut(st.LastRefreshResult, maxErrorText)
+		o.UntrustedErr = cut(scrub(sv, st.LastRefreshResult), maxErrorText)
 	}
 	if st.Connected && st.NoRefreshToken {
 		o.Warnings = append(o.Warnings, oauth.NoRefreshTokenWarning+". "+oauth.NoRefreshTokenHint)
@@ -208,33 +212,49 @@ func (h *Handler) serverInfo(ctx context.Context, sv *store.Server, hl upstream.
 		LastSuccess:  stamp(hl.LastSuccess),
 		LastErrorAt:  stamp(hl.LastErrorAt),
 		Tools:        hl.Tools,
-		UntrustedErr: cut(hl.LastError, maxErrorText),
+		UntrustedErr: cut(scrub(sv, hl.LastError), maxErrorText),
 		OAuth:        h.oauthInfo(ctx, sv),
 		ToolTimeout:  sv.ToolTimeout,
 	}
 }
 
 type serverConfig struct {
-	HasBearer        bool              `json:"has_bearer" jsonschema:"whether a static bearer token is stored"`
-	HeaderNames      []string          `json:"header_names" jsonschema:"names of the stored static headers (values are never returned)"`
-	HasClientSecret  bool              `json:"has_client_secret" jsonschema:"whether an OAuth client secret is stored"`
-	OAuthClientID    string            `json:"oauth_client_id,omitempty"`
-	OAuthScopes      string            `json:"oauth_scopes,omitempty"`
-	OAuthRedirectURI string            `json:"oauth_redirect_uri,omitempty"`
-	AuthorizeParams  map[string]string `json:"oauth_authorize_params,omitempty"`
-	OAuthConnected   *bool             `json:"oauth_connected,omitempty" jsonschema:"for oauth servers: whether tokens are stored for the current URL"`
-	OAuthExpiresAt   string            `json:"oauth_token_expires_at,omitempty"`
+	HasBearer         bool              `json:"has_bearer" jsonschema:"whether a static bearer token is stored"`
+	HeaderNames       []string          `json:"header_names" jsonschema:"names of the stored static headers (values are never returned)"`
+	HasClientSecret   bool              `json:"has_client_secret" jsonschema:"whether an OAuth client secret is stored"`
+	OAuthClientID     string            `json:"oauth_client_id,omitempty"`
+	OAuthScopes       string            `json:"oauth_scopes,omitempty"`
+	OAuthRedirectURI  string            `json:"oauth_redirect_uri,omitempty"`
+	OAuthAllowPrivate bool              `json:"oauth_allow_private,omitempty"`
+	AuthorizeParams   map[string]string `json:"oauth_authorize_params,omitempty"`
+	ToolsAllow        []string          `json:"tools_allow" jsonschema:"glob patterns over upstream tool names; empty means every tool is allowed"`
+	ToolsDeny         []string          `json:"tools_deny" jsonschema:"glob patterns, applied after tools_allow; matching tools are hidden and their calls fail"`
+	BlockKind         string            `json:"block_kind" jsonschema:"\"\", destructive or write: tools hidden by their annotations"`
+	KindExcept        []string          `json:"kind_except" jsonschema:"globs the kind switch leaves alone"`
+	KindLocked        bool              `json:"kind_locked" jsonschema:"the kind switch is locked: only a person in the admin UI can change it"`
+	RedactResults     bool              `json:"redact_results" jsonschema:"whether values of sensitive keys in tool results, resource contents and prompt messages are replaced with [redacted]"`
+	RedactKeys        []string          `json:"redact_keys" jsonschema:"extra key names redacted besides the built-in ones"`
+	OAuthConnected    *bool             `json:"oauth_connected,omitempty" jsonschema:"for oauth servers: whether tokens are stored for the current URL"`
+	OAuthExpiresAt    string            `json:"oauth_token_expires_at,omitempty"`
 }
 
 func (h *Handler) serverConfig(ctx context.Context, sv *store.Server) serverConfig {
 	c := serverConfig{
-		HasBearer:        sv.StaticBearer != "",
-		HeaderNames:      []string{},
-		HasClientSecret:  sv.OAuthClientSecret != "",
-		OAuthClientID:    sv.OAuthClientID,
-		OAuthScopes:      sv.OAuthScopes,
-		OAuthRedirectURI: sv.OAuthRedirectURI,
-		AuthorizeParams:  sv.OAuthAuthorizeParams,
+		HasBearer:         sv.StaticBearer != "",
+		HeaderNames:       []string{},
+		HasClientSecret:   sv.OAuthClientSecret != "",
+		OAuthClientID:     sv.OAuthClientID,
+		OAuthScopes:       sv.OAuthScopes,
+		OAuthRedirectURI:  sv.OAuthRedirectURI,
+		OAuthAllowPrivate: sv.OAuthAllowPrivate,
+		AuthorizeParams:   sv.OAuthAuthorizeParams,
+		ToolsAllow:        nonNil(sv.ToolsAllow),
+		ToolsDeny:         nonNil(sv.ToolsDeny),
+		BlockKind:         string(sv.BlockKind),
+		KindExcept:        nonNil(sv.KindExcept),
+		KindLocked:        sv.KindLocked,
+		RedactResults:     sv.RedactResults,
+		RedactKeys:        nonNil(sv.RedactKeys),
 	}
 	for n := range sv.StaticHeaders {
 		c.HeaderNames = append(c.HeaderNames, n)
@@ -245,6 +265,13 @@ func (h *Handler) serverConfig(ctx context.Context, sv *store.Server) serverConf
 		c.OAuthExpiresAt = stamp(st.ExpiresAt)
 	}
 	return c
+}
+
+func nonNil(l []string) []string {
+	if l == nil {
+		return []string{}
+	}
+	return l
 }
 
 type nameIn struct {
@@ -263,6 +290,8 @@ func (h *Handler) registerTools() {
 	h.registerServerTools()
 	h.registerOAuthTools()
 	h.registerNamespaceTools()
+	h.registerUsageTools()
+	h.registerRuleTools()
 }
 
 type listServersOut struct {
@@ -367,13 +396,31 @@ func (h *Handler) registerReadTools() {
 					return out, "", err
 				}
 			}
+			// Event text is scrubbed of the secrets of the server it is
+			// about, like every other upstream text. A server deleted since
+			// has no stored secrets left to look for. When the store cannot
+			// be read the events are still listed (that is when they are
+			// needed), with the text of servers it would have to scrub
+			// withheld.
+			servers, err := h.svc.Store.ListServers(ctx)
+			storeOK := err == nil
+			byID := make(map[int64]*store.Server, len(servers))
+			for _, sv := range servers {
+				byID[sv.ID] = sv
+			}
 			for _, e := range h.svc.Upstreams.Events(0) {
 				if in.Server != "" && e.Name != in.Server {
 					continue
 				}
+				msg := e.Message
+				if sv := byID[e.ServerID]; sv != nil {
+					msg = scrub(sv, msg)
+				} else if !storeOK && msg != "" {
+					msg = eventTextWithheld
+				}
 				out.Events = append(out.Events, eventInfo{
 					Time: stamp(e.Time), Server: e.Name, Kind: string(e.Kind),
-					From: string(e.From), To: string(e.To), Text: cut(e.Message, maxErrorText),
+					From: string(e.From), To: string(e.To), Text: cut(msg, maxErrorText),
 				})
 				if len(out.Events) == limit {
 					break

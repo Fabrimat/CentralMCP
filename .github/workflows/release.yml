@@ -37,10 +37,13 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/fabrimat/centralmcp
+          # latest is not moved by a pre-release (a tag with a suffix such
+          # as v1.2.0-rc.1): it stays on the last stable release. The semver
+          # major.minor pattern already skips pre-releases.
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - uses: docker/build-push-action@v6
         with:

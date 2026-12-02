@@ -71,6 +71,135 @@
 </section>
 {{end}}
 
+{{if not $s.New}}
+<section class="card" id="tools">
+  <h2>Tools and access rules</h2>
+  <p class="hint">Block a tool here and it disappears from tool lists and search, and calls to it fail, in every namespace. Rules are checked by the gateway on every call, including calls from the admin test.</p>
+  {{if $s.ToolsKnown}}
+  <p class="hint">{{len $s.Tools}} tools{{if $s.HiddenTools}}, {{$s.HiddenTools}} hidden{{end}}, from the {{if $s.ToolsLive}}live list{{else}}last-known-good list (the server is not connected){{end}}.</p>
+  <table class="list">
+    <thead><tr><th>Tool</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+    {{range $s.Tools}}
+    <tr>
+      <td><code>{{.Name}}</code>{{if .ReadOnly}}{{if deref .ReadOnly}} <span class="badge">read-only</span>{{end}}{{end}}</td>
+      <td>{{if .Exposed}}<span class="badge state-ok">allowed</span>{{range .Rules}} <span class="badge state-degraded" title="{{.Describe}}">some calls blocked</span>{{end}}{{else}}<span class="badge state-disabled">hidden</span> <span class="hint">{{.Reason}}</span>{{end}}</td>
+      <td>
+        {{if .BlockedByRule}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/tools/block">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="tool" value="{{.Name}}"><input type="hidden" name="blocked" value="0">
+          <button type="submit" class="secondary">Unblock</button>
+        </form>
+        {{else if .Exposed}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/tools/block">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="tool" value="{{.Name}}"><input type="hidden" name="blocked" value="1">
+          <button type="submit" class="danger">Block</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">The tool list is not known yet: use Check now to connect the server.</p>
+  {{end}}
+
+  <h3>Locks</h3>
+  <p class="hint">A locked rule can be unlocked, and so changed or removed, only here by a signed-in person: never through the admin MCP endpoint, config apply or import. While a server has a locked rule, automation also cannot delete it, change its URL, transport, authentication mode or headers, or add another server on the same host. {{if $s.HumanOnly}}<strong>Permissions are human-only</strong>: every permission change is reserved to this UI (Settings).{{else}}To reserve every permission change to this UI, use Settings.{{end}}</p>
+  <form method="post" action="/admin/servers/{{$s.ID}}/kind-lock">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="locked" value="{{if $s.KindLocked}}0{{else}}1{{end}}">
+    <p>Kind switch: <code>{{if $s.BlockKind}}{{$s.BlockKind}}{{else}}off{{end}}</code> {{if $s.KindLocked}}<span class="badge state-down">locked</span>{{end}}
+    <button type="submit" class="secondary">{{if $s.KindLocked}}Unlock{{else}}Lock{{end}} the kind switch</button></p>
+  </form>
+
+  <h3>Prompts and resources</h3>
+  {{if $s.ItemsKnown}}{{if $s.Items}}
+  <table class="list">
+    <thead><tr><th>Name or URI</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+    {{range $s.Items}}
+    <tr>
+      <td><span class="hint">{{.Kind}}</span> <code>{{.Name}}</code></td>
+      <td>{{if .Exposed}}<span class="badge state-ok">allowed</span>{{else}}<span class="badge state-disabled">hidden</span>{{end}}</td>
+      <td>
+        {{if .BlockedByRule}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/tools/block">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="target" value="{{.Target}}"><input type="hidden" name="tool" value="{{.Name}}"><input type="hidden" name="blocked" value="0">
+          <button type="submit" class="secondary">Unblock</button>
+        </form>
+        {{else if .Exposed}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/tools/block">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="target" value="{{.Target}}"><input type="hidden" name="tool" value="{{.Name}}"><input type="hidden" name="blocked" value="1">
+          <button type="submit" class="danger">Block</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="hint">This server offers no prompts or resources.</p>{{end}}
+  {{else}}<p class="hint">Prompts and resources are listed while the server is connected. Rules for them can be added below at any time.</p>{{end}}
+
+  <h3>Rules</h3>
+  {{if $s.Rules}}
+  <table class="list">
+    <thead><tr><th>Rule</th><th>Applies in</th><th>Note</th><th></th></tr></thead>
+    <tbody>
+    {{range $s.Rules}}
+    <tr>
+      <td>{{if .Locked}}<span class="badge state-down">locked</span> {{end}}<code>{{.Text}}</code>{{if .Corrupt}} <span class="badge state-down">unreadable: every tool is hidden until it is removed</span>{{end}}</td>
+      <td>{{.Scope}}</td>
+      <td>{{.Note}}</td>
+      <td>
+        <form method="post" action="/admin/servers/{{$s.ID}}/rules/{{.ID}}/lock">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="locked" value="{{if .Locked}}0{{else}}1{{end}}">
+          <button type="submit" class="secondary">{{if .Locked}}Unlock{{else}}Lock{{end}}</button>
+        </form>
+        {{if not .Locked}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/rules/{{.ID}}/delete" hx-confirm="Remove this rule?">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <button type="submit" class="secondary">Remove</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No rules.</p>
+  {{end}}
+
+  <form method="post" action="/admin/servers/{{$s.ID}}/rules" class="form">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="rule_target">Blocks</label>
+    <select id="rule_target" name="target">
+      <option value="tool" selected>Tools</option>
+      <option value="resource">Resources (URI)</option>
+      <option value="prompt">Prompts</option>
+    </select>
+    <label for="rule_pattern">Name</label>
+    <input id="rule_pattern" name="pattern" required maxlength="512" autocomplete="off" placeholder="clickup_execute_operator">
+    <p class="hint">The upstream tool or prompt name without the server prefix, or a resource URI (a resource template is matched by its URI template); <code>*</code> and <code>?</code> match several.</p>
+    <label for="rule_conditions">Block only calls where (optional)</label>
+    <textarea id="rule_conditions" name="conditions" rows="3" autocomplete="off" placeholder="model in automation&#10;operator in delete, delete_many"></textarea>
+    <p class="hint">Tools only. One condition per line, all must hold: <code>argument in value, value</code> blocks those values; <code>argument not in value, value</code> allows only those values and blocks the rest, a missing argument included. Nested arguments are written <code>body.type</code>. Values ignore case and accept <code>*</code>. Empty blocks the whole tool.</p>
+    <label for="rule_namespace">Applies in</label>
+    <select id="rule_namespace" name="namespace">
+      <option value="" selected>Every namespace</option>
+      {{range $s.Namespaces}}<option value="{{.ID}}">{{.Slug}}</option>{{end}}
+    </select>
+    <p class="hint">A namespace is a key profile: a rule for one namespace blocks the clients that use its keys or tailnet identities, and not the others. The tool list above shows the rules of every namespace; the per-tool buttons always apply everywhere.</p>
+    <label for="rule_note">Note</label>
+    <input id="rule_note" name="note" maxlength="200" autocomplete="off" placeholder="why">
+    <label class="check"><input type="checkbox" name="locked"> Lock it: only a person in this UI can unlock or remove it</label>
+    <div class="buttons"><button type="submit">Add rule</button></div>
+  </form>
+</section>
+{{end}}
+
 <form method="post" action="{{if $s.New}}/admin/servers{{else}}/admin/servers/{{$s.ID}}{{end}}" class="card form">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
 
@@ -90,6 +219,32 @@
   <label for="tool_timeout">Tool call timeout (seconds)</label>
   <input id="tool_timeout" name="tool_timeout" type="number" min="0" max="86400" step="1" value="{{$s.ToolTimeout}}">
   <p class="hint">0 means no timeout. A call that gets no answer and no progress notification for this long fails with a tool error and is not retried; every progress notification from the server starts the time again.</p>
+
+  <fieldset>
+    <legend>Tool filter and redaction</legend>
+    <label for="tools_allow">Allowed tools</label>
+    <textarea id="tools_allow" name="tools_allow" rows="4" autocomplete="off" placeholder="list_*&#10;get_*">{{$s.ToolsAllow}}</textarea>
+    <p class="hint">One pattern per line, matched against the upstream tool name (<code>*</code> matches any run of characters, <code>?</code> one character, everything else is literal). Empty allows every tool.</p>
+    <label for="tools_deny">Denied tools</label>
+    <textarea id="tools_deny" name="tools_deny" rows="3" autocomplete="off" placeholder="get_me">{{$s.ToolsDeny}}</textarea>
+    <p class="hint">Applied after the allowed list. A hidden tool is absent from tool lists and search, and calls to it fail.</p>
+    <label for="block_kind">Block tools by kind</label>
+    <select id="block_kind" name="block_kind">
+      <option value=""{{if eq $s.BlockKind ""}} selected{{end}}>No</option>
+      <option value="destructive"{{if eq $s.BlockKind "destructive"}} selected{{end}}>Destructive tools</option>
+      <option value="write"{{if eq $s.BlockKind "write"}} selected{{end}}>Every tool not marked read-only</option>
+    </select>
+    <p class="hint">Uses the annotations the server gives its tools (<code>readOnlyHint</code>, <code>destructiveHint</code>). They are the server's own claims: a tool without them counts as writing and destructive, and denies above always win.</p>
+    <label for="kind_except">Kind exceptions</label>
+    <textarea id="kind_except" name="kind_except" rows="2" autocomplete="off" placeholder="create_task">{{$s.KindExcept}}</textarea>
+    <p class="hint">Patterns the kind switch leaves alone, one per line. The tool filter and the rules still apply to them.</p>
+    <label class="check"><input type="checkbox" name="redact_results"{{if $s.RedactResults}} checked{{end}}> Redact secrets in tool results, resources and prompts</label>
+    <p class="hint">Replaces the values of keys such as <code>access_token</code>, <code>refresh_token</code>, <code>token</code>, <code>api_key</code>, <code>secret</code>, <code>password</code> and <code>authorization</code> with <code>[redacted]</code>, at any depth.</p>
+    <label for="redact_keys">Extra keys to redact</label>
+    <textarea id="redact_keys" name="redact_keys" rows="2" autocomplete="off" placeholder="session_key">{{$s.RedactKeys}}</textarea>
+    <p class="hint">One key name per line; case and <code>-</code> versus <code>_</code> do not matter.</p>
+    <p class="hint">To block single tools or single actions of a tool, use <a href="#tools">Tools and access rules</a> below.</p>
+  </fieldset>
 
   <label class="check"><input type="checkbox" name="enabled"{{if $s.Enabled}} checked{{end}}> Enabled</label>
 
@@ -133,6 +288,8 @@
       <label for="oauth_authorize_params">Extra authorize parameters</label>
       <textarea id="oauth_authorize_params" name="oauth_authorize_params" rows="3" autocomplete="off" placeholder="prompt=consent">{{$s.AuthorizeParams}}</textarea>
       <p class="hint">One <code>Name=value</code> per line, added to the authorization request.</p>
+      <label class="check"><input type="checkbox" name="oauth_allow_private"{{if $s.OAuthAllowPrivate}} checked{{end}}> Allow private and tailnet addresses</label>
+      <p class="hint">Off by default: discovery, registration and token requests refuse private (10.x, 192.168.x, fc00::/7) and tailnet (100.64.0.0/10) addresses, so a server cannot point the gateway at your network. Turn it on only for a self-hosted authorization server on your LAN or tailnet. Link-local addresses (cloud metadata) stay refused.</p>
     </div>
   </fieldset>
 

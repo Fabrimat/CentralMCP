@@ -23,10 +23,15 @@ const (
 	funnelMaxConns       = 64
 )
 
+// idleTimeout closes a keep-alive connection that has no request in flight.
+const idleTimeout = 2 * time.Minute
+
 // newServer is the server of the plain and tailnet listeners. It sets no
-// read, write or idle timeout: MCP clients keep event streams open.
+// read or write timeout: MCP clients keep event streams open, and those
+// would be cut. The idle timeout only applies between requests, so it ends
+// unused keep-alive connections without touching an open stream.
 func newServer(addr string, h http.Handler) *http.Server {
-	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: idleTimeout}
 }
 
 // newFunnelServer is the server of the Funnel listener: short timeouts, small
@@ -111,6 +116,10 @@ func (g *serverGroup) serve(ln net.Listener, srv *http.Server) bool {
 	return true
 }
 
+// shutdown stops every server gracefully until ctx ends. Connections still
+// open then (a client keeping a stream or a slow request) are closed: a
+// stop that needed to cut them is still a normal stop, not a failure, so it
+// does not make the process exit with an error.
 func (g *serverGroup) shutdown(ctx context.Context) error {
 	g.mu.Lock()
 	g.closed = true
@@ -118,7 +127,12 @@ func (g *serverGroup) shutdown(ctx context.Context) error {
 	g.mu.Unlock()
 	var errs []error
 	for _, s := range list {
-		errs = append(errs, s.Shutdown(ctx))
+		err := s.Shutdown(ctx)
+		if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			slog.Warn("closing connections still open at the end of the shutdown window", "addr", s.Addr)
+			err = s.Close()
+		}
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

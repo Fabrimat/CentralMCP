@@ -43,6 +43,9 @@ type Deps struct {
 	OAuthCallback http.Handler
 	// OAuthClientMetadata serves /oauth/client-metadata.json. Optional.
 	OAuthClientMetadata http.Handler
+	// Metrics, if set, serves GET /metrics. It is never on the public
+	// (Funnel) handler.
+	Metrics http.Handler
 }
 
 // PublicDeps are the handlers of the public listener.
@@ -114,6 +117,9 @@ func NewSet(d Deps, ts Tailscale) Set {
 func New(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz(d))
+	if d.Metrics != nil {
+		mux.Handle("GET /metrics", d.Metrics)
+	}
 	if d.Gateway != nil {
 		mux.Handle("/mcp", d.Gateway)
 		mux.Handle("/n/{slug}/mcp", d.Gateway)

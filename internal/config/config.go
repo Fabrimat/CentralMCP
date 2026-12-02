@@ -28,8 +28,11 @@ type Config struct {
 	// SecretKey encrypts secrets at rest (bearer tokens, OAuth tokens).
 	// 32 bytes, base64 encoded in the environment.
 	SecretKey []byte
-	// AdminPassword protects the admin UI.
-	AdminPassword string
+	// AdminPassword protects the admin UI. AdminPasswordHash is the
+	// alternative: a bcrypt hash of the password, so the password itself is
+	// not in the environment. Exactly one of them is set.
+	AdminPassword     string
+	AdminPasswordHash string
 	// LazyConnect opens upstream sessions on first use instead of when a
 	// server is added or changed.
 	LazyConnect bool
@@ -43,8 +46,23 @@ type Config struct {
 	// provider fetches <PublicURL>/oauth/client-metadata.json itself, so
 	// that path must be reachable by it.
 	OAuthCIMD bool
+	// OAuthAllowPrivate lets the OAuth flows of every server reach private
+	// and tailnet addresses (CENTRALMCP_OAUTH_ALLOW_PRIVATE). Default off;
+	// a server can also opt in by itself.
+	OAuthAllowPrivate bool
 	// AdminMCP turns on the admin MCP endpoint at /admin/mcp. Default off.
 	AdminMCP bool
+	// Metrics serves /metrics (Prometheus text format) on the private
+	// listeners. Default off.
+	Metrics bool
+	// MetricsToken, if set, must be sent as a bearer token to read
+	// /metrics. It is a secret: never log or show it.
+	MetricsToken string
+	// CallLog records one row of metadata per tool call (never arguments
+	// or results). Default off.
+	CallLog bool
+	// CallLogDays is how long the call log keeps calls. Default 30.
+	CallLogDays int
 	// TSEnable starts the built-in Tailscale node (tsnet). Default off.
 	TSEnable bool
 	// TSHostname is the node's name on the tailnet. Default "centralmcp".
@@ -61,6 +79,11 @@ type Config struct {
 	// TSControlURL is the coordination server of a self-hosted control
 	// plane. Empty: Tailscale's own.
 	TSControlURL string
+
+	// Warnings are settings that are accepted but have no effect or look
+	// like a mistake. They name variables only, never values, so they can
+	// be logged as they are.
+	Warnings []string
 }
 
 var hostLabelRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -72,9 +95,10 @@ func Load() (*Config, error) {
 
 func load(getenv func(string) string) (*Config, error) {
 	cfg := &Config{
-		Addr:          valueOr(getenv("CENTRALMCP_ADDR"), ":8080"),
-		DataDir:       valueOr(getenv("CENTRALMCP_DATA_DIR"), "/data"),
-		AdminPassword: getenv("CENTRALMCP_ADMIN_PASSWORD"),
+		Addr:              valueOr(getenv("CENTRALMCP_ADDR"), ":8080"),
+		DataDir:           valueOr(getenv("CENTRALMCP_DATA_DIR"), "/data"),
+		AdminPassword:     getenv("CENTRALMCP_ADMIN_PASSWORD"),
+		AdminPasswordHash: strings.TrimSpace(getenv("CENTRALMCP_ADMIN_PASSWORD_HASH")),
 	}
 
 	var errs []error
@@ -87,12 +111,47 @@ func load(getenv func(string) string) (*Config, error) {
 		cfg.OAuthCIMD = b
 	}
 
+	if v := strings.TrimSpace(getenv("CENTRALMCP_OAUTH_ALLOW_PRIVATE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_OAUTH_ALLOW_PRIVATE must be true or false, got %q", v))
+		}
+		cfg.OAuthAllowPrivate = b
+	}
+
 	if v := strings.TrimSpace(getenv("CENTRALMCP_ADMIN_MCP")); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("CENTRALMCP_ADMIN_MCP must be true or false, got %q", v))
 		}
 		cfg.AdminMCP = b
+	}
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_METRICS")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_METRICS must be true or false, got %q", v))
+		}
+		cfg.Metrics = b
+	}
+	// A secret: kept out of every message.
+	cfg.MetricsToken = strings.TrimSpace(getenv("CENTRALMCP_METRICS_TOKEN"))
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_CALL_LOG")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_CALL_LOG must be true or false, got %q", v))
+		}
+		cfg.CallLog = b
+	}
+	cfg.CallLogDays = 30
+	if v := strings.TrimSpace(getenv("CENTRALMCP_CALL_LOG_DAYS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 3650 {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_CALL_LOG_DAYS must be a number of days from 1 to 3650, got %q", v))
+		} else {
+			cfg.CallLogDays = n
+		}
 	}
 
 	if v := strings.TrimSpace(getenv("CENTRALMCP_TS_ENABLE")); v != "" {
@@ -139,11 +198,41 @@ func load(getenv func(string) string) (*Config, error) {
 		errs = append(errs, fmt.Errorf("CENTRALMCP_PUBLIC_URL must be an absolute http(s) URL, got %q", rawURL))
 	} else {
 		cfg.PublicURL = publicURL
+		// Warnings, not errors: a gateway without OAuth servers works with
+		// such a URL, and must keep starting. The URL is not quoted, since
+		// user info may hold a password.
+		if publicURL.User != nil {
+			// Dropped, so it is never logged, sent in a webhook or put in a
+			// redirect URI.
+			publicURL.User = nil
+			cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_PUBLIC_URL contains a user name or password: it is ignored; remove it")
+		}
+		if publicURL.RawQuery != "" || publicURL.ForceQuery || publicURL.Fragment != "" {
+			// Paths are appended to it (/oauth/callback), which a query or
+			// a fragment swallows.
+			cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_PUBLIC_URL has a query or a fragment: OAuth redirect URIs built from it are broken; remove it")
+		}
+	}
+	if cfg.OAuthCIMD && cfg.PublicURL != nil && cfg.PublicURL.Scheme != "https" {
+		cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_OAUTH_CIMD is ignored: client ID metadata documents need an https CENTRALMCP_PUBLIC_URL")
+	}
+	if !cfg.TSEnable {
+		var unused []string
+		for _, k := range []string{"CENTRALMCP_TS_HOSTNAME", "CENTRALMCP_TS_AUTHKEY", "CENTRALMCP_TS_CONTROL_URL", "CENTRALMCP_TS_LOG_UPLOAD"} {
+			if strings.TrimSpace(getenv(k)) != "" {
+				unused = append(unused, k)
+			}
+		}
+		if len(unused) > 0 {
+			cfg.Warnings = append(cfg.Warnings, strings.Join(unused, ", ")+" ignored: CENTRALMCP_TS_ENABLE is not true")
+		}
 	}
 
-	key, err := base64.StdEncoding.DecodeString(getenv("CENTRALMCP_SECRET_KEY"))
+	// Trimmed: a key read from a file often ends with a newline.
+	rawKey := strings.TrimSpace(getenv("CENTRALMCP_SECRET_KEY"))
+	key, err := base64.StdEncoding.DecodeString(rawKey)
 	switch {
-	case getenv("CENTRALMCP_SECRET_KEY") == "":
+	case rawKey == "":
 		errs = append(errs, errors.New("CENTRALMCP_SECRET_KEY is required (32 random bytes, base64)"))
 	case err != nil || len(key) != 32:
 		errs = append(errs, errors.New("CENTRALMCP_SECRET_KEY must be 32 bytes encoded as base64"))
@@ -179,8 +268,16 @@ func load(getenv func(string) string) (*Config, error) {
 		}
 	}
 
-	if cfg.AdminPassword == "" {
-		errs = append(errs, errors.New("CENTRALMCP_ADMIN_PASSWORD is required"))
+	switch {
+	case cfg.AdminPassword != "" && cfg.AdminPasswordHash != "":
+		errs = append(errs, errors.New("set CENTRALMCP_ADMIN_PASSWORD or CENTRALMCP_ADMIN_PASSWORD_HASH, not both"))
+	case cfg.AdminPasswordHash != "":
+		// The hash is not quoted: it is a secret too.
+		if err := ValidatePasswordHash(cfg.AdminPasswordHash); err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_ADMIN_PASSWORD_HASH: %w", err))
+		}
+	case cfg.AdminPassword == "":
+		errs = append(errs, errors.New("CENTRALMCP_ADMIN_PASSWORD (or CENTRALMCP_ADMIN_PASSWORD_HASH) is required"))
 	}
 
 	if err := errors.Join(errs...); err != nil {

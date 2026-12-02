@@ -30,11 +30,26 @@ type ServerInput struct {
 	OAuthClientID    *string
 	OAuthScopes      *string
 	OAuthRedirectURI *string
+	// OAuthAllowPrivate switches the server's opt-in to private and tailnet
+	// addresses for its OAuth flows, when non-nil.
+	OAuthAllowPrivate *bool
 	// ToolTimeout is the per-call timeout in seconds; 0 means none.
 	ToolTimeout *int
 	// OAuthAuthorizeParams replaces the stored parameters when non-nil; an
 	// empty map removes them.
 	OAuthAuthorizeParams map[string]string
+	// ToolsAllow and ToolsDeny replace the tool filter lists when non-nil;
+	// an empty list removes the list.
+	ToolsAllow []string
+	ToolsDeny  []string
+	// RedactResults switches the redaction of sensitive keys in tool
+	// results; RedactKeys replaces the extra key names when non-nil.
+	RedactResults *bool
+	RedactKeys    []string
+	// BlockKind sets the kind switch when non-nil; KindExcept replaces its
+	// exceptions when non-nil.
+	BlockKind  *store.BlockKind
+	KindExcept []string
 
 	StaticBearer      string
 	ClearBearer       bool
@@ -44,37 +59,16 @@ type ServerInput struct {
 	ClearClientSecret bool
 }
 
-var headerNameRE = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
-
-// Headers the transport sets itself; overriding them would break MCP.
-var reservedHeaders = map[string]bool{
-	"host": true, "content-length": true, "content-type": true, "accept": true,
-	"connection": true, "transfer-encoding": true, "mcp-session-id": true,
-	"mcp-protocol-version": true, "last-event-id": true,
-}
-
 var paramNameRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
 
-func hasControl(s string) bool {
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			return true
-		}
-	}
-	return false
-}
+func hasControl(s string) bool { return store.HasControl(s) }
 
-// ValidateHeaders checks static header names against the reserved set.
+// ValidateHeaders checks static headers with store.CheckHeader: no control
+// characters, valid names, none of the headers the gateway sets itself.
 func ValidateHeaders(h map[string]string) error {
 	for name, value := range h {
-		if hasControl(name) || hasControl(value) {
-			return invalidf("Headers cannot contain line breaks or control characters.")
-		}
-		if !headerNameRE.MatchString(name) {
-			return invalidf(fmt.Sprintf("The header name %q is not valid.", name))
-		}
-		if reservedHeaders[strings.ToLower(name)] {
-			return invalidf(fmt.Sprintf("The %s header is set by the gateway and cannot be overridden.", name))
+		if err := store.CheckHeader(name, value); err != nil {
+			return invalidf(err.Error())
 		}
 	}
 	return nil
@@ -134,6 +128,18 @@ func FormatParams(p map[string]string) string {
 	return strings.Join(lines, "\n")
 }
 
+// ParseListLines reads a list, one entry per line. Blank lines are skipped
+// and each entry is trimmed; the result is never nil.
+func ParseListLines(text string) []string {
+	out := []string{}
+	for _, line := range strings.Split(text, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
 // ParseHeaderLines reads static headers, one Name: value per line.
 func ParseHeaderLines(text string) (map[string]string, error) {
 	out := map[string]string{}
@@ -144,7 +150,7 @@ func ParseHeaderLines(text string) (map[string]string, error) {
 		}
 		name, value, ok := strings.Cut(line, ":")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
-		if !ok || !headerNameRE.MatchString(name) {
+		if !ok || !store.HeaderNameRE.MatchString(name) {
 			return nil, invalidf("Each header must be on its own line as Name: value.")
 		}
 		if err := ValidateHeaders(map[string]string{name: value}); err != nil {
@@ -182,11 +188,32 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 	if in.OAuthScopes != nil {
 		sv.OAuthScopes = strings.TrimSpace(*in.OAuthScopes)
 	}
+	if in.OAuthAllowPrivate != nil {
+		sv.OAuthAllowPrivate = *in.OAuthAllowPrivate
+	}
 	if in.OAuthRedirectURI != nil {
 		sv.OAuthRedirectURI = strings.TrimSpace(*in.OAuthRedirectURI)
 	}
 	if in.ToolTimeout != nil {
 		sv.ToolTimeout = *in.ToolTimeout
+	}
+	if in.ToolsAllow != nil {
+		sv.ToolsAllow = cleanList(in.ToolsAllow)
+	}
+	if in.ToolsDeny != nil {
+		sv.ToolsDeny = cleanList(in.ToolsDeny)
+	}
+	if in.BlockKind != nil {
+		sv.BlockKind = *in.BlockKind
+	}
+	if in.KindExcept != nil {
+		sv.KindExcept = cleanList(in.KindExcept)
+	}
+	if in.RedactResults != nil {
+		sv.RedactResults = *in.RedactResults
+	}
+	if in.RedactKeys != nil {
+		sv.RedactKeys = cleanList(in.RedactKeys)
 	}
 	if in.OAuthAuthorizeParams != nil {
 		if err := ValidateParams(in.OAuthAuthorizeParams); err != nil {
@@ -251,6 +278,19 @@ func originOf(raw string) string {
 	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
+// cleanList returns a copy of l with each entry trimmed, nil when empty.
+// Validation of the entries is the store's.
+func cleanList(l []string) []string {
+	if len(l) == 0 {
+		return nil
+	}
+	out := make([]string, len(l))
+	for i, e := range l {
+		out[i] = strings.TrimSpace(e)
+	}
+	return out
+}
+
 func copyMap(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
@@ -262,8 +302,11 @@ func copyMap(m map[string]string) map[string]string {
 // CreateServer stores a new server and reloads the gateway. The attempted
 // server is returned with an error too, once the input was understood.
 func (s *Service) CreateServer(ctx context.Context, in ServerInput) (*store.Server, error) {
-	sv, err := ApplyServer(&store.Server{}, in)
+	sv, err := ApplyServer(&store.Server{RedactResults: true}, in)
 	if err != nil {
+		return sv, err
+	}
+	if err := s.guardServerCreate(ctx, sv); err != nil {
 		return sv, err
 	}
 	if err := s.Store.CreateServer(ctx, sv); err != nil {
@@ -283,6 +326,9 @@ func (s *Service) UpdateServer(ctx context.Context, id int64, in ServerInput) (u
 	}
 	updated, err = ApplyServer(existing, in)
 	if err != nil {
+		return updated, existing, err
+	}
+	if err := s.guardServerUpdate(ctx, existing, updated); err != nil {
 		return updated, existing, err
 	}
 	if err := s.Store.UpdateServer(ctx, updated); err != nil {
@@ -309,6 +355,16 @@ func (s *Service) DeleteServer(ctx context.Context, id int64) error {
 	sv, err := s.Store.GetServer(ctx, id)
 	if err != nil {
 		return fromStore(err)
+	}
+	if hasLocks(sv) {
+		// Deleting would drop the locked rules with the server, and a new
+		// server under the same name would start without them.
+		if err := s.needHuman("deleting server "+sv.Name, "It has locked rules."); err != nil {
+			return err
+		}
+	}
+	if err := s.guardPermission(ctx, "deleting server "+sv.Name); err != nil {
+		return err
 	}
 	if s.OAuth != nil && sv.AuthMode == store.AuthOAuth {
 		// Also clears the in-memory copy of its tokens.

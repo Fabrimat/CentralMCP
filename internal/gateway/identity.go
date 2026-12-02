@@ -78,19 +78,20 @@ func identityAllowed(r *http.Request, hosts func() []string) bool {
 // It is false unless exactly one namespace maps the caller's login or one of
 // its tags: no match and several matches are both a denial. Mappings are read
 // from the store on every request, so removing one denies at once.
-func (g *Gateway) identityNamespace(r *http.Request) (id int64, ok bool, err error) {
+// who is the caller's login, or its tags when it has none, for the call log.
+func (g *Gateway) identityNamespace(r *http.Request) (id int64, who string, ok bool, err error) {
 	info, _ := r.Context().Value(tailnetKey{}).(tailnetInfo)
 	if info.who == nil {
-		return 0, false, nil
+		return 0, "", false, nil
 	}
 	if !identityAllowed(r, info.hosts) {
 		g.log.Info("tailnet identity refused: cross-site request or unexpected host", "host", r.Host)
-		return 0, false, errForbidden
+		return 0, "", false, errForbidden
 	}
 	login, tags, werr := info.who(r.Context(), r.RemoteAddr)
 	if werr != nil {
 		g.log.Info("tailnet identity lookup failed", "err", werr)
-		return 0, false, nil
+		return 0, "", false, nil
 	}
 	var identities []string
 	if login = strings.TrimSpace(login); login != "" {
@@ -99,10 +100,17 @@ func (g *Gateway) identityNamespace(r *http.Request) (id int64, ok bool, err err
 	identities = append(identities, tags...)
 	ids, err := g.store.NamespaceIDsByIdentity(r.Context(), identities)
 	if err != nil {
-		return 0, false, err
+		return 0, "", false, err
 	}
 	if len(ids) != 1 {
-		return 0, false, nil
+		return 0, "", false, nil
 	}
-	return ids[0], true, nil
+	who = login
+	if who == "" {
+		who = strings.Join(tags, ",")
+	}
+	if r := []rune(who); len(r) > 128 {
+		who = string(r[:128])
+	}
+	return ids[0], who, true, nil
 }
