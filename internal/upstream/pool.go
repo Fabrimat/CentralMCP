@@ -359,11 +359,14 @@ func (p *Pool) Restart(serverID int64) {
 		return
 	}
 	fresh := newUpstream(p, old.cfg)
+	// Read before the pool lock is released: from then on another
+	// goroutine can get fresh and start its supervisor, which writes state.
+	to := fresh.state
 	p.ups[serverID] = fresh
 	from := old.health().State
 	p.mu.Unlock()
 	old.stop()
-	p.emit(Event{ServerID: serverID, Name: fresh.cfg.Name, Kind: EventState, From: from, To: fresh.state, Message: "restarted"})
+	p.emit(Event{ServerID: serverID, Name: fresh.cfg.Name, Kind: EventState, From: from, To: to, Message: "restarted"})
 	p.changed(serverID)
 	p.preconnect(fresh)
 }
