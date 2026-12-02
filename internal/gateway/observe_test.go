@@ -111,3 +111,24 @@ func TestEveryCallIsObservedOnce(t *testing.T) {
 		t.Fatal("unknown outcome")
 	}
 }
+
+// A call made with a tailnet identity reports the identity, not a key.
+func TestObservedCallerIsTheTailnetIdentity(t *testing.T) {
+	log := &callLog{}
+	f := newFakeUpstream(t, "a:")
+	e := newEnvWith(t, func(o *Options) { o.OnCall = log.add })
+	e.addServer("tt", f)
+	e.addNamespace("dev", "tt")
+	e.mapIdentity("dev", "tag:bot")
+	e.reload()
+	srv := e.tailnetServer(&fakeWhoIs{tags: []string{"tag:bot"}})
+	c, err := e.connectURL(srv.URL+"/mcp", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.call(t, "tt__echo", "x")
+	got := log.take()
+	if len(got) != 1 || got[0].Caller.Identity != "tag:bot" || got[0].Caller.KeyID != 0 {
+		t.Fatalf("observed %+v", got)
+	}
+}

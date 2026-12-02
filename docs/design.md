@@ -256,6 +256,14 @@ Enforcement is by membership in the gateway: a tool that is not in the namespace
 - Calls are counted through `gateway.Options.OnCall`, which the gateway calls once per tool call on every path (a registered tool, `call_tool` of a lazy namespace, a kept tool of a server in an outage, a filtered tool, an unavailable member), after it finished, with the namespace, server, tool, start, duration, outcome and caller (API key ID and prefix). It never carries arguments or results. Metrics use the server and the outcome only: tool names are upstream text and unbounded, so they never become labels. Per server there is one counter per outcome and one histogram with fixed buckets (0.05 s to 120 s).
 - Call series of a server that no longer exists are dropped at the next scrape, so memory stays bounded by the configured servers.
 
+## Tool call log
+
+- Off unless `CENTRALMCP_CALL_LOG=true`. `internal/calllog` consumes `gateway.Options.OnCall` (see Metrics): one call, one row in `tool_calls` (migration 0012): start (Unix ms), namespace slug, server name, tool name cut to 128 characters, duration in ms, outcome, API key ID and prefix or tailnet identity. No foreign keys, so the history outlives a deleted server or key.
+- Metadata only. Arguments, results and upstream error text are never stored: the outcome is a fixed word chosen by the gateway.
+- Off the call path: `Record` puts the row in a bounded queue (4096) and never blocks; a full queue or a failed write drops rows and counts them. One writer inserts in batches of up to 500 rows in a transaction every 2 s, prunes every 10 minutes (older than `CENTRALMCP_CALL_LOG_DAYS`, default 30, then the oldest beyond 100,000 rows), and flushes what is queued on shutdown, after the gateway and before the database closes.
+- Reading: `ToolUsageSince` and `CallerUsageSince` aggregate in SQLite (counts per outcome, average and maximum duration, last call). The admin UI's Usage page (`GET /admin/usage`, session required like every admin route) and the admin MCP tool `tool_usage` (tool names returned as `untrusted_upstream_name`) show them; both say when the log is off.
+- A caller is the key's ID and display prefix, or for a tailnet identity the login (or the tags of a tagged node), cut to 128 characters.
+
 ## Memory budget
 
 - No CGO, pure Go SQLite, `GOMEMLIMIT=40MiB` in the image.

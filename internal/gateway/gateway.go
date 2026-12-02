@@ -253,7 +253,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// valid key is never second-guessed: it gets the usual 401. The alias
 	// always needs a key.
 	if len(r.Header.Values("Authorization")) == 0 && slug == "" {
-		id, ok, err := g.identityNamespace(r)
+		id, who, ok, err := g.identityNamespace(r)
 		if errors.Is(err, errForbidden) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
@@ -268,6 +268,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nsID = id
+		caller = Caller{Identity: who}
 	} else {
 		key, ok := bearerToken(r)
 		if !ok {
