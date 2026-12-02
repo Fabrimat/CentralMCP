@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -211,18 +213,18 @@ func leaves(v any, path []string, out []leaf) []leaf {
 		if len(path) == 0 {
 			return append(out, leaf{opaque: true})
 		}
-		// Keys are matched without regard to case, and every key that
-		// matches is looked into: an upstream decoding into a struct (Go's
-		// encoding/json, for one) takes "Operator" for "operator".
-		found := false
+		// Every key equal to the name without regard to case is looked
+		// into: an upstream decoding into a struct (Go's encoding/json, for
+		// one) takes "Operator" for "operator". A case variant only adds
+		// values to check; it never stands in for the exact key, so when
+		// the exact key is absent the argument also counts as missing.
+		if _, exact := x[path[0]]; !exact {
+			out = append(out, leaf{missing: true})
+		}
 		for k, next := range x {
 			if strings.EqualFold(k, path[0]) {
-				found = true
 				out = leaves(next, path[1:], out)
 			}
-		}
-		if !found {
-			return append(out, leaf{missing: true})
 		}
 		return out
 	}
@@ -234,6 +236,10 @@ func leaves(v any, path []string, out []leaf) []leaf {
 	case string:
 		return append(out, leaf{text: normalizeValue(x)})
 	case json.Number:
+		if len(x) > maxNumberLen {
+			// Too long to compare cheaply: refuse rather than guess.
+			return append(out, leaf{opaque: true})
+		}
 		return append(out, leaf{text: normalizeValue(x.String()), number: true})
 	case bool:
 		return append(out, leaf{text: fmt.Sprint(x)})
@@ -241,10 +247,23 @@ func leaves(v any, path []string, out []leaf) []leaf {
 	return append(out, leaf{opaque: true})
 }
 
+// maxNumberLen bounds the numbers compared by value; a longer number in
+// the arguments cannot be compared and makes the condition hold.
+const maxNumberLen = 64
+
 // canonicalNumber is a number in one spelling, so 1.50, 1.5 and 15e-1 are
 // the same value. ok is false for text that is not a finite number.
 func canonicalNumber(s string) (string, bool) {
-	f, ok := new(big.Float).SetPrec(256).SetString(strings.TrimSpace(s))
+	s = strings.TrimSpace(s)
+	if len(s) > maxNumberLen {
+		return "", false
+	}
+	// strconv bounds the work and the magnitude before big.Float, whose
+	// cost grows with the exponent, sees the text.
+	if v, err := strconv.ParseFloat(s, 64); err != nil || math.IsInf(v, 0) {
+		return "", false
+	}
+	f, ok := new(big.Float).SetPrec(256).SetString(s)
 	if !ok || f.IsInf() {
 		return "", false
 	}
