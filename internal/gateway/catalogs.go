@@ -23,8 +23,9 @@ type catalogs struct {
 	mu      sync.Mutex
 	entries map[int64]catalogEntry
 	loaded  bool
-	// written is what the store holds per server (URL and tool JSON), so an
-	// unchanged list is not written again.
+	// written is a digest of what the store holds per server (URL and tool
+	// JSON), so an unchanged list is not written again. A digest, not the
+	// JSON itself: the tool lists are already held in entries.
 	written map[int64]string
 	pending map[int64]catalogEntry
 
@@ -80,7 +81,7 @@ func (c *catalogs) load(ctx context.Context, servers []*store.Server) {
 					c.entries[row.ServerID] = catalogEntry{url: row.URL, tools: tools}
 				}
 				if _, ok := c.written[row.ServerID]; !ok {
-					c.written[row.ServerID] = row.URL + "\x00" + row.ToolsJSON
+					c.written[row.ServerID] = digest(row.URL, row.ToolsJSON)
 				}
 			}
 		}
@@ -148,7 +149,7 @@ func (c *catalogs) flush() {
 			c.log.Warn("tool list not stored", "server_id", id, "err", err)
 			continue
 		}
-		key := e.url + "\x00" + string(raw)
+		key := digest(e.url, string(raw))
 		c.mu.Lock()
 		same := c.written[id] == key
 		c.mu.Unlock()
