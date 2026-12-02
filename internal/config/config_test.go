@@ -233,3 +233,69 @@ func TestLoadTailscaleControlURL(t *testing.T) {
 		t.Fatal("relative URL accepted")
 	}
 }
+
+func TestLoadPublicURLShape(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://mcp.example.test":              true,
+		"https://mcp.example.test/gw":           true,
+		"https://mcp.example.test/?a=b":         false,
+		"https://mcp.example.test/?":            false,
+		"https://mcp.example.test/#top":         false,
+		"https://user:hunter2@mcp.example.test": false,
+	} {
+		_, err := load(env(map[string]string{"CENTRALMCP_PUBLIC_URL": raw, "CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw"}))
+		if (err == nil) != ok {
+			t.Errorf("%q: err = %v", raw, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("the error shows the password: %v", err)
+		}
+	}
+}
+
+func TestLoadTrimsTheSecretKey(t *testing.T) {
+	cfg, err := load(env(map[string]string{"CENTRALMCP_SECRET_KEY": validKey + "\n", "CENTRALMCP_ADMIN_PASSWORD": "pw"}))
+	if err != nil || len(cfg.SecretKey) != 32 {
+		t.Fatalf("key with a trailing newline: %v", err)
+	}
+	if _, err := load(env(map[string]string{"CENTRALMCP_SECRET_KEY": " \n", "CENTRALMCP_ADMIN_PASSWORD": "pw"})); err == nil || !strings.Contains(err.Error(), "is required") {
+		t.Fatalf("blank key: %v", err)
+	}
+}
+
+func TestLoadWarnings(t *testing.T) {
+	base := func(extra map[string]string) map[string]string {
+		m := map[string]string{"CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw"}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want []string
+	}{
+		"none":          {base(nil), nil},
+		"cimd on https": {base(map[string]string{"CENTRALMCP_OAUTH_CIMD": "true", "CENTRALMCP_PUBLIC_URL": "https://x.test"}), nil},
+		"cimd on http":  {base(map[string]string{"CENTRALMCP_OAUTH_CIMD": "true"}), []string{"CENTRALMCP_OAUTH_CIMD is ignored"}},
+		"ts settings without ts": {base(map[string]string{"CENTRALMCP_TS_AUTHKEY": "tskey-secret-1", "CENTRALMCP_TS_HOSTNAME": "gw"}),
+			[]string{"CENTRALMCP_TS_HOSTNAME, CENTRALMCP_TS_AUTHKEY ignored"}},
+		"ts settings with ts": {base(map[string]string{"CENTRALMCP_TS_ENABLE": "true", "CENTRALMCP_TS_HOSTNAME": "gw"}), nil},
+	} {
+		cfg, err := load(env(tc.env))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(cfg.Warnings) != len(tc.want) {
+			t.Fatalf("%s: warnings = %q", name, cfg.Warnings)
+		}
+		for i, w := range tc.want {
+			if !strings.HasPrefix(cfg.Warnings[i], w) {
+				t.Errorf("%s: warning %q, want prefix %q", name, cfg.Warnings[i], w)
+			}
+			if strings.Contains(cfg.Warnings[i], "tskey-secret-1") {
+				t.Errorf("%s: a warning shows a value", name)
+			}
+		}
+	}
+}
