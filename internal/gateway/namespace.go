@@ -194,7 +194,9 @@ func (ns *namespace) warmBeforeList(next mcp.MethodHandler) mcp.MethodHandler {
 		case "tools/list", "prompts/list", "resources/list", "resources/templates/list":
 			ns.warm(ctx)
 		case "tools/call":
-			if res := ns.unavailableTool(req); res != nil {
+			start := time.Now()
+			if res, server, tool, outcome := ns.unavailableTool(req); res != nil {
+				ns.observe(ctx, 0, server, tool, start, outcome)
 				return res, nil
 			}
 		case "resources/read":
@@ -215,17 +217,17 @@ func (ns *namespace) warmBeforeList(next mcp.MethodHandler) mcp.MethodHandler {
 // member but currently has no tools registered (it is down, disabled or
 // not authorized). Clients that ignore list-changed get a clear tool error
 // instead of "unknown tool".
-func (ns *namespace) unavailableTool(req mcp.Request) *mcp.CallToolResult {
+func (ns *namespace) unavailableTool(req mcp.Request) (res *mcp.CallToolResult, server, tool string, outcome Outcome) {
 	call, ok := req.(*mcp.CallToolRequest)
 	if !ok || call.Params == nil {
-		return nil
+		return nil, "", "", ""
 	}
 	name := call.Params.Name
 	ns.recMu.Lock()
 	_, registeredNow := ns.items["tool:"+name]
 	ns.recMu.Unlock()
 	if registeredNow {
-		return nil
+		return nil, "", "", ""
 	}
 	return ns.unavailableByName(name)
 }
@@ -237,11 +239,12 @@ func disabledResult(serverName, tool string) *mcp.CallToolResult {
 }
 
 // unavailableByName is the part of unavailableTool that needs no request:
-// the tool error for a name of a member server that is not available, or nil.
-func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
+// the tool error for a name of a member server that is not available, or nil,
+// with the server, the tool and the outcome to report.
+func (ns *namespace) unavailableByName(name string) (res *mcp.CallToolResult, server, tool string, outcome Outcome) {
 	serverName, tool, ok := strings.Cut(name, ToolSeparator)
 	if !ok {
-		return nil
+		return nil, "", "", ""
 	}
 	_, members, _, _ := ns.config()
 	for _, m := range members {
@@ -249,12 +252,12 @@ func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
 			continue
 		}
 		if !m.exposes(tool) {
-			return disabledResult(serverName, tool)
+			return disabledResult(serverName, tool), serverName, tool, OutcomeDisabled
 		}
 		reason := "unavailable"
 		if h, ok := ns.g.pool.Health(m.id); ok {
 			if h.State == upstream.StateOK {
-				return nil // healthy: the tool really does not exist
+				return nil, "", "", "" // healthy: the tool really does not exist
 			}
 			reason = string(h.State)
 		}
@@ -263,9 +266,9 @@ func (ns *namespace) unavailableByName(name string) *mcp.CallToolResult {
 			Content: []mcp.Content{&mcp.TextContent{
 				Text: fmt.Sprintf("upstream server %q is %s; its tools are not available right now", serverName, reason),
 			}},
-		}
+		}, serverName, tool, OutcomeUnavailable
 	}
-	return nil
+	return nil, "", "", ""
 }
 
 func (ns *namespace) warm(ctx context.Context) {
@@ -495,22 +498,41 @@ func addTool(s *mcp.Server, t *mcp.Tool, h mcp.ToolHandler) (err error) {
 	return nil
 }
 
-// callHandler forwards a call to the upstream tool, without retrying.
+// callHandler forwards a call to the upstream tool, without retrying. Every
+// call through it is reported once to Options.OnCall.
 func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandler {
+	h := ns.forward(serverID, toolName)
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		start := time.Now()
+		res, outcome, err := h(ctx, req)
+		if ns.g.opts.OnCall != nil {
+			name := ""
+			if m, ok := ns.member(serverID); ok {
+				name = m.name
+			}
+			ns.observe(ctx, serverID, name, toolName, start, outcome)
+		}
+		return res, err
+	}
+}
+
+// forward is callHandler without the reporting: it returns the outcome of
+// the call along with its answer.
+func (ns *namespace) forward(serverID int64, toolName string) func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, Outcome, error) {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, Outcome, error) {
 		// A tool kept from the last-known-good list of a server that is
 		// having an outage: say so, without calling the pool. A healthy or
 		// not yet connected server gets the call as usual, so the same
 		// registration serves both and flapping causes no list changes.
 		if _, _, keep, _ := ns.config(); keep {
 			if h, ok := ns.g.pool.Health(serverID); ok && inOutage(h.State) {
-				return outageResult(h), nil
+				return outageResult(h), OutcomeUnavailable, nil
 			}
 		}
 		// A registration that outlived a filter change: check the filter
 		// as it is now, not as it was when the tool was registered.
 		if m, ok := ns.member(serverID); ok && !m.exposes(toolName) {
-			return disabledResult(m.name, toolName), nil
+			return disabledResult(m.name, toolName), OutcomeDisabled, nil
 		}
 		params := &mcp.CallToolParams{Name: toolName}
 		if len(req.Params.Arguments) > 0 {
@@ -518,23 +540,23 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 		}
 		res, timedOut, err := ns.callUpstream(ctx, req, serverID, params)
 		if err == nil {
-			return res, nil
+			return res, resultOutcome(res), nil
 		}
 		if timedOut != nil {
-			return timedOut, nil
+			return timedOut, OutcomeTimeout, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, OutcomeCanceled, ctx.Err()
 		}
 		if errors.Is(err, upstream.ErrToolDisabled) {
 			name, _ := ns.member(serverID)
-			return disabledResult(name.name, toolName), nil
+			return disabledResult(name.name, toolName), OutcomeDisabled, nil
 		}
 		var rpcErr *jsonrpc.Error
 		if !unreachable(err) && errors.As(err, &rpcErr) {
 			// The upstream's own JSON-RPC error: pass its code and message
 			// on, rebuilt so no SDK or transport detail leaks with it.
-			return nil, &jsonrpc.Error{Code: rpcErr.Code, Message: upstream.RedactURLs(rpcErr.Message)}
+			return nil, OutcomeError, &jsonrpc.Error{Code: rpcErr.Code, Message: upstream.RedactURLs(rpcErr.Message)}
 		}
 		// The upstream is unreachable: answer as a tool error so the model
 		// sees why, without leaking URLs. The call is not retried.
@@ -543,7 +565,7 @@ func (ns *namespace) callHandler(serverID int64, toolName string) mcp.ToolHandle
 			Content: []mcp.Content{&mcp.TextContent{
 				Text: "upstream server unavailable: " + upstream.RedactURLs(err.Error()),
 			}},
-		}, nil
+		}, OutcomeUnavailable, nil
 	}
 }
 

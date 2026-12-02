@@ -40,6 +40,10 @@ type Options struct {
 	TouchInterval time.Duration
 	// Version is reported to clients as the server version.
 	Version string
+	// OnCall, if set, is called once for every tool call made through a
+	// namespace, after it finished, on the goroutine that served it. It
+	// must be quick and must not block.
+	OnCall func(Call)
 }
 
 // Store is the part of the store the gateway uses.
@@ -243,6 +247,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	var nsID, keyID int64
 	var keyPrefix string
+	var caller Caller
 	// A request without any Authorization header on the tailnet listener may
 	// be identified by its tailnet peer. A header that is present but not a
 	// valid key is never second-guessed: it gets the usual 401. The alias
@@ -280,6 +285,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nsID, keyID, keyPrefix = k.NamespaceID, k.ID, k.Prefix
+		caller = Caller{KeyID: k.ID, KeyPrefix: k.Prefix}
 	}
 
 	g.mu.RLock()
@@ -303,6 +309,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if keyID != 0 {
 		g.touch.mark(keyID)
+	}
+	if g.opts.OnCall != nil {
+		r = r.WithContext(withCaller(r.Context(), caller))
 	}
 	ns.handler.ServeHTTP(w, r)
 }

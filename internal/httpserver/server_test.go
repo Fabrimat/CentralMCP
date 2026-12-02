@@ -278,3 +278,26 @@ func TestNoControlPathOnAnyHandler(t *testing.T) {
 		}
 	}
 }
+
+// /metrics is served on the private listeners only when metrics are on, and
+// never on the public (Funnel) handler.
+func TestMetricsMounting(t *testing.T) {
+	mark := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("metrics")) })
+	off := NewSet(setDeps(), Tailscale{Enabled: true, Funnel: true, Hosts: func() []string { return nil }})
+	for name, h := range map[string]http.Handler{"plain": off.Plain, "tailnet": off.Tailnet, "funnel": off.Funnel} {
+		if code, _ := get(h, "GET", "/metrics"); code != http.StatusNotFound {
+			t.Errorf("metrics off, %s: %d, want 404", name, code)
+		}
+	}
+	d := setDeps()
+	d.Metrics = mark
+	on := NewSet(d, Tailscale{Enabled: true, Funnel: true, Hosts: func() []string { return nil }})
+	for name, h := range map[string]http.Handler{"plain": on.Plain, "tailnet": on.Tailnet} {
+		if code, body := get(h, "GET", "/metrics"); code != 200 || body != "metrics" {
+			t.Errorf("metrics on, %s: %d %q", name, code, body)
+		}
+	}
+	if code, _ := get(on.Funnel, "GET", "/metrics"); code != http.StatusNotFound {
+		t.Errorf("metrics on, funnel: %d, want 404", code)
+	}
+}

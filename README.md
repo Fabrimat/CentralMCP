@@ -38,6 +38,8 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | `CENTRALMCP_TS_CONTROL_URL` | unset | Coordination server of a self-hosted control plane. Unset: Tailscale's own |
 | `CENTRALMCP_TS_LOG_UPLOAD` | `false` | `true` lets the Tailscale node upload its logs to Tailscale's log service. Off by default; a tailnet with network flow logs enabled refuses a node that does not upload, so set it to `true` there |
 | `CENTRALMCP_TS_FUNNEL` | `false` | `true` exposes only `/oauth/callback` and `/oauth/client-metadata.json` to the internet through Tailscale Funnel. Needs `CENTRALMCP_TS_ENABLE=true` |
+| `CENTRALMCP_METRICS` | `false` | `true` serves `/metrics` (Prometheus text format) on the private listeners, never on Funnel. See "Metrics" below |
+| `CENTRALMCP_METRICS_TOKEN` | unset | Optional. When set, `/metrics` needs `Authorization: Bearer <token>`. Treated as a secret: never logged or shown |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
 
@@ -110,6 +112,17 @@ timeout 20 docker exec centralmcp /centralmcp health --json
 ```
 
 `--problem-exit-zero` does the inversion inside the binary (exit 0 on a FAIL or an unreachable gateway, 1 when all is healthy, never 2), but it is safe only when the binary is run directly. Through `docker exec` or another wrapper that can itself exit 1, a dead container would read as "all healthy", so do not use it in the wrapper above. The `untrusted_last_error` field of the JSON is text written by upstream servers: treat it as data.
+
+## Metrics
+
+With `CENTRALMCP_METRICS=true`, `GET /metrics` serves Prometheus text format on the plain and tailnet listeners (never on Funnel). Set `CENTRALMCP_METRICS_TOKEN` to require a bearer token; admin keys and namespace keys do not open it. Series are labelled by server name and by a fixed outcome or state only, never by tool or caller:
+
+- `centralmcp_upstream_state{server,state}` (1 for the current state), `centralmcp_upstream_tools`, `centralmcp_upstream_last_success_seconds`
+- `centralmcp_tool_calls_total{server,outcome}` and the histogram `centralmcp_tool_call_duration_seconds{server}`; outcomes: `ok`, `tool_error`, `error`, `unavailable`, `timeout`, `disabled`, `canceled`
+- `centralmcp_oauth_connected`, `centralmcp_oauth_token_expiry_seconds`, `centralmcp_oauth_refresh_failures` for oauth servers
+- `centralmcp_build_info{version}`, `centralmcp_start_time_seconds`, `centralmcp_database_up`, `centralmcp_heap_alloc_bytes`, `centralmcp_sys_bytes`, `centralmcp_goroutines`
+
+Call counters live in memory and start at zero after a restart; the series of a deleted or renamed server disappear at the next scrape.
 
 ## Profiles by blast radius
 

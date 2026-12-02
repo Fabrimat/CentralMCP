@@ -61,6 +61,12 @@ type Config struct {
 	// TSControlURL is the coordination server of a self-hosted control
 	// plane. Empty: Tailscale's own.
 	TSControlURL string
+	// Metrics serves /metrics (Prometheus text format) on the private
+	// listeners. Default off.
+	Metrics bool
+	// MetricsToken, if set, must be sent as a bearer token to read
+	// /metrics. It is a secret: never log or show it.
+	MetricsToken string
 }
 
 var hostLabelRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -178,6 +184,16 @@ func load(getenv func(string) string) (*Config, error) {
 			cfg.WebhookURL = v
 		}
 	}
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_METRICS")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_METRICS must be true or false, got %q", v))
+		}
+		cfg.Metrics = b
+	}
+	// A secret: kept out of every message.
+	cfg.MetricsToken = strings.TrimSpace(getenv("CENTRALMCP_METRICS_TOKEN"))
 
 	if cfg.AdminPassword == "" {
 		errs = append(errs, errors.New("CENTRALMCP_ADMIN_PASSWORD is required"))
