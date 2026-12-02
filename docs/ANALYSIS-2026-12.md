@@ -99,8 +99,8 @@ day, M a few days.
 | P8 | Apply `scrub` to health, OAuth and event text in the admin MCP. | Defence in depth for stored secrets. | S | Low. |
 | P9 | A shutdown that hits its deadline closes the remaining connections and exits 0. | Restarts are not reported as crashes. | S | Low. |
 | P10 | Read the fresh upstream's state under the lock in `Pool.Restart`. | Removes a data race. | S | Low. |
-| P11 | Config: trim the secret key, refuse a query or fragment in the public URL, warn when CIMD is on with an http public URL. | Clear errors for common mistakes. | S | Low: the refused URLs never worked. |
-| P12 | Hash fingerprints and the stored catalog JSON instead of keeping full copies; compute them once per list. | Memory and CPU headroom with large catalogs. | M | Medium: touches list-changed detection. |
+| P11 | Config: trim the secret key; warn (not refuse, a gateway without OAuth servers works with them) about a public URL with a query, a fragment or user info, and drop the user info; warn when CIMD is on with an http public URL or Tailscale settings are set without Tailscale. | Clear messages for common mistakes; no secret in logs. | S | Low: warnings only, nothing that boots today stops booting. |
+| P12 | Keep digests instead of full JSON copies for the catalog writer and the namespace fingerprints. Computing them once per list (CPU) is left for a separate change. | Memory headroom with large catalogs. | S | Low: same comparisons, on digests. |
 | P13 | Docs drift: plan status, README FAIL list. | Accurate docs. | S | None. |
 | P14 | On top of #14: redact `resources/read` contents (and prompt messages) with the same redactor, fail closed when a value cannot be marshalled, build the key normaliser once. | Redaction that cannot be bypassed through resources. | S | Low; best done by the owner of #14. |
 
