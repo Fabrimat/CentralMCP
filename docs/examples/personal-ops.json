@@ -1,0 +1,190 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "name": "clickup-self",
+      "url_env": "CENTRALMCP_SERVER_CLICKUP_SELF_URL",
+      "transport": "streamable_http",
+      "auth": "static",
+      "bearer_env": "CENTRALMCP_SERVER_CLICKUP_SELF_BEARER",
+      "redact_results": true,
+      "rules": [
+        { "target": "tool", "pattern": "deleteComment", "note": "personal: no deletes" },
+        { "target": "tool", "pattern": "deleteList", "note": "personal: no deletes" },
+        { "target": "tool", "pattern": "sendChatMessage", "note": "personal: no messages to people" }
+      ]
+    },
+    {
+      "name": "Coolify",
+      "url_env": "CENTRALMCP_SERVER_COOLIFY_URL",
+      "transport": "streamable_http",
+      "auth": "static",
+      "bearer_env": "CENTRALMCP_SERVER_COOLIFY_BEARER",
+      "redact_results": true,
+      "block_kind": "destructive",
+      "kind_except": [],
+      "rules": [
+        { "target": "tool", "pattern": "get_env_values", "note": "personal: returns secret values" }
+      ]
+    },
+    {
+      "name": "DocuSeal",
+      "url_env": "CENTRALMCP_SERVER_DOCUSEAL_URL",
+      "transport": "streamable_http",
+      "auth": "static",
+      "bearer_env": "CENTRALMCP_SERVER_DOCUSEAL_BEARER",
+      "redact_results": true,
+      "rules": []
+    },
+    {
+      "name": "ElevenLabs",
+      "url": "https://api.us.elevenlabs.io/v1/mcp",
+      "transport": "streamable_http",
+      "auth": "oauth",
+      "oauth": {
+        "scopes": "convai_read convai_write text_to_speech speech_history_read flows image_video_generation voice_generation"
+      },
+      "redact_results": true,
+      "block_kind": "destructive",
+      "kind_except": [],
+      "rules": [
+        { "target": "tool", "pattern": "agents_outbound_call", "note": "personal: phones real people" },
+        { "target": "tool", "pattern": "agents_submit_batch_call", "note": "personal: phones real people" },
+        { "target": "tool", "pattern": "agents_retry_batch_call", "note": "personal: phones real people" },
+        { "target": "tool", "pattern": "agents_create_phone_number", "note": "personal: telephony" },
+        { "target": "tool", "pattern": "agents_create_secret", "note": "personal: secrets" },
+        { "target": "tool", "pattern": "agents_create_mcp_server", "note": "personal: wires external tools into agents" },
+        { "target": "tool", "pattern": "agents_update_mcp_server", "note": "personal: wires external tools into agents" },
+        { "target": "tool", "pattern": "creative_execute_sandbox", "note": "personal: runs code" }
+      ]
+    },
+    {
+      "name": "microsoft-learn",
+      "url": "https://learn.microsoft.com/api/mcp",
+      "transport": "streamable_http",
+      "auth": "none",
+      "redact_results": true,
+      "rules": []
+    },
+    {
+      "name": "n8n",
+      "url_env": "CENTRALMCP_SERVER_N8N_URL",
+      "transport": "streamable_http",
+      "auth": "static",
+      "bearer_env": "CENTRALMCP_SERVER_N8N_BEARER",
+      "redact_results": true,
+      "rules": []
+    },
+    {
+      "name": "pterodactyl",
+      "url_env": "CENTRALMCP_SERVER_PTERODACTYL_URL",
+      "transport": "streamable_http",
+      "auth": "static",
+      "bearer_env": "CENTRALMCP_SERVER_PTERODACTYL_BEARER",
+      "redact_results": true,
+      "block_kind": "destructive",
+      "kind_except": [],
+      "rules": []
+    },
+    {
+      "name": "Railway",
+      "url": "https://mcp.railway.com",
+      "transport": "streamable_http",
+      "auth": "oauth",
+      "oauth": {
+        "scopes": "openid profile email offline_access workspace:member",
+        "authorize_params": { "prompt": "consent" }
+      },
+      "redact_results": true,
+      "block_kind": "write",
+      "kind_except": [],
+      "rules": [
+        { "target": "tool", "pattern": "list-variables", "note": "personal: returns secret values" },
+        { "target": "tool", "pattern": "get-bucket-credentials", "note": "personal: returns secret values" }
+      ]
+    },
+    {
+      "name": "Railway-ops",
+      "url": "https://mcp.railway.com",
+      "transport": "streamable_http",
+      "auth": "oauth",
+      "oauth": {
+        "scopes": "openid profile email offline_access workspace:member",
+        "authorize_params": { "prompt": "consent" }
+      },
+      "redact_results": true,
+      "rules": [
+        { "target": "tool", "pattern": "delete-volume", "note": "ops: irreversible data loss" },
+        { "target": "tool", "pattern": "delete-bucket", "note": "ops: irreversible data loss" },
+        { "target": "tool", "pattern": "delete-service-backup", "note": "ops: irreversible data loss" },
+        { "target": "tool", "pattern": "restore-database-to-time", "note": "ops: overwrites a database" },
+        { "target": "tool", "pattern": "upgrade-database-major-version", "note": "ops: one-way database change" },
+        { "target": "tool", "pattern": "revert-database-major-upgrade", "note": "ops: one-way database change" }
+      ]
+    },
+    {
+      "name": "Reclaim",
+      "url": "https://mcp.reclaim.ai",
+      "transport": "streamable_http",
+      "auth": "oauth",
+      "oauth": {
+        "scopes": "read write mcp",
+        "redirect_uri": "http://127.0.0.1:33418/oauth/client-metadata"
+      },
+      "redact_results": true,
+      "rules": [
+        { "target": "tool", "pattern": "delete_reclaim_task", "note": "personal: no deletes" },
+        { "target": "tool", "pattern": "cancel_event", "note": "personal: cancels meetings with other people" }
+      ]
+    },
+    {
+      "name": "tailscale",
+      "url_env": "CENTRALMCP_SERVER_TAILSCALE_URL",
+      "transport": "streamable_http",
+      "auth": "static",
+      "bearer_env": "CENTRALMCP_SERVER_TAILSCALE_BEARER",
+      "redact_results": true,
+      "rules": [
+        { "target": "tool", "pattern": "device_action", "note": "personal: read only" },
+        { "target": "tool", "pattern": "connect_network", "note": "personal: read only" },
+        { "target": "tool", "pattern": "disconnect_network", "note": "personal: read only" },
+        { "target": "tool", "pattern": "manage_routes", "note": "personal: read only" },
+        { "target": "tool", "pattern": "manage_acl", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["get", "validate"] } ] },
+        { "target": "tool", "pattern": "manage_policy_file", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["get", "test_access"] } ] },
+        { "target": "tool", "pattern": "manage_device_tags", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["get_tags"] } ] },
+        { "target": "tool", "pattern": "manage_dns", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["get_nameservers", "get_preferences", "get_searchpaths"] } ] },
+        { "target": "tool", "pattern": "manage_exit_nodes", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["list"] } ] },
+        { "target": "tool", "pattern": "manage_file_sharing", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["get_status"] } ] },
+        { "target": "tool", "pattern": "manage_keys", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["list"] } ] },
+        { "target": "tool", "pattern": "manage_network_lock", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["status", "list_keys"] } ] },
+        { "target": "tool", "pattern": "manage_webhooks", "note": "personal: read only",
+          "conditions": [ { "path": "operation", "not_in": true, "values": ["list"] } ] }
+      ]
+    }
+  ],
+  "namespaces": [
+    {
+      "slug": "personal",
+      "servers": [
+        "clickup-self", "Coolify", "ElevenLabs", "lessmemory", "microsoft-learn",
+        "pterodactyl", "Railway", "Reclaim", "tailscale", "TrackingTime"
+      ]
+    },
+    {
+      "slug": "ops",
+      "name": "Ops",
+      "description": "Servers that can execute code, move money, or send things to real people (n8n, DocuSeal, Railway with write access). Not part of Personal: Personal is the default key of every client, this namespace has its own key and is added only to the projects that need it.",
+      "lazy_tools": false,
+      "keep_unavailable_tools": true,
+      "servers": ["DocuSeal", "n8n", "Railway-ops"]
+    }
+  ]
+}
