@@ -770,7 +770,7 @@ func (a *Access) ToolRules(name string) []Rule {
 	return out
 }
 
-// Describe is the rule for a person or an agent reading an error: its ID,
+// Describe is the rule for a person or a client reading an error: its ID,
 // what it covers and its conditions. It carries no upstream text.
 func (r *Rule) Describe() string {
 	var b strings.Builder
