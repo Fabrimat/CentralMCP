@@ -26,6 +26,15 @@ type Store interface {
 	GetServerByName(ctx context.Context, name string) (*store.Server, error)
 	ListServers(ctx context.Context) ([]*store.Server, error)
 
+	CreateRule(ctx context.Context, r *store.Rule) error
+	GetRule(ctx context.Context, id int64) (*store.Rule, error)
+	DeleteRule(ctx context.Context, id int64) error
+	ListRules(ctx context.Context, serverID int64) ([]store.Rule, error)
+	SetRuleLocked(ctx context.Context, id int64, locked bool) error
+	SetKindLocked(ctx context.Context, serverID int64, locked bool) error
+	HumanOnly(ctx context.Context) (bool, error)
+	SetHumanOnly(ctx context.Context, on bool) error
+
 	CreateNamespace(ctx context.Context, ns *store.Namespace) error
 	UpdateNamespace(ctx context.Context, ns *store.Namespace) error
 	DeleteNamespace(ctx context.Context, id int64) error
@@ -77,6 +86,11 @@ type Service struct {
 	OAuth    OAuth
 	Reloader Reloader
 	Log      *slog.Logger
+	// Human marks a Service built for a request of a person signed in to
+	// the admin UI: only then are locked permissions changeable. See
+	// locks.go. Actor names any other caller in the logs.
+	Human bool
+	Actor string
 }
 
 func (s *Service) log() *slog.Logger {
@@ -104,6 +118,9 @@ const (
 	KindReload
 	// KindInternal: anything else. Msg is safe to show, Err is for logs.
 	KindInternal
+	// KindForbidden: a locked or human-only permission change made by a
+	// caller that is not a person in the admin UI. Msg says what and why.
+	KindForbidden
 )
 
 // Error is the typed failure of every Service method.

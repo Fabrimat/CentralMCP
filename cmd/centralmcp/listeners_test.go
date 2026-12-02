@@ -80,10 +80,14 @@ func TestFunnelServerLimits(t *testing.T) {
 	if s.MaxHeaderBytes <= 0 || s.MaxHeaderBytes > 8<<10 {
 		t.Fatalf("MaxHeaderBytes = %d", s.MaxHeaderBytes)
 	}
-	// The plain and tailnet servers keep streams open: no body or idle limits.
+	// The plain and tailnet servers keep streams open: no read or write
+	// timeout. The idle timeout only applies between requests.
 	p := newServer(":0", http.NotFoundHandler())
-	if p.ReadTimeout != 0 || p.WriteTimeout != 0 || p.IdleTimeout != 0 {
+	if p.ReadTimeout != 0 || p.WriteTimeout != 0 {
 		t.Fatalf("plain server has stream-breaking timeouts: %+v", p)
+	}
+	if p.IdleTimeout <= 0 {
+		t.Fatal("plain server never closes idle keep-alive connections")
 	}
 }
 
@@ -145,4 +149,47 @@ func TestServeTailnetWithoutFunnelNeverOpensIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	group.shutdown(context.Background())
+}
+
+// A connection still busy when the shutdown window ends is closed, and the
+// stop is not reported as an error.
+func TestShutdownClosesWhatOutlivesTheWindow(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	srv := newServer("", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select { // a stream that never ends by itself
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	group := &serverGroup{}
+	group.serve(ln, srv)
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := group.shutdown(ctx); err != nil {
+		t.Fatalf("shutdown = %v, want nil", err)
+	}
+	select {
+	case <-done: // the connection was closed
+	case <-time.After(5 * time.Second):
+		t.Fatal("the open connection was not closed")
+	}
 }

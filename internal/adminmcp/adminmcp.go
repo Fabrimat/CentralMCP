@@ -34,6 +34,15 @@ type Options struct {
 	Version       string
 	// PublicURL is the base of the namespace endpoints shown to the client.
 	PublicURL string
+	// Usage reads the tool call log. Nil: the call log is off, and
+	// tool_usage says so.
+	Usage Usage
+}
+
+// Usage reads the tool call log.
+type Usage interface {
+	ToolUsageSince(ctx context.Context, since time.Time) ([]*store.ToolUsage, error)
+	CallerUsageSince(ctx context.Context, since time.Time) ([]*store.CallerUsage, error)
 }
 
 // Keys is the part of the store that checks admin API keys.

@@ -22,10 +22,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/Fabrimat/CentralMCP/internal/control"
 	"github.com/Fabrimat/CentralMCP/internal/store"
 )
 
@@ -113,7 +116,13 @@ type Store interface {
 	ListNamespaces(ctx context.Context) ([]*store.Namespace, error)
 	CreateNamespace(ctx context.Context, ns *store.Namespace) error
 	SetNamespaceServers(ctx context.Context, namespaceID int64, serverIDs []int64) error
+	HumanOnly(ctx context.Context) (bool, error)
 }
+
+// ErrHumanOnly refuses an import while permissions are human-only: an
+// import adds servers and namespace members, which is then reserved to a
+// person in the admin UI.
+var ErrHumanOnly = errors.New("permissions are set to human-only in the admin UI (Settings): the import is refused; add the servers there, or switch the setting off first")
 
 // Report lists what the import did (or would do), one line per decision.
 // It never contains secret values.
@@ -125,13 +134,6 @@ type Report struct {
 
 func (r *Report) add(format string, args ...any) {
 	r.Lines = append(r.Lines, fmt.Sprintf(format, args...))
-}
-
-// Headers the gateway sets itself; imported values for them are dropped.
-var reservedHeaders = map[string]bool{
-	"host": true, "content-length": true, "content-type": true, "accept": true,
-	"connection": true, "transfer-encoding": true, "mcp-session-id": true,
-	"mcp-protocol-version": true, "last-event-id": true,
 }
 
 var (
@@ -187,9 +189,23 @@ func unique(base string, taken map[string]bool, lower bool) string {
 // is written.
 func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, error) {
 	rep := &Report{}
+	if on, err := st.HumanOnly(ctx); err != nil || on {
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrHumanOnly
+	}
 	existingServers, err := st.ListServers(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// A server for the same upstream as one with locked rules would offer
+	// the locked tools without the rules.
+	lockedUpstream := map[string]string{}
+	for _, sv := range existingServers {
+		if control.HasLocks(sv) {
+			lockedUpstream[control.SameUpstream(sv.URL)] = sv.Name
+		}
 	}
 	existingNS, err := st.ListNamespaces(ctx)
 	if err != nil {
@@ -247,14 +263,27 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 		name = unique(name, takenNames, false)
 		sv := &store.Server{Name: name, URL: *s.URL, Transport: transport, AuthMode: store.AuthNone, Enabled: true, RedactResults: true}
 
+		// Headers the gateway sets itself are dropped. Any other header must
+		// pass the same check as in the admin: a server stored with an
+		// invalid one would fail every connect.
 		headers := map[string]string{}
 		var dropped []string
-		for k, v := range s.Headers {
-			if reservedHeaders[strings.ToLower(k)] {
+		var badHeader error
+		for _, k := range slices.Sorted(maps.Keys(s.Headers)) {
+			v := s.Headers[k]
+			if store.IsReservedHeader(k) {
 				dropped = append(dropped, k)
 				continue
 			}
+			if err := store.CheckHeader(k, v); err != nil && badHeader == nil {
+				badHeader = err
+			}
 			headers[k] = v
+		}
+		if badHeader != nil {
+			rep.add("skip server %q: %v Fix it in MetaMCP or add the server by hand.", s.Name, badHeader)
+			delete(takenNames, name)
+			continue
 		}
 		bearer := ""
 		if s.BearerToken != nil {
@@ -273,6 +302,11 @@ func Import(ctx context.Context, st Store, e *Export, dryRun bool) (*Report, err
 
 		if err := sv.Validate(); err != nil {
 			rep.add("skip server %q: %v", s.Name, err)
+			delete(takenNames, name)
+			continue
+		}
+		if twin, ok := lockedUpstream[control.SameUpstream(sv.URL)]; ok {
+			rep.add("skip server %q: server %q is on the same host and has locked rules; add it in the admin UI", s.Name, twin)
 			delete(takenNames, name)
 			continue
 		}

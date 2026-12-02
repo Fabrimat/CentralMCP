@@ -51,8 +51,12 @@ type resultRedactor struct {
 // normalizeKey lowercases a key and drops '-' and '_', so access_token,
 // Access-Token and accessToken are one key.
 func normalizeKey(k string) string {
-	return strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(k))
+	return keySeparators.Replace(strings.ToLower(k))
 }
+
+// keySeparators is built once: normalizeKey runs for every key of every
+// result.
+var keySeparators = strings.NewReplacer("-", "", "_", "")
 
 // newResultRedactor returns a redactor for the built-in keys plus extra.
 func newResultRedactor(extra []string) *resultRedactor {
@@ -94,31 +98,82 @@ func (r *resultRedactor) result(res *mcp.CallToolResult) (changed bool) {
 		}
 	}
 	for i, c := range res.Content {
-		var text *string
-		switch c := c.(type) {
-		case *mcp.TextContent:
-			if c != nil {
-				text = &c.Text
-			}
-		case *mcp.EmbeddedResource:
-			if c != nil && c.Resource != nil {
-				text = &c.Resource.Text
-			}
+		nc, ch := r.content(c)
+		res.Content[i] = nc
+		changed = changed || ch
+	}
+	return changed
+}
+
+// content redacts the text of one content block in place. A block whose
+// redaction fails is replaced by a notice.
+func (r *resultRedactor) content(c mcp.Content) (mcp.Content, bool) {
+	var text *string
+	switch c := c.(type) {
+	case *mcp.TextContent:
+		if c != nil {
+			text = &c.Text
 		}
-		if text == nil {
+	case *mcp.EmbeddedResource:
+		if c != nil && c.Resource != nil {
+			text = &c.Resource.Text
+		}
+	}
+	if text == nil {
+		return c, false
+	}
+	changed, ok := r.textInPlace(text)
+	if !ok {
+		return &mcp.TextContent{Text: failedBlock}, true
+	}
+	return c, changed
+}
+
+// textInPlace redacts *text. ok is false when the redaction failed; the
+// caller then withholds the text.
+func (r *resultRedactor) textInPlace(text *string) (changed, ok bool) {
+	var out string
+	if !r.guard(func() { out, changed = r.text(*text) }) {
+		return false, false
+	}
+	if changed {
+		*text = out
+	}
+	return changed, true
+}
+
+// resource redacts the text contents of a resources/read result in place,
+// like the text of a tool result. Binary (blob) contents are left as they
+// are.
+func (r *resultRedactor) resource(res *mcp.ReadResourceResult) (changed bool) {
+	if res == nil {
+		return false
+	}
+	for _, c := range res.Contents {
+		if c == nil || c.Text == "" {
 			continue
 		}
-		var out string
-		var ok bool
-		if r.guard(func() { out, ok = r.text(*text) }) {
-			if ok {
-				*text = out
-				changed = true
-			}
-		} else {
-			res.Content[i] = &mcp.TextContent{Text: failedBlock}
-			changed = true
+		ch, ok := r.textInPlace(&c.Text)
+		if !ok {
+			c.Text, ch = failedBlock, true
 		}
+		changed = changed || ch
+	}
+	return changed
+}
+
+// prompt redacts the messages of a prompts/get result in place.
+func (r *resultRedactor) prompt(res *mcp.GetPromptResult) (changed bool) {
+	if res == nil {
+		return false
+	}
+	for _, m := range res.Messages {
+		if m == nil {
+			continue
+		}
+		nc, ch := r.content(m.Content)
+		m.Content = nc
+		changed = changed || ch
 	}
 	return changed
 }
@@ -252,7 +307,8 @@ func (r *resultRedactor) value(v any) (any, bool) {
 	default:
 		b, err := json.Marshal(v)
 		if err != nil {
-			return v, false
+			// What cannot be checked is not passed on.
+			return failedBlock, true
 		}
 		if out, ok, whole := r.json(b); whole && ok {
 			return json.RawMessage(out), true

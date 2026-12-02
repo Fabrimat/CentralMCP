@@ -240,8 +240,9 @@ func serverAnswered(err error) bool {
 // run is the supervisor loop.
 func (u *upstream) run() {
 	defer close(u.done)
-	failures := 0
-	forced := false // one forced token refresh per connect attempt
+	failures := 0    // consecutive failed connects
+	quickLosses := 0 // consecutive sessions that ended before StableAfter
+	forced := false  // one forced token refresh per connect attempt
 	for {
 		cs, closeSession, err := u.connect()
 		if err != nil {
@@ -286,6 +287,7 @@ func (u *upstream) run() {
 
 		failures = 0
 		forced = false
+		connectedAt := time.Now()
 		reason := u.serve(cs)
 		// Unpublish before closing, so calls failing during the teardown
 		// are not reported against the next session.
@@ -296,10 +298,20 @@ func (u *upstream) run() {
 		if u.ctx.Err() != nil {
 			return
 		}
-		// The session was healthy until now: reconnect after the shortest
-		// delay, then back off as usual if that fails too.
+		// A session that lived for a while was healthy: reconnect after the
+		// shortest delay, then back off as usual if that fails too. Sessions
+		// that keep ending soon after connecting double the delay each time,
+		// so a server that drops every session right away is not reconnected
+		// about once a second forever. That delay is capped well below
+		// MaxBackoff: calls fail fast while it runs, and a server that only
+		// drops sessions (for example on one failing tool) still answers.
+		if time.Since(connectedAt) >= u.pool.opts.StableAfter {
+			quickLosses = 0
+		} else {
+			quickLosses++
+		}
 		failures = 1
-		delay := u.pool.backoff(failures)
+		delay := min(u.pool.backoff(max(failures, quickLosses)), u.pool.opts.MaxLossBackoff)
 		u.setLost(reason, delay)
 		u.pool.changed(u.cfg.ID) // its tools are no longer available
 		if !u.sleep(delay) {
@@ -409,7 +421,10 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 		closeSession()
 		return nil, nil, u.classify(fmt.Errorf("tools/list: %w", err))
 	}
-	catalog, err := u.listCatalog(cs)
+	u.mu.Lock()
+	prev := u.catalog
+	u.mu.Unlock()
+	catalog, err := u.listCatalog(cs, prev)
 	if err != nil {
 		closeSession()
 		return nil, nil, err
@@ -501,7 +516,10 @@ func (u *upstream) serve(cs *mcp.ClientSession) error {
 			u.pool.log.Warn("upstream tool refresh failed", "server", u.cfg.Name, "err", redactURLs(err.Error()))
 			continue
 		}
-		catalog, err := u.listCatalog(cs)
+		u.mu.Lock()
+		prev := u.catalog
+		u.mu.Unlock()
+		catalog, err := u.listCatalog(cs, prev)
 		if err != nil {
 			if u.ctx.Err() != nil {
 				return nil

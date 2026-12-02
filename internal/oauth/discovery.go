@@ -45,7 +45,7 @@ func (m *Manager) discover(ctx context.Context, serverURL string) (*discovery, e
 
 	var prm *oauthex.ProtectedResourceMetadata
 	for _, metaURL := range m.prmCandidates(ctx, su) {
-		p, err := oauthex.GetProtectedResourceMetadata(ctx, metaURL, serverURL, m.http)
+		p, err := oauthex.GetProtectedResourceMetadata(ctx, metaURL, serverURL, m.client(ctx))
 		if err == nil && p != nil && len(p.AuthorizationServers) > 0 {
 			prm = p
 			break
@@ -60,7 +60,7 @@ func (m *Manager) discover(ctx context.Context, serverURL string) (*discovery, e
 		d.ResourceScopesSupported = prm.ScopesSupported
 		d.ResourceIndicator = prm.Resource
 	}
-	asm, err := auth.GetAuthServerMetadata(ctx, issuer, m.http)
+	asm, err := auth.GetAuthServerMetadata(ctx, issuer, m.client(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("authorization server metadata of %s: %w", issuer, err)
 	}
@@ -119,7 +119,7 @@ func (m *Manager) challengeMetadataURL(ctx context.Context, serverURL string) st
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := m.http.Do(req)
+	resp, err := m.client(req.Context()).Do(req)
 	if err != nil {
 		return ""
 	}

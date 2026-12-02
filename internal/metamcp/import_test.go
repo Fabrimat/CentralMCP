@@ -3,6 +3,7 @@ package metamcp
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"strings"
 	"testing"
 
@@ -219,5 +220,69 @@ func TestImportNamespaceDescriptions(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(rep.Lines, "\n"), "description cut") {
 		t.Fatalf("no note about the cut: %v", rep.Lines)
+	}
+}
+
+// An imported header must pass the admin's checks; a server with one that
+// does not is skipped and reported, not stored to fail every connect.
+func TestImportRejectsInvalidHeaders(t *testing.T) {
+	st := newStore(t)
+	e, err := Parse(strings.NewReader(`{"mcpServers": {
+		"spaced": {"type": "streamable_http", "url": "https://a.example/mcp", "headers": {"X Key": "v"}},
+		"newline": {"type": "streamable_http", "url": "https://b.example/mcp", "headers": {"X-Key": "VALUE-MARK\nInjected: 1"}},
+		"good": {"type": "streamable_http", "url": "https://c.example/mcp", "headers": {"X-Key": "v", "Accept": "text/plain"}}
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Import(context.Background(), st, e, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svs, _ := st.ListServers(context.Background())
+	if len(svs) != 1 || svs[0].Name != "good" || svs[0].StaticHeaders["X-Key"] != "v" || svs[0].StaticHeaders["Accept"] != "" {
+		t.Fatalf("servers = %+v\n%v", svs, rep.Lines)
+	}
+	text := strings.Join(rep.Lines, "\n")
+	for _, want := range []string{
+		`skip server "spaced": The header name "X Key" is not valid.`,
+		`skip server "newline": Headers cannot contain line breaks or control characters.`,
+		"dropped reserved headers Accept",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("report misses %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "VALUE-MARK") {
+		t.Fatalf("a header value reached the report:\n%s", text)
+	}
+}
+
+func TestImportRespectsLocks(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+	sv := &store.Server{Name: "docs", URL: "https://docs.example/mcp", Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true}
+	if err := st.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRule(ctx, &store.Rule{ServerID: sv.ID, Target: store.RuleTool, Pattern: "x", Locked: true}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := Parse(strings.NewReader(`{"mcpServers": {"docs2": {"type": "streamable_http", "url": "https://DOCS.example/mcp/"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Import(ctx, st, e, false)
+	if err != nil || !strings.Contains(strings.Join(rep.Lines, "\n"), "is on the same host and has locked rules") {
+		t.Fatalf("twin: %v %v", err, rep)
+	}
+	if svs, _ := st.ListServers(ctx); len(svs) != 1 {
+		t.Fatal("the twin was imported")
+	}
+	if err := st.SetHumanOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Import(ctx, st, e, true); !errors.Is(err, ErrHumanOnly) {
+		t.Fatalf("human-only: %v", err)
 	}
 }

@@ -40,6 +40,10 @@ type Options struct {
 	TouchInterval time.Duration
 	// Version is reported to clients as the server version.
 	Version string
+	// OnCall, if set, is called once for every tool call made through a
+	// namespace, after it finished, on the goroutine that served it. It
+	// must be quick and must not block.
+	OnCall func(Call)
 }
 
 // Store is the part of the store the gateway uses.
@@ -140,7 +144,7 @@ func (g *Gateway) Reload(ctx context.Context) error {
 		for _, sv := range svs {
 			members[ns.ID] = append(members[ns.ID], member{id: sv.ID, name: sv.Name, url: sv.URL, enabled: sv.Enabled,
 				toolTimeout: time.Duration(sv.ToolTimeout) * time.Second,
-				allow:       sv.ToolsAllow, deny: sv.ToolsDeny})
+				access:      store.NewAccessFor(sv, ns.ID)})
 		}
 	}
 
@@ -243,12 +247,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	var nsID, keyID int64
 	var keyPrefix string
+	var caller Caller
 	// A request without any Authorization header on the tailnet listener may
 	// be identified by its tailnet peer. A header that is present but not a
 	// valid key is never second-guessed: it gets the usual 401. The alias
 	// always needs a key.
 	if len(r.Header.Values("Authorization")) == 0 && slug == "" {
-		id, ok, err := g.identityNamespace(r)
+		id, who, ok, err := g.identityNamespace(r)
 		if errors.Is(err, errForbidden) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
@@ -263,6 +268,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nsID = id
+		caller = Caller{Identity: who}
 	} else {
 		key, ok := bearerToken(r)
 		if !ok {
@@ -280,6 +286,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nsID, keyID, keyPrefix = k.NamespaceID, k.ID, k.Prefix
+		caller = Caller{KeyID: k.ID, KeyPrefix: k.Prefix}
 	}
 
 	g.mu.RLock()
@@ -303,6 +310,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if keyID != 0 {
 		g.touch.mark(keyID)
+	}
+	if g.opts.OnCall != nil {
+		r = r.WithContext(withCaller(r.Context(), caller))
 	}
 	ns.handler.ServeHTTP(w, r)
 }

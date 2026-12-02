@@ -53,6 +53,9 @@ type Reloader = control.Reloader
 // Options configures the admin UI.
 type Options struct {
 	Password string
+	// PasswordHash is a bcrypt hash of the password, used instead of
+	// Password when set.
+	PasswordHash string
 	// PublicURL is shown as the base of namespace endpoints.
 	PublicURL string
 	Version   string
@@ -66,6 +69,18 @@ type Options struct {
 	// AdminMCP says whether the admin MCP endpoint is switched on; the
 	// settings page shows it next to the admin API keys.
 	AdminMCP bool
+	// Usage reads the tool call log for the usage page. Nil: the call log
+	// is off and the page says so.
+	Usage Usage
+	// CallLogDropped, if set, reports how many calls the log did not
+	// record.
+	CallLogDropped func() uint64
+}
+
+// Usage reads the tool call log.
+type Usage interface {
+	ToolUsageSince(ctx context.Context, since time.Time) ([]*store.ToolUsage, error)
+	CallerUsageSince(ctx context.Context, since time.Time) ([]*store.CallerUsage, error)
 }
 
 // Admin is the admin UI handler.
@@ -85,8 +100,8 @@ type Admin struct {
 
 // New returns the admin UI. Mount it at "/admin/".
 func New(st Store, ups Upstreams, rl Reloader, opts Options) (*Admin, error) {
-	if opts.Password == "" {
-		return nil, errors.New("admin: a password is required")
+	if opts.Password == "" && opts.PasswordHash == "" {
+		return nil, errors.New("admin: a password or a password hash is required")
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -137,6 +152,11 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/servers/{id}", a.updateServer)
 	mux.HandleFunc("POST /admin/servers/{id}/delete", a.deleteServer)
 	mux.HandleFunc("POST /admin/servers/{id}/check", a.checkServer)
+	mux.HandleFunc("POST /admin/servers/{id}/tools/block", a.setToolBlocked)
+	mux.HandleFunc("POST /admin/servers/{id}/rules", a.addRule)
+	mux.HandleFunc("POST /admin/servers/{id}/rules/{rid}/delete", a.deleteRule)
+	mux.HandleFunc("POST /admin/servers/{id}/rules/{rid}/lock", a.lockRule)
+	mux.HandleFunc("POST /admin/servers/{id}/kind-lock", a.lockKind)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/connect", a.oauthConnect)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/complete", a.oauthComplete)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/disconnect", a.oauthDisconnect)
@@ -153,11 +173,32 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/namespaces/{id}/identities/delete", a.removeIdentity)
 
 	mux.HandleFunc("GET /admin/settings", a.settings)
+	mux.HandleFunc("GET /admin/usage", a.usage)
 	mux.HandleFunc("POST /admin/settings/keys", a.createAdminKey)
+	mux.HandleFunc("POST /admin/settings/human-only", a.setHumanOnly)
 	mux.HandleFunc("POST /admin/settings/keys/{kid}/delete", a.deleteAdminKey)
 
 	cop := http.NewCrossOriginProtection()
-	return securityHeaders(cop.Handler(a.requireSession(mux)))
+	return securityHeaders(limitBody(cop.Handler(a.requireSession(mux))))
+}
+
+// maxBodyBytes bounds every admin request body. The largest form (a server
+// with headers, tool filters and authorize parameters, or a namespace with
+// its 4096-character description) is a few KB; without a limit Go accepts
+// 10 MB of form data, also on the login page, which needs no session.
+const maxBodyBytes = 1 << 20
+
+// limitBody answers 413 to a body that announces more than maxBodyBytes and
+// cuts any other body at that size, so parsing it fails instead of reading on.
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > maxBodyBytes {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // publicPaths are reachable without a session.
@@ -228,7 +269,10 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // svc returns the write layer over the admin's current collaborators.
 func (a *Admin) svc() *control.Service {
-	s := &control.Service{Store: a.store, Upstreams: a.upstreams, Reloader: a.reloader, Log: a.log}
+	// Human: every handler that writes sits behind requireSession, so the
+	// request comes from a person signed in with the admin password. This
+	// is the only place that may set it (see control/locks.go).
+	s := &control.Service{Store: a.store, Upstreams: a.upstreams, Reloader: a.reloader, Log: a.log, Human: true}
 	if a.opts.OAuth != nil {
 		s.OAuth = a.opts.OAuth
 	}
@@ -284,6 +328,7 @@ func (a *Admin) parseTemplates() error {
 		"until":     until,
 		"stateText": stateText,
 		"stamp":     stamp,
+		"deref":     func(b *bool) bool { return b != nil && *b },
 	}
 	pages := map[string][]string{
 		"login":           {"templates/layout.html", "templates/login.html"},
@@ -295,6 +340,7 @@ func (a *Admin) parseTemplates() error {
 		"namespace_new":   {"templates/layout.html", "templates/namespace_new.html"},
 		"namespace":       {"templates/layout.html", "templates/namespace.html"},
 		"settings":        {"templates/layout.html", "templates/settings.html"},
+		"usage":           {"templates/layout.html", "templates/usage.html"},
 	}
 	a.pages = map[string]*template.Template{}
 	for name, files := range pages {

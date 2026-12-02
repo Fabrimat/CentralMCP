@@ -4,6 +4,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/Fabrimat/CentralMCP/internal/config"
 )
 
 // clientAddr is the peer address. Proxy headers are not trusted: behind a
@@ -30,7 +32,7 @@ func (a *Admin) login(w http.ResponseWriter, r *http.Request) {
 			page{Title: "Sign in", Error: "Too many failed attempts. Wait a minute and try again."})
 		return
 	}
-	if !passwordMatches(r.PostFormValue("password"), a.opts.Password) {
+	if !a.passwordOK(r.PostFormValue("password")) {
 		a.log.Warn("admin login failed", "client", client)
 		time.Sleep(a.loginDelay) // slow down guessing
 		a.render(w, r, http.StatusUnauthorized, "login", page{Title: "Sign in", Error: "Wrong password."})
@@ -49,4 +51,13 @@ func (a *Admin) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	clearCookie(w, r)
 	http.Redirect(w, r, "/admin/login", http.StatusSeeOther)
+}
+
+// passwordOK checks a login against the hash when one is configured, and
+// the plain password otherwise.
+func (a *Admin) passwordOK(got string) bool {
+	if a.opts.PasswordHash != "" {
+		return config.PasswordMatchesHash(got, a.opts.PasswordHash)
+	}
+	return passwordMatches(got, a.opts.Password)
 }

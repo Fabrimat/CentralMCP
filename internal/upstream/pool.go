@@ -35,6 +35,11 @@ type Options struct {
 	// MinBackoff and MaxBackoff bound the reconnect delay. Defaults 1s and
 	// 5m.
 	MinBackoff, MaxBackoff time.Duration
+	// StableAfter is how long a session must last to count as healthy.
+	// Sessions that keep ending sooner double the reconnect delay each time
+	// instead of starting again from MinBackoff, up to MaxLossBackoff.
+	// Defaults 30s and 30s.
+	StableAfter, MaxLossBackoff time.Duration
 	// DownAfter is how many consecutive failed reconnects turn a degraded
 	// server into down. Default 3.
 	DownAfter int
@@ -89,12 +94,50 @@ type Pool struct {
 // called and which keys of the results are redacted. It is kept apart from
 // the upstream's config because changing it must not restart the session.
 type policy struct {
-	allow, deny []string
-	redactor    *resultRedactor // nil: results are returned as they are
+	// access applies every rule of the server, for callers that name no
+	// namespace (the admin test). shared applies the rules of every
+	// namespace, for a namespace that has none of its own; byNS has the
+	// policy of each namespace that has rules of its own.
+	access   *store.Access
+	shared   *store.Access
+	byNS     map[int64]*store.Access
+	redactor *resultRedactor // nil: results are returned as they are
+}
+
+// accessFor is the policy for a call: the namespace's own when the context
+// names one, every rule otherwise.
+func (pol *policy) accessFor(ctx context.Context) *store.Access {
+	id, ok := NamespaceFrom(ctx)
+	if !ok {
+		return pol.access
+	}
+	if a := pol.byNS[id]; a != nil {
+		return a
+	}
+	return pol.shared
+}
+
+type namespaceKey struct{}
+
+// WithNamespace marks a context as a call made through a namespace, so the
+// pool applies that namespace's access rules.
+func WithNamespace(ctx context.Context, namespaceID int64) context.Context {
+	return context.WithValue(ctx, namespaceKey{}, namespaceID)
+}
+
+// NamespaceFrom returns the namespace a context was marked with.
+func NamespaceFrom(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(namespaceKey{}).(int64)
+	return id, ok
 }
 
 func (p *Pool) newPolicy(sv *store.Server) *policy {
-	pol := &policy{allow: append([]string(nil), sv.ToolsAllow...), deny: append([]string(nil), sv.ToolsDeny...)}
+	pol := &policy{access: store.NewAccess(sv), shared: store.NewAccessFor(sv, 0), byNS: map[int64]*store.Access{}}
+	for _, r := range sv.Rules {
+		if r.NamespaceID != 0 && pol.byNS[r.NamespaceID] == nil {
+			pol.byNS[r.NamespaceID] = store.NewAccessFor(sv, r.NamespaceID)
+		}
+	}
 	if sv.RedactResults {
 		pol.redactor = newResultRedactor(sv.RedactKeys)
 		pol.redactor.log, pol.redactor.server = p.log, sv.Name
@@ -146,6 +189,12 @@ func New(opts Options) *Pool {
 	}
 	if opts.MaxBackoff < opts.MinBackoff {
 		opts.MaxBackoff = max(5*time.Minute, opts.MinBackoff)
+	}
+	if opts.StableAfter <= 0 {
+		opts.StableAfter = 30 * time.Second
+	}
+	if opts.MaxLossBackoff < opts.MinBackoff {
+		opts.MaxLossBackoff = max(30*time.Second, opts.MinBackoff)
 	}
 	if opts.DownAfter <= 0 {
 		opts.DownAfter = 3
@@ -218,22 +267,44 @@ func (p *Pool) CachedCatalog(serverID int64) (Catalog, bool) {
 // GetPrompt gets a prompt from a server, with the same error handling as
 // CallTool.
 func (p *Pool) GetPrompt(ctx context.Context, serverID int64, params *mcp.GetPromptParams) (*mcp.GetPromptResult, error) {
+	if pol := p.toolPolicy(serverID); pol == nil || !pol.accessFor(ctx).PromptExposed(params.Name) {
+		if pol == nil {
+			return nil, ErrUnknownServer
+		}
+		return nil, ErrPromptBlocked
+	}
 	var res *mcp.GetPromptResult
 	err := p.do(ctx, serverID, func(cs *mcp.ClientSession) (err error) {
 		res, err = cs.GetPrompt(ctx, params)
 		return err
 	})
+	if err == nil {
+		if pol := p.toolPolicy(serverID); pol != nil && pol.redactor != nil {
+			pol.redactor.prompt(res)
+		}
+	}
 	return res, err
 }
 
 // ReadResource reads a resource from a server, with the same error
 // handling as CallTool.
 func (p *Pool) ReadResource(ctx context.Context, serverID int64, params *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
+	if pol := p.toolPolicy(serverID); pol == nil || !pol.accessFor(ctx).ResourceExposed(params.URI) {
+		if pol == nil {
+			return nil, ErrUnknownServer
+		}
+		return nil, ErrResourceBlocked
+	}
 	var res *mcp.ReadResourceResult
 	err := p.do(ctx, serverID, func(cs *mcp.ClientSession) (err error) {
 		res, err = cs.ReadResource(ctx, params)
 		return err
 	})
+	if err == nil {
+		if pol := p.toolPolicy(serverID); pol != nil && pol.redactor != nil {
+			pol.redactor.resource(res)
+		}
+	}
 	return res, err
 }
 
@@ -288,8 +359,8 @@ func (p *Pool) Sync(servers []*store.Server) {
 	for _, sv := range servers {
 		seen[sv.ID] = true
 		p.policy[sv.ID] = p.newPolicy(sv)
-		if store.ToolFilterValid(sv.ToolsAllow, sv.ToolsDeny) != nil {
-			p.log.Warn("invalid tool filter: every tool of this server is hidden", "server", sv.Name)
+		if !p.policy[sv.ID].access.Valid() {
+			p.log.Warn("invalid tool filter or access rule: every tool of this server is hidden", "server", sv.Name)
 		}
 		var old *upstream
 		if o, ok := p.ups[sv.ID]; ok {
@@ -359,11 +430,14 @@ func (p *Pool) Restart(serverID int64) {
 		return
 	}
 	fresh := newUpstream(p, old.cfg)
+	// Read before the pool lock is released: from then on another
+	// goroutine can get fresh and start its supervisor, which writes state.
+	to := fresh.state
 	p.ups[serverID] = fresh
 	from := old.health().State
 	p.mu.Unlock()
 	old.stop()
-	p.emit(Event{ServerID: serverID, Name: fresh.cfg.Name, Kind: EventState, From: from, To: fresh.state, Message: "restarted"})
+	p.emit(Event{ServerID: serverID, Name: fresh.cfg.Name, Kind: EventState, From: from, To: to, Message: "restarted"})
 	p.changed(serverID)
 	p.preconnect(fresh)
 }
@@ -465,8 +539,12 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	}
 	// The last line of defence of the tool filter: whatever registered the
 	// call, a tool the server's configuration hides is never forwarded.
-	if !store.ToolAllowed(pol.allow, pol.deny, params.Name) {
-		return nil, ErrToolDisabled
+	acc := pol.accessFor(ctx)
+	if b := acc.CheckCall(params.Name, params.Arguments); b != nil {
+		if b.Rule == nil {
+			return nil, ErrToolDisabled
+		}
+		return nil, &BlockedError{Rule: *b.Rule}
 	}
 	if pol.redactor != nil && onProgress != nil {
 		// The message of a progress notification is upstream text that
@@ -481,6 +559,20 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	cs, err := u.ensure(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if acc.KindActive() {
+		// The kind switch needs the tool's annotations, from the list of
+		// the session the call goes to. A tool missing from it has none.
+		var hints store.ToolHints
+		for _, t := range u.cachedTools() {
+			if t.Name == params.Name {
+				hints = Hints(t)
+				break
+			}
+		}
+		if !acc.KindAllows(params.Name, hints) {
+			return nil, ErrToolDisabled
+		}
 	}
 	if onProgress != nil {
 		token := fmt.Sprintf("cmcp-%d", u.progressSeq.Add(1))
@@ -550,6 +642,7 @@ func (p *Pool) Summary() map[State]int {
 
 func cloneServer(sv *store.Server) *store.Server {
 	c := *sv
+	c.Rules = append([]store.Rule(nil), sv.Rules...)
 	if sv.StaticHeaders != nil {
 		c.StaticHeaders = make(map[string]string, len(sv.StaticHeaders))
 		for k, v := range sv.StaticHeaders {
@@ -572,6 +665,9 @@ func sameConfig(a, b *store.Server) bool {
 	// pool's policy, read per call, for the same reason.
 	ca.ToolsAllow, cb.ToolsAllow = nil, nil
 	ca.ToolsDeny, cb.ToolsDeny = nil, nil
+	ca.Rules, cb.Rules = nil, nil
+	ca.BlockKind, cb.BlockKind = "", ""
+	ca.KindExcept, cb.KindExcept = nil, nil
 	ca.RedactResults, cb.RedactResults = false, false
 	ca.RedactKeys, cb.RedactKeys = nil, nil
 	if len(ca.StaticHeaders) == 0 {
