@@ -7,7 +7,7 @@ read for coverage of the critical paths. `gofmt`, `go vet` and
 
 ## Summary
 
-The codebase is in good shape for its size (about 24k lines of Go, tests
+The codebase is in good shape for its size (about 26k lines of Go, tests
 included). Secrets are sealed at rest and write-only in every interface,
 session cookies are signed with expiry and revocation, CSRF covers every
 non-GET admin route, the CSP allows no inline code, OAuth state is single
@@ -25,10 +25,10 @@ The findings that matter most are in three areas:
 3. **Inbound limits**: the admin routes have no body size limit, and the
    plain and tailnet listeners never close idle keep-alive connections.
 
-Coverage by package (`go test -cover`): config 97%, httpserver 98%,
-gateway 92%, notify 91%, metamcp 90%, status 88%, secrets 87%, adminmcp 86%,
-oauth 85%, store 84%, admin 80%, upstream 68%, control 57%,
-cmd/centralmcp 42%, tailnet 33%.
+Coverage by package (`go test -cover` on `feat/tool-filter`): httpserver
+98%, config 97%, gateway 91%, notify 91%, metamcp 90%, status 88%,
+secrets 87%, adminmcp 86%, oauth 86%, store 85%, admin 80%, upstream 77%,
+control 54%, cmd/centralmcp 42%, tailnet 33%.
 
 ## Findings, ranked by impact
 
@@ -59,6 +59,9 @@ traced on paper but not reproduced.
 | 20 | L | import | `import-metamcp -dry-run` opens (and creates and migrates) the database, and `config.Load` requires settings the import never uses. | later |
 | 21 | L | secrets | Sealed values have no associated data, so a ciphertext can be moved between columns or rows by someone with write access to the database. Needs a format version and a migration. | needs decision |
 | 22 | L | docs | `docs/plan.md` still marks M1 to M6 "in review"; the README's FAIL list omits "database not reachable". | P13 |
+| 23 | M | upstream (#14) | The result redaction of #14 runs only in `Pool.CallToolProgress`. `resources/read` and `prompts/get` are passed through unredacted, so a server that exposes the same data as a resource (an account resource with tokens) bypasses it. The tool filter and redaction are otherwise enforced on every call path (namespace calls, lazy `call_tool`, admin MCP `test_tool`), since all go through the pool. | P14 |
+| 24 | L | upstream (#14) | `resultRedactor.value` returns a value unredacted when it cannot be marshalled (the `default` case), which fails open, unlike the panic guard next to it. | P14 |
+| 25 | L | upstream (#14) | `normalizeKey` builds a `strings.Replacer` on every call, i.e. for every key of every result. | P14 |
 
 Checked and found sound: migrations (one transaction each, unknown versions
 refused, immediate transaction lock), cascades, nullable handling, UTC time
@@ -99,6 +102,7 @@ day, M a few days.
 | P11 | Config: trim the secret key, refuse a query or fragment in the public URL, warn when CIMD is on with an http public URL. | Clear errors for common mistakes. | S | Low: the refused URLs never worked. |
 | P12 | Hash fingerprints and the stored catalog JSON instead of keeping full copies; compute them once per list. | Memory and CPU headroom with large catalogs. | M | Medium: touches list-changed detection. |
 | P13 | Docs drift: plan status, README FAIL list. | Accurate docs. | S | None. |
+| P14 | On top of #14: redact `resources/read` contents (and prompt messages) with the same redactor, fail closed when a value cannot be marshalled, build the key normaliser once. | Redaction that cannot be bypassed through resources. | S | Low; best done by the owner of #14. |
 
 ### Pull requests
 
@@ -117,7 +121,7 @@ they merge together without conflicts.
 | P8 | #24 |
 | P9 | #23 |
 
-P10 to P13 are not done yet.
+P10 to P14 are not done yet.
 
 ### New directions
 
