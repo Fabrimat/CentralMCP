@@ -7,9 +7,13 @@ Every change must pass, locally and in CI:
 ```sh
 test -z "$(gofmt -l .)"
 go vet ./...
+go mod tidy -diff
 go test -race ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 docker build -t centralmcp:dev .
 ```
+
+CI also cross-builds the binary for arm64, since release images are multi-platform.
 
 ## Conventions
 
