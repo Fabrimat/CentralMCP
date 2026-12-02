@@ -159,7 +159,7 @@ Some upstream tools return secrets (a `get_me` with plaintext OAuth tokens and a
 
 - Prompts are mirrored like tools, as `<server>__<prompt>`; `prompts/get` is routed to the upstream prompt.
 - Resources and resource templates keep their URIs (renaming URIs would break the links inside their contents). On a clash, the member whose name sorts first keeps the URI; a template whose literal prefix overlaps a template of another member is skipped. Reads of a listed resource always go to the member that listed it, never to another member's template.
-- Lists are loaded only from upstreams that advertise the capability, refreshed with the tool list and on their list-changed notifications. Resource subscriptions, completions and logging are not relayed.
+- Lists are loaded only from upstreams that advertise the capability, refreshed with the tool list and on their list-changed notifications. A list the upstream answers with an error (a rate limit, an internal error) keeps what it listed before; only a transport failure counts against the session. Resource subscriptions, completions and logging are not relayed.
 
 ## Upstream OAuth
 
