@@ -51,7 +51,11 @@ type env struct {
 	noFollow *http.Client // same jar, does not follow redirects
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { t.Helper(); return newEnvWith(t, nil) }
+
+// newEnvWith is newEnv with changes to the admin options; the store is
+// passed so options can use it.
+func newEnvWith(t *testing.T, opts func(*Options, *store.Store)) *env {
 	t.Helper()
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
@@ -65,7 +69,11 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	rl := &countingReloader{gw: gw}
-	adm, err := New(st, pool, rl, Options{Password: "correct horse", PublicURL: "https://mcp.example.test", Logger: quiet()})
+	o := Options{Password: "correct horse", PublicURL: "https://mcp.example.test", Logger: quiet()}
+	if opts != nil {
+		opts(&o, st)
+	}
+	adm, err := New(st, pool, rl, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,6 +178,7 @@ var allRoutes = []struct{ method, path string }{
 	{"POST", "/admin/namespaces/1/identities"},
 	{"POST", "/admin/namespaces/1/identities/delete"},
 	{"GET", "/admin/settings"},
+	{"GET", "/admin/usage"},
 	{"POST", "/admin/settings/keys"},
 	{"POST", "/admin/settings/keys/1/delete"},
 	{"POST", "/admin/logout"},

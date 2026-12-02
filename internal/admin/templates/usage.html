@@ -1,0 +1,59 @@
+{{define "content"}}
+{{$v := .Data}}
+<div class="heading"><h1>Usage</h1></div>
+{{if not $v.Enabled}}
+<p class="empty">The tool call log is off. Set <code>CENTRALMCP_CALL_LOG=true</code> and restart to record one row per tool call (namespace, server, tool, caller, duration and outcome; never arguments or results).</p>
+{{else}}
+<nav class="tabs" aria-label="Period">
+  {{range $v.Periods}}<a href="/admin/usage?period={{.Key}}"{{if eq .Key $v.Period}} aria-current="page"{{end}}>{{.Label}}</a> {{end}}
+</nav>
+<p>{{$v.Total}} calls, {{$v.Failed}} not ok.{{if $v.Dropped}} {{$v.Dropped}} calls were not recorded since the start (the log could not keep up or the database refused them).{{end}}</p>
+
+<section class="card">
+  <h2>By tool</h2>
+  {{if $v.Tools}}
+  <table class="list">
+    <thead><tr><th>Server</th><th>Tool</th><th>Calls</th><th>Not ok</th><th>Outcomes</th><th>Average</th><th>Slowest</th><th>Last call</th></tr></thead>
+    <tbody>
+    {{range $v.Tools}}
+      <tr>
+        <td>{{.Server}}</td>
+        <td><code>{{.Tool}}</code></td>
+        <td>{{.Calls}}</td>
+        <td>{{.Failed}}</td>
+        <td>{{range $o, $n := .Outcomes}}{{$o}} {{$n}} {{end}}</td>
+        <td>{{.AvgMs}} ms</td>
+        <td>{{.MaxMs}} ms</td>
+        <td>{{ago .Last}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No calls in this period.</p>
+  {{end}}
+</section>
+
+<section class="card">
+  <h2>By caller</h2>
+  {{if $v.Callers}}
+  <table class="list">
+    <thead><tr><th>Namespace</th><th>Key or identity</th><th>Calls</th><th>Not ok</th><th>Last call</th></tr></thead>
+    <tbody>
+    {{range $v.Callers}}
+      <tr>
+        <td>{{.Namespace}}</td>
+        <td>{{if .KeyPrefix}}<code>{{.KeyPrefix}}...</code>{{else}}{{.Identity}}{{end}}</td>
+        <td>{{.Calls}}</td>
+        <td>{{.Failed}}</td>
+        <td>{{ago .Last}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No calls in this period.</p>
+  {{end}}
+</section>
+{{end}}
+{{end}}

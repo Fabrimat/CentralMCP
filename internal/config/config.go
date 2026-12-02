@@ -51,6 +51,11 @@ type Config struct {
 	// MetricsToken, if set, must be sent as a bearer token to read
 	// /metrics. It is a secret: never log or show it.
 	MetricsToken string
+	// CallLog records one row of metadata per tool call (never arguments
+	// or results). Default off.
+	CallLog bool
+	// CallLogDays is how long the call log keeps calls. Default 30.
+	CallLogDays int
 	// TSEnable starts the built-in Tailscale node (tsnet). Default off.
 	TSEnable bool
 	// TSHostname is the node's name on the tailnet. Default "centralmcp".
@@ -115,6 +120,23 @@ func load(getenv func(string) string) (*Config, error) {
 	}
 	// A secret: kept out of every message.
 	cfg.MetricsToken = strings.TrimSpace(getenv("CENTRALMCP_METRICS_TOKEN"))
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_CALL_LOG")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_CALL_LOG must be true or false, got %q", v))
+		}
+		cfg.CallLog = b
+	}
+	cfg.CallLogDays = 30
+	if v := strings.TrimSpace(getenv("CENTRALMCP_CALL_LOG_DAYS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 3650 {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_CALL_LOG_DAYS must be a number of days from 1 to 3650, got %q", v))
+		} else {
+			cfg.CallLogDays = n
+		}
+	}
 
 	if v := strings.TrimSpace(getenv("CENTRALMCP_TS_ENABLE")); v != "" {
 		b, err := strconv.ParseBool(v)

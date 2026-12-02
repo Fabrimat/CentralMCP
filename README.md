@@ -34,6 +34,8 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | `CENTRALMCP_ADMIN_MCP` | `false` | `true` turns on the admin MCP endpoint at `/admin/mcp`, for MCP clients that manage the gateway. It needs an admin API key created in the admin UI under Settings. Off: the path answers 404 |
 | `CENTRALMCP_METRICS` | `false` | `true` serves `/metrics` (Prometheus text format) on the private listeners, never on Funnel. See "Metrics" below |
 | `CENTRALMCP_METRICS_TOKEN` | unset | Optional. When set, `/metrics` needs `Authorization: Bearer <token>`. Treated as a secret: never logged or shown |
+| `CENTRALMCP_CALL_LOG` | `false` | `true` records one row per tool call (metadata only, never arguments or results) for the Usage page and the `tool_usage` admin MCP tool. See "Tool call log" below |
+| `CENTRALMCP_CALL_LOG_DAYS` | `30` | How long the tool call log keeps calls (1 to 3650); it also keeps at most 100,000 rows |
 | `CENTRALMCP_TS_ENABLE` | `false` | `true` starts a built-in Tailscale node (tsnet) next to the plain listener. See "Tailscale" below |
 | `CENTRALMCP_TS_HOSTNAME` | `centralmcp` | Name of the node on the tailnet |
 | `CENTRALMCP_TS_AUTHKEY` | unset | Auth key that registers the node on first start. Optional once `<DATA_DIR>/tsnet` holds the node state. Treated as a secret: never logged or shown |
@@ -135,6 +137,14 @@ With `CENTRALMCP_METRICS=true`, `GET /metrics` serves Prometheus text format on 
 - `centralmcp_build_info{version}`, `centralmcp_start_time_seconds`, `centralmcp_database_up`, `centralmcp_heap_alloc_bytes`, `centralmcp_sys_bytes`, `centralmcp_goroutines`
 
 Call counters live in memory and start at zero after a restart; the series of a deleted or renamed server disappear at the next scrape.
+
+## Tool call log
+
+With `CENTRALMCP_CALL_LOG=true` the gateway records one row per tool call made through a namespace: time, namespace, server, tool name, duration, outcome (`ok`, `tool_error`, `error`, `unavailable`, `timeout`, `disabled`, `canceled`) and caller (the API key's display prefix, or the tailnet login or tags). Arguments and results are never stored, and neither is error text written by upstreams.
+
+- The admin UI's Usage page shows calls per server and tool (outcomes, average and slowest duration, last call) and per caller, over the last 24 hours, 7 days or 30 days.
+- The admin MCP tool `tool_usage` returns the same summary for the last N hours.
+- Rows are written in batches by one background writer and never slow a call: if the database cannot keep up, calls are dropped and counted (shown on the Usage page). Calls older than `CENTRALMCP_CALL_LOG_DAYS`, and the oldest beyond 100,000 rows, are deleted every 10 minutes.
 
 ## Develop
 

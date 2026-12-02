@@ -66,6 +66,18 @@ type Options struct {
 	// AdminMCP says whether the admin MCP endpoint is switched on; the
 	// settings page shows it next to the admin API keys.
 	AdminMCP bool
+	// Usage reads the tool call log for the usage page. Nil: the call log
+	// is off and the page says so.
+	Usage Usage
+	// CallLogDropped, if set, reports how many calls the log did not
+	// record.
+	CallLogDropped func() uint64
+}
+
+// Usage reads the tool call log.
+type Usage interface {
+	ToolUsageSince(ctx context.Context, since time.Time) ([]*store.ToolUsage, error)
+	CallerUsageSince(ctx context.Context, since time.Time) ([]*store.CallerUsage, error)
 }
 
 // Admin is the admin UI handler.
@@ -153,6 +165,7 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/namespaces/{id}/identities/delete", a.removeIdentity)
 
 	mux.HandleFunc("GET /admin/settings", a.settings)
+	mux.HandleFunc("GET /admin/usage", a.usage)
 	mux.HandleFunc("POST /admin/settings/keys", a.createAdminKey)
 	mux.HandleFunc("POST /admin/settings/keys/{kid}/delete", a.deleteAdminKey)
 
@@ -314,6 +327,7 @@ func (a *Admin) parseTemplates() error {
 		"namespace_new":   {"templates/layout.html", "templates/namespace_new.html"},
 		"namespace":       {"templates/layout.html", "templates/namespace.html"},
 		"settings":        {"templates/layout.html", "templates/settings.html"},
+		"usage":           {"templates/layout.html", "templates/usage.html"},
 	}
 	a.pages = map[string]*template.Template{}
 	for name, files := range pages {
