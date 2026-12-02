@@ -5,7 +5,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"strings"
 	"time"
 	"unicode"
@@ -173,6 +176,7 @@ type leaf struct {
 	text    string
 	missing bool
 	opaque  bool
+	number  bool // text is a JSON number
 }
 
 // leaves returns the values at path in v, looking into arrays element by
@@ -207,11 +211,20 @@ func leaves(v any, path []string, out []leaf) []leaf {
 		if len(path) == 0 {
 			return append(out, leaf{opaque: true})
 		}
-		next, ok := x[path[0]]
-		if !ok {
+		// Keys are matched without regard to case, and every key that
+		// matches is looked into: an upstream decoding into a struct (Go's
+		// encoding/json, for one) takes "Operator" for "operator".
+		found := false
+		for k, next := range x {
+			if strings.EqualFold(k, path[0]) {
+				found = true
+				out = leaves(next, path[1:], out)
+			}
+		}
+		if !found {
 			return append(out, leaf{missing: true})
 		}
-		return leaves(next, path[1:], out)
+		return out
 	}
 	if len(path) > 0 {
 		// A scalar where the path goes on: the argument is not there.
@@ -221,16 +234,38 @@ func leaves(v any, path []string, out []leaf) []leaf {
 	case string:
 		return append(out, leaf{text: normalizeValue(x)})
 	case json.Number:
-		return append(out, leaf{text: normalizeValue(x.String())})
+		return append(out, leaf{text: normalizeValue(x.String()), number: true})
 	case bool:
 		return append(out, leaf{text: fmt.Sprint(x)})
 	}
 	return append(out, leaf{opaque: true})
 }
 
-func (c Condition) matchesValue(s string) bool {
+// canonicalNumber is a number in one spelling, so 1.50, 1.5 and 15e-1 are
+// the same value. ok is false for text that is not a finite number.
+func canonicalNumber(s string) (string, bool) {
+	f, ok := new(big.Float).SetPrec(256).SetString(strings.TrimSpace(s))
+	if !ok || f.IsInf() {
+		return "", false
+	}
+	return f.Text('g', -1), true
+}
+
+func (c Condition) matchesValue(l leaf) bool {
+	var num string
+	isNum := false
+	if l.number {
+		num, isNum = canonicalNumber(l.text)
+	}
 	for _, p := range c.Values {
-		if MatchTool(normalizeValue(p), s) {
+		if isNum {
+			// A value written as a number compares as a number; a glob
+			// still compares with the text as sent.
+			if pn, ok := canonicalNumber(p); ok && pn == num {
+				return true
+			}
+		}
+		if MatchTool(normalizeValue(p), l.text) {
 			return true
 		}
 	}
@@ -242,14 +277,14 @@ func (c Condition) holds(args any) bool {
 	ls := leaves(args, strings.Split(c.Path, "."), nil)
 	if c.NotIn {
 		for _, l := range ls {
-			if l.missing || l.opaque || !c.matchesValue(l.text) {
+			if l.missing || l.opaque || !c.matchesValue(l) {
 				return true
 			}
 		}
 		return false
 	}
 	for _, l := range ls {
-		if l.opaque || (!l.missing && c.matchesValue(l.text)) {
+		if l.opaque || (!l.missing && c.matchesValue(l)) {
 			return true
 		}
 	}
@@ -278,6 +313,9 @@ func DecodeArguments(args any) (any, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return map[string]any{}, nil
 	}
+	if err := checkDuplicateKeys(raw); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var v any
@@ -285,6 +323,70 @@ func DecodeArguments(args any) (any, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+// errDuplicateKey refuses arguments with a key repeated in one object.
+// Decoders differ on which copy wins, so the gateway and the upstream could
+// read different values; such a call is refused instead.
+var errDuplicateKey = errors.New("arguments repeat a key in one object")
+
+// checkDuplicateKeys reports an object with the same key twice, at any
+// depth, or a document that is not valid JSON.
+func checkDuplicateKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	type frame struct {
+		obj  bool
+		keys map[string]bool
+		key  bool // the next string token is a key
+	}
+	var stack []*frame
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				if top != nil && top.obj {
+					top.key = true
+				}
+				stack = append(stack, &frame{obj: true, keys: map[string]bool{}, key: true})
+			case '[':
+				if top != nil && top.obj {
+					top.key = true
+				}
+				stack = append(stack, &frame{})
+			default:
+				stack = stack[:len(stack)-1]
+			}
+		case string:
+			if top != nil && top.obj && top.key {
+				if top.keys[t] {
+					return errDuplicateKey
+				}
+				top.keys[t] = true
+				top.key = false
+				continue
+			}
+			if top != nil && top.obj {
+				top.key = true
+			}
+		default:
+			if top != nil && top.obj {
+				top.key = true
+			}
+		}
+	}
 }
 
 // Access is what a server lets its callers do: its tool filter and its

@@ -99,7 +99,7 @@ operator in delete, delete_many
 
 - `argument in v1, v2` refuses calls where the argument is one of the values. `argument not in v1, v2` allows only those values: any other value, and a missing argument, is refused.
 - Nested arguments are written with dots (`body.type`). Arrays met on the way are looked into element by element, so a batch with one forbidden element is refused.
-- Values ignore case and surrounding spaces and accept `*` and `?`. A value that is an object cannot be compared, and the call is refused.
+- Values ignore case and surrounding spaces and accept `*` and `?`; argument names ignore case; numbers compare by value. A value that is an object cannot be compared, and a call whose arguments repeat a key is refused.
 - The tool stays listed; a refused call returns a tool error naming the rule (`blocked by the gateway's rule 3 (tool clickup_execute_operator when operator in delete)`). It is reported as `blocked` in the metrics and the call log.
 - Rules are enforced in the upstream pool, so they cover direct calls, lazy `call_tool` and the admin `test_tool`. A rule that cannot be read back (a hand-edited row) hides every tool of its server until it is removed.
 

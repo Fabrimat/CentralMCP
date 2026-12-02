@@ -44,6 +44,12 @@ func TestConditionHolds(t *testing.T) {
 		{"not in: one bad element", Condition{Path: "ops.method", NotIn: true, Values: []string{"get"}}, `{"ops":[{"method":"get"},{"method":"put"}]}`, true},
 		{"not in: all good", Condition{Path: "ops.method", NotIn: true, Values: []string{"get"}}, `{"ops":[{"method":"get"},{"method":"GET"}]}`, false},
 		{"not in: object", Condition{Path: "operator", NotIn: true, Values: []string{"get"}}, `{"operator":{"x":1}}`, true},
+		{"in: key case differs", Condition{Path: "operator", Values: []string{"delete"}}, `{"Operator":"delete"}`, true},
+		{"in: two keys differ by case", Condition{Path: "operator", Values: []string{"delete"}}, `{"operator":"get","OPERATOR":"delete"}`, true},
+		{"not in: two keys differ by case", Condition{Path: "operator", NotIn: true, Values: []string{"get"}}, `{"operator":"get","Operator":"put"}`, true},
+		{"in: number spelled otherwise", Condition{Path: "n", Values: []string{"1.5"}}, `{"n":15e-1}`, true},
+		{"in: integer spelled otherwise", Condition{Path: "id", Values: []string{"7"}}, `{"id":7.0}`, true},
+		{"not in: number spelled otherwise", Condition{Path: "id", NotIn: true, Values: []string{"7"}}, `{"id":70e-1}`, false},
 		{"not in: empty array", Condition{Path: "ids", NotIn: true, Values: []string{"1"}}, `{"ids":[]}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -79,6 +85,9 @@ func TestAccessCheckCall(t *testing.T) {
 		{"run", `{"action":"write"}`, 3},
 		{"run", `{}`, 3},
 		{"run", `not json`, 3},
+		{"run", `{"action":"read","action":"write"}`, 3},
+		{"run", `{"x":{"a":1,"a":2},"action":"read"}`, 3},
+		{"run", `{"x":[{"a":1},{"a":2}],"action":"read"}`, 0},
 	} {
 		var args any = json.RawMessage(tc.args)
 		b := a.CheckCall(tc.tool, args)
