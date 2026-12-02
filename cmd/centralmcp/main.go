@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -42,6 +43,19 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "health" {
 		os.Exit(runHealth(os.Args[2:], os.Stdout, os.Stderr, os.Getenv, time.Now()))
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "export" || os.Args[1] == "apply") {
+		var err error
+		if os.Args[1] == "export" {
+			err = exportConfig(os.Args[2:], os.Stdout, os.Stderr)
+		} else {
+			err = applyConfig(os.Args[2:], os.Stdout, os.Stderr, os.Getenv)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "import-metamcp" {
 		if err := importMetaMCP(os.Args[2:]); err != nil {

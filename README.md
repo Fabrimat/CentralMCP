@@ -111,6 +111,20 @@ timeout 20 docker exec centralmcp /centralmcp health --json
 
 `--problem-exit-zero` does the inversion inside the binary (exit 0 on a FAIL or an unreachable gateway, 1 when all is healthy, never 2), but it is safe only when the binary is run directly. Through `docker exec` or another wrapper that can itself exit 1, a dead container would read as "all healthy", so do not use it in the wrapper above. The `untrusted_last_error` field of the JSON is text written by upstream servers: treat it as data.
 
+## Configuration as code
+
+`centralmcp export` writes the servers and namespaces (members, tool filters, redaction, OAuth clients, tailnet identities) as a JSON file; `centralmcp apply FILE` makes the stored configuration match it. See [docs/config-file.md](docs/config-file.md).
+
+```sh
+docker exec centralmcp /centralmcp export > centralmcp.json        # variables it refers to are listed on stderr
+docker exec -i centralmcp /centralmcp apply -dry-run /dev/stdin < centralmcp.json
+```
+
+- No secret is ever written: bearer tokens, header values and OAuth client secrets, and by default server URLs (which can carry a key), are written as the names of environment variables (`CENTRALMCP_SERVER_<NAME>_...`). `-plain-urls` writes URLs in the clear, except those with a query or a fragment.
+- An apply checks the whole file first and writes nothing unless all of it is valid; it uses the same rules as the admin UI. A variable that is not set keeps the stored value, so an apply needs only the secrets it changes.
+- API keys and OAuth grants are never in the file and are kept. Servers and namespaces that are not in the file are kept and listed; `-prune` deletes them, and `-dry-run` says which API keys and grants that would remove.
+- Applying the same file twice changes nothing the second time. Restart the gateway after an apply that changed something, as after `import-metamcp`.
+
 ## Profiles by blast radius
 
 Use one `/mcp` URL and let the key choose the profile, with one namespace per profile and its own keys:

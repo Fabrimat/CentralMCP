@@ -262,6 +262,7 @@ Enforcement is by membership in the gateway: a tool that is not in the namespace
 - `scripts/memcheck.sh` starts the image with N fake upstream servers, configures them through the admin UI, drives client traffic and reports the container RSS.
 - Releases: pushing a `v*` tag builds a multi-platform image and pushes it to GHCR (`.github/workflows/release.yml`).
 - `centralmcp health` reports problems from the control socket (see Health command).
+- `centralmcp export` and `centralmcp apply [-dry-run] [-prune] FILE`: configuration as code, see `docs/config-file.md`. `internal/declare` reads through the store and writes through `internal/control` (`ApplyServer`, the validators, the OAuth grant rules), with no reload: the gateway is restarted afterwards.
 - `centralmcp import-metamcp FILE` imports servers and namespaces from a MetaMCP export file (see `docs/metamcp-import.md`); OAuth servers arrive without tokens.
 
 ## Deployment
