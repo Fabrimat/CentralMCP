@@ -782,6 +782,21 @@ func TestRuleToolsThroughMCP(t *testing.T) {
 		t.Fatalf("rules = %+v", list.Rules)
 	}
 	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "a b"})
+	var pr ruleInfo
+	ok(t, cs, "add_rule", map[string]any{"server": "cu", "target": "resource", "tool": "file:///private/*"}, &pr)
+	if pr.Target != "resource" {
+		t.Fatalf("resource rule %+v", pr)
+	}
+	ok(t, cs, "remove_rule", map[string]any{"server": "cu", "id": pr.ID}, nil)
+	fails(t, cs, "add_rule", map[string]any{"server": "cu", "target": "nope", "tool": "x"})
+	ok(t, cs, "create_namespace", map[string]any{"slug": "bots", "name": "Bots"}, nil)
+	var scoped ruleInfo
+	ok(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "x", "namespace": "bots"}, &scoped)
+	if scoped.Namespace != "bots" {
+		t.Fatalf("scoped %+v", scoped)
+	}
+	ok(t, cs, "remove_rule", map[string]any{"server": "cu", "id": scoped.ID}, nil)
+	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "x", "namespace": "nope"})
 	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "x", "conditions": []any{map[string]any{"path": "", "values": []string{"a"}}}})
 	fails(t, cs, "remove_rule", map[string]any{"server": "cu", "id": 999})
 	ok(t, cs, "set_tool_blocked", map[string]any{"server": "cu", "tool": "get_me", "blocked": false}, nil)
@@ -789,5 +804,115 @@ func TestRuleToolsThroughMCP(t *testing.T) {
 	ok(t, cs, "list_rules", map[string]any{"server": "cu"}, &list)
 	if len(list.Rules) != 0 {
 		t.Fatalf("left %+v", list.Rules)
+	}
+}
+
+func TestKindSwitchThroughMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var out serverOut
+	ok(t, cs, "create_server", map[string]any{"name": "k", "url": "https://k.test/mcp", "auth_mode": "none", "block_kind": "destructive"}, &out)
+	if out.Config.BlockKind != "destructive" || len(out.Config.KindExcept) != 0 {
+		t.Fatalf("created %+v", out.Config)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "k", "kind_except": []string{"add_*"}}, &out)
+	if out.Config.BlockKind != "destructive" || !slices.Equal(out.Config.KindExcept, []string{"add_*"}) {
+		t.Fatalf("partial update %+v", out.Config)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "k", "block_kind": ""}, &out)
+	if out.Config.BlockKind != "" || len(out.Config.KindExcept) != 1 {
+		t.Fatalf("switched off %+v", out.Config)
+	}
+	fails(t, cs, "update_server", map[string]any{"name": "k", "block_kind": "everything"})
+}
+
+// Locked rules and the human-only setting refuse the admin MCP endpoint.
+func TestLocksRefuseTheAdminMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var out serverOut
+	ok(t, cs, "create_server", map[string]any{"name": "cu", "url": "https://cu.test/mcp", "auth_mode": "none"}, &out)
+	ctx := context.Background()
+	sv, _ := e.st.GetServerByName(ctx, "cu")
+	r := &store.Rule{ServerID: sv.ID, Target: store.RuleTool, Pattern: "get_me", Locked: true}
+	if err := e.st.CreateRule(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	var list rulesOut
+	ok(t, cs, "list_rules", map[string]any{"server": "cu"}, &list)
+	if len(list.Rules) != 1 || !list.Rules[0].Locked || list.HumanOnly {
+		t.Fatalf("list = %+v", list)
+	}
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"remove_rule", map[string]any{"server": "cu", "id": r.ID}},
+		{"set_tool_blocked", map[string]any{"server": "cu", "tool": "get_me", "blocked": false}},
+		{"delete_server", map[string]any{"name": "cu", "confirm": true}},
+		{"update_server", map[string]any{"name": "cu", "url": "https://cu.test/other"}},
+		{"create_server", map[string]any{"name": "cu2", "url": "https://cu.test/mcp", "auth_mode": "none"}},
+		{"add_rule", map[string]any{"server": "cu", "tool": "y", "locked": true}},
+	} {
+		msg := fails(t, cs, c.tool, c.args)
+		if c.tool == "set_tool_blocked" {
+			continue // the exact-name rule is locked: removing it is refused below
+		}
+		if !strings.Contains(msg, "admin UI") && c.tool != "add_rule" {
+			t.Errorf("%s: %q", c.tool, msg)
+		}
+	}
+	if err := e.st.SetHumanOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	msg := fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "z"})
+	if !strings.Contains(msg, "human-only") {
+		t.Fatalf("human-only: %q", msg)
+	}
+	if got, _ := e.st.GetServerByName(ctx, "cu"); len(got.Rules) != 1 {
+		t.Fatalf("rules changed: %+v", got.Rules)
+	}
+}
+
+func TestOAuthAllowPrivateThroughMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var out serverOut
+	ok(t, cs, "create_server", map[string]any{"name": "lan", "url": "https://auth.lan/mcp", "auth_mode": "oauth"}, &out)
+	if out.Config.OAuthAllowPrivate {
+		t.Fatal("on by default")
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "lan", "oauth_allow_private": true}, &out)
+	if !out.Config.OAuthAllowPrivate {
+		t.Fatalf("not switched on: %+v", out.Config)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "lan", "enabled": false}, &out)
+	if !out.Config.OAuthAllowPrivate {
+		t.Fatal("a partial update switched it off")
+	}
+}
+
+// The admin test call goes through the same rules: a blocked action and a
+// blocked tool are refused, other calls run.
+func TestTestToolHonoursRules(t *testing.T) {
+	up := fakeUpstream(t)
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	ok(t, cs, "create_server", map[string]any{"name": "up", "url": up.URL, "auth_mode": "none"}, nil)
+	ok(t, cs, "add_rule", map[string]any{"server": "up", "tool": "echo",
+		"conditions": []any{map[string]any{"path": "msg", "values": []string{"rm*"}}}}, nil)
+	var out testToolOut
+	ok(t, cs, "test_tool", map[string]any{"server": "up", "tool": "echo", "arguments": map[string]any{"msg": "RM -rf"}}, &out)
+	if out.Called || !strings.Contains(out.Text, "refused by the gateway's rule") {
+		t.Fatalf("blocked action: %+v", out)
+	}
+	ok(t, cs, "test_tool", map[string]any{"server": "up", "tool": "echo", "arguments": map[string]any{"msg": "ls"}}, &out)
+	if !out.Called || out.IsError || out.Text != "echo: ls" {
+		t.Fatalf("allowed action: %+v", out)
+	}
+	ok(t, cs, "set_tool_blocked", map[string]any{"server": "up", "tool": "echo", "blocked": true}, nil)
+	ok(t, cs, "test_tool", map[string]any{"server": "up", "tool": "echo", "arguments": map[string]any{"msg": "ls"}}, &out)
+	if out.Called || !strings.Contains(out.Text, "disabled") {
+		t.Fatalf("blocked tool: %+v", out)
 	}
 }

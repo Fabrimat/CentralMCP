@@ -227,9 +227,17 @@ func TestRecentEventsWithoutTheStore(t *testing.T) {
 		echo.Close()
 	})
 	e := newEnv(t)
+	// Stored directly: adding a server reads the server list (for locked
+	// twins), which this store cannot do.
+	if err := e.st.CreateServer(context.Background(), &store.Server{Name: "s", URL: echo.URL, Transport: store.TransportStreamableHTTP,
+		AuthMode: store.AuthStatic, StaticBearer: markerBearer, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.gw.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	e.handler.svc.Store = listFails{e.st} // before any session exists
 	cs := e.connect(e.key)
-	ok(t, cs, "create_server", map[string]any{"name": "s", "url": echo.URL, "auth_mode": "static", "static_bearer": markerBearer}, nil)
 	ok(t, cs, "check_server", map[string]any{"name": "s"}, nil)
 
 	var events eventsOut

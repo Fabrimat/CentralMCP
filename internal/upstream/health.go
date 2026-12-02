@@ -4,6 +4,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/Fabrimat/CentralMCP/internal/store"
 )
 
@@ -76,6 +78,10 @@ var (
 	// ErrToolDisabled is returned for a call to a tool the server's tool
 	// filter hides. The call is never forwarded.
 	ErrToolDisabled = errors.New("upstream: tool is disabled by the gateway's configuration")
+	// ErrPromptBlocked and ErrResourceBlocked are returned for a prompt or
+	// a resource an access rule blocks. The request is never forwarded.
+	ErrPromptBlocked   = errors.New("upstream: prompt is blocked by the gateway's configuration")
+	ErrResourceBlocked = errors.New("upstream: resource is blocked by the gateway's configuration")
 	// ErrActionBlocked is wrapped by BlockedError.
 	ErrActionBlocked = errors.New("upstream: call refused by an access rule")
 	// ErrNeedsAuth is returned for an oauth server that is not connected.
@@ -105,3 +111,12 @@ func (e *BlockedError) Error() string {
 }
 
 func (e *BlockedError) Unwrap() error { return ErrActionBlocked }
+
+// Hints are the annotations of a tool, for the kind switch of the access
+// policy. A nil tool, or one without annotations, has none.
+func Hints(t *mcp.Tool) store.ToolHints {
+	if t == nil || t.Annotations == nil {
+		return store.ToolHints{}
+	}
+	return store.ToolHints{Known: true, ReadOnly: t.Annotations.ReadOnlyHint, Destructive: t.Annotations.DestructiveHint}
+}

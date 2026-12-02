@@ -30,6 +30,9 @@ type ServerInput struct {
 	OAuthClientID    *string
 	OAuthScopes      *string
 	OAuthRedirectURI *string
+	// OAuthAllowPrivate switches the server's opt-in to private and tailnet
+	// addresses for its OAuth flows, when non-nil.
+	OAuthAllowPrivate *bool
 	// ToolTimeout is the per-call timeout in seconds; 0 means none.
 	ToolTimeout *int
 	// OAuthAuthorizeParams replaces the stored parameters when non-nil; an
@@ -43,6 +46,10 @@ type ServerInput struct {
 	// results; RedactKeys replaces the extra key names when non-nil.
 	RedactResults *bool
 	RedactKeys    []string
+	// BlockKind sets the kind switch when non-nil; KindExcept replaces its
+	// exceptions when non-nil.
+	BlockKind  *store.BlockKind
+	KindExcept []string
 
 	StaticBearer      string
 	ClearBearer       bool
@@ -181,6 +188,9 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 	if in.OAuthScopes != nil {
 		sv.OAuthScopes = strings.TrimSpace(*in.OAuthScopes)
 	}
+	if in.OAuthAllowPrivate != nil {
+		sv.OAuthAllowPrivate = *in.OAuthAllowPrivate
+	}
 	if in.OAuthRedirectURI != nil {
 		sv.OAuthRedirectURI = strings.TrimSpace(*in.OAuthRedirectURI)
 	}
@@ -192,6 +202,12 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 	}
 	if in.ToolsDeny != nil {
 		sv.ToolsDeny = cleanList(in.ToolsDeny)
+	}
+	if in.BlockKind != nil {
+		sv.BlockKind = *in.BlockKind
+	}
+	if in.KindExcept != nil {
+		sv.KindExcept = cleanList(in.KindExcept)
 	}
 	if in.RedactResults != nil {
 		sv.RedactResults = *in.RedactResults
@@ -290,6 +306,9 @@ func (s *Service) CreateServer(ctx context.Context, in ServerInput) (*store.Serv
 	if err != nil {
 		return sv, err
 	}
+	if err := s.guardServerCreate(ctx, sv); err != nil {
+		return sv, err
+	}
 	if err := s.Store.CreateServer(ctx, sv); err != nil {
 		return sv, fromStore(err)
 	}
@@ -307,6 +326,9 @@ func (s *Service) UpdateServer(ctx context.Context, id int64, in ServerInput) (u
 	}
 	updated, err = ApplyServer(existing, in)
 	if err != nil {
+		return updated, existing, err
+	}
+	if err := s.guardServerUpdate(ctx, existing, updated); err != nil {
 		return updated, existing, err
 	}
 	if err := s.Store.UpdateServer(ctx, updated); err != nil {
@@ -333,6 +355,16 @@ func (s *Service) DeleteServer(ctx context.Context, id int64) error {
 	sv, err := s.Store.GetServer(ctx, id)
 	if err != nil {
 		return fromStore(err)
+	}
+	if hasLocks(sv) {
+		// Deleting would drop the locked rules with the server, and a new
+		// server under the same name would start without them.
+		if err := s.needHuman("deleting server "+sv.Name, "It has locked rules."); err != nil {
+			return err
+		}
+	}
+	if err := s.guardPermission(ctx, "deleting server "+sv.Name); err != nil {
+		return err
 	}
 	if s.OAuth != nil && sv.AuthMode == store.AuthOAuth {
 		// Also clears the in-memory copy of its tokens.

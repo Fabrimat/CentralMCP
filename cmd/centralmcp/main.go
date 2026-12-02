@@ -59,6 +59,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
+		if err := hashPassword(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "import-metamcp" {
 		if err := importMetaMCP(os.Args[2:]); err != nil {
 			logger.Error("import failed", "err", err)
@@ -122,8 +129,12 @@ func run() error {
 	tokens := oauth.New(db, oauth.Options{
 		RedirectURI:       cfg.OAuthRedirectURI(),
 		ClientMetadataURL: cimdURL(cfg),
+		AllowPrivate:      cfg.OAuthAllowPrivate,
 		Version:           version,
 	})
+	if cfg.OAuthAllowPrivate {
+		slog.Warn("OAuth flows may reach private and tailnet addresses for every server (CENTRALMCP_OAUTH_ALLOW_PRIVATE)")
+	}
 	pool := upstream.New(upstream.Options{Version: version, Tokens: tokens, LazyConnect: cfg.LazyConnect})
 	defer pool.Close()
 	// Before the first sync, so the first connection attempts are seen.
@@ -192,6 +203,7 @@ func run() error {
 
 	adminUI, err := admin.New(db, pool, gw, admin.Options{
 		Password:         cfg.AdminPassword,
+		PasswordHash:     cfg.AdminPasswordHash,
 		PublicURL:        cfg.PublicURL.String(),
 		Version:          version,
 		OAuth:            tokens,
@@ -208,7 +220,7 @@ func run() error {
 	// the same layer as the web admin.
 	var adminMCP *adminmcp.Handler
 	if cfg.AdminMCP {
-		svc := &control.Service{Store: db, Upstreams: pool, OAuth: tokens, Reloader: gw}
+		svc := &control.Service{Store: db, Upstreams: pool, OAuth: tokens, Reloader: gw, Actor: "admin MCP"}
 		adminMCP = adminmcp.New(svc, db, adminmcp.Options{Version: version, PublicURL: cfg.PublicURL.String(), Usage: usageSource(calls, db)})
 		defer adminMCP.Close()
 		slog.Info("admin MCP endpoint enabled", "path", "/admin/mcp")
