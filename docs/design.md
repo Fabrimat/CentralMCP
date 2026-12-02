@@ -283,6 +283,7 @@ Enforcement is by membership in the gateway: a tool that is not in the namespace
 - `centralmcp health` reports problems from the control socket (see Health command).
 - Stop (SIGTERM or SIGINT): MCP sessions are ended first, then the listeners shut down gracefully for up to 10 s. Connections still open after that are closed and logged; the process still exits 0, so a restart is not reported as a crash.
 - `centralmcp import-metamcp FILE` imports servers and namespaces from a MetaMCP export file (see `docs/metamcp-import.md`); OAuth servers arrive without tokens.
+- `centralmcp export` and `centralmcp apply [-dry-run] [-prune] FILE`: configuration as code, see `docs/config-file.md`. `internal/declare` reads through the store and writes through `internal/control` (`ApplyServer`, the validators, the OAuth grant rules), with no reload: the gateway is restarted afterwards.
 
 ## Deployment
 

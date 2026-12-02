@@ -48,6 +48,9 @@ func boolInt(b bool) int {
 
 var slugRE = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
+// Validate reports whether ns would be accepted by CreateNamespace.
+func (ns *Namespace) Validate() error { return ns.validate() }
+
 func (ns *Namespace) validate() error {
 	if len(ns.Slug) > 64 || !slugRE.MatchString(ns.Slug) {
 		return invalid("namespace slug %q must be 1-64 lowercase letters, digits and single '-'", ns.Slug)
