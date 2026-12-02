@@ -363,6 +363,15 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 		Transport: at,
 	}
 
+	if u.cfg.Transport != store.TransportSSE {
+		at.streamable = true
+		at.streamWait = standaloneStreamWait(u.pool.opts.ConnectTimeout)
+		at.onStreamUnanswered = func() {
+			u.pool.log.Info("upstream did not answer the optional event stream request; continuing without it",
+				"server", u.cfg.Name, "waited", at.streamWait)
+		}
+	}
+
 	var transport mcp.Transport
 	switch u.cfg.Transport {
 	case store.TransportSSE:
@@ -405,7 +414,10 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 			_ = cs.Close()
 		}
 		cancelSess()
-		return nil, nil, u.classify(fmt.Errorf("connect timed out after %s", u.pool.opts.ConnectTimeout))
+		// Not classified: a server that rejects the credentials answers at
+		// once, so a timeout is never a reason to refresh the token or to
+		// ask for a new authorization.
+		return nil, nil, fmt.Errorf("connect timed out after %s", u.pool.opts.ConnectTimeout)
 	}
 	if err != nil {
 		cancelSess()
@@ -444,6 +456,13 @@ func (u *upstream) connect() (*mcp.ClientSession, func(), error) {
 	u.pool.toolsLoaded(u, tools)
 	u.pool.changed(u.cfg.ID)
 	return cs, closeSession, nil
+}
+
+// standaloneStreamWait is how long the GET of the optional standalone event
+// stream may wait for its response headers: a third of the connect timeout,
+// at most 5 s, so the initialize exchange and the tool list still fit.
+func standaloneStreamWait(connect time.Duration) time.Duration {
+	return min(5*time.Second, connect/3)
 }
 
 // errAuth marks a failure caused by a 401 or 403 answer.
