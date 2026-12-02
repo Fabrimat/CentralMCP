@@ -106,7 +106,7 @@
   {{end}}
 
   <h3>Locks</h3>
-  <p class="hint">A locked rule can be unlocked, and so changed or removed, only here by a signed-in person: never through the admin MCP endpoint, config apply or import. While a server has a locked rule, automation also cannot delete it, change its URL, transport, authentication mode or headers, or add another server for the same upstream. {{if $s.HumanOnly}}<strong>Permissions are human-only</strong>: every permission change is reserved to this UI (Settings).{{else}}To reserve every permission change to this UI, use Settings.{{end}}</p>
+  <p class="hint">A locked rule can be unlocked, and so changed or removed, only here by a signed-in person: never through the admin MCP endpoint, config apply or import. While a server has a locked rule, automation also cannot delete it, change its URL, transport, authentication mode or headers, or add another server on the same host. {{if $s.HumanOnly}}<strong>Permissions are human-only</strong>: every permission change is reserved to this UI (Settings).{{else}}To reserve every permission change to this UI, use Settings.{{end}}</p>
   <form method="post" action="/admin/servers/{{$s.ID}}/kind-lock">
     <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="locked" value="{{if $s.KindLocked}}0{{else}}1{{end}}">
     <p>Kind switch: <code>{{if $s.BlockKind}}{{$s.BlockKind}}{{else}}off{{end}}</code> {{if $s.KindLocked}}<span class="badge state-down">locked</span>{{end}}
@@ -191,7 +191,7 @@
       <option value="" selected>Every namespace</option>
       {{range $s.Namespaces}}<option value="{{.ID}}">{{.Slug}}</option>{{end}}
     </select>
-    <p class="hint">A namespace is a key profile: a rule for one namespace blocks the agents that use its keys or tailnet identities, and not the others. The tool list above shows the rules of every namespace; the per-tool buttons always apply everywhere.</p>
+    <p class="hint">A namespace is a key profile: a rule for one namespace blocks the clients that use its keys or tailnet identities, and not the others. The tool list above shows the rules of every namespace; the per-tool buttons always apply everywhere.</p>
     <label for="rule_note">Note</label>
     <input id="rule_note" name="note" maxlength="200" autocomplete="off" placeholder="why">
     <label class="check"><input type="checkbox" name="locked"> Lock it: only a person in this UI can unlock or remove it</label>

@@ -146,3 +146,45 @@ func TestApplyRefusesBadRules(t *testing.T) {
 		t.Fatalf("written: %+v", gh.Rules)
 	}
 }
+
+// A file that disagrees with a stored lock, or edits the note of a locked
+// rule, is reported as skipped, never accepted silently.
+func TestApplyReportsLockMismatches(t *testing.T) {
+	st := newStore(t)
+	seed(t, st)
+	seedRules(t, st)
+	ctx := context.Background()
+	text, vars := exportJSON(t, st)
+	// get_me is locked in the store: the file says unlocked, with a note.
+	text = strings.Replace(text, `"pattern": "get_me",
+          "locked": true`, `"pattern": "get_me",
+          "note": "edited",
+          "locked": false`, 1)
+	if !strings.Contains(text, `"note": "edited"`) {
+		t.Fatalf("the test did not edit the file:\n%s", text)
+	}
+	rep, err := Apply(ctx, st, parse(t, text), ApplyOptions{Getenv: env(vars)})
+	if !errors.Is(err, ErrSkipped) {
+		t.Fatalf("err = %v\n%s", err, strings.Join(rep.Lines, "\n"))
+	}
+	got := strings.Join(rep.Skipped, "\n")
+	if !strings.Contains(got, "setting locked=false") || !strings.Contains(got, "changing the note of locked") {
+		t.Fatalf("skipped:\n%s", got)
+	}
+	gh, _ := st.GetServerByName(ctx, "gh")
+	for _, r := range gh.Rules {
+		if r.Pattern == "get_me" && (!r.Locked || r.Note != "") {
+			t.Fatalf("the locked rule changed: %+v", r)
+		}
+	}
+	// A hand-written file without "locked" has no opinion on it.
+	f := parse(t, `{"version": 1, "servers": [{"name": "gh", "rules": [
+		{"target": "tool", "pattern": "get_me"}]}], "namespaces": []}`)
+	rep, err = Apply(ctx, st, f, ApplyOptions{})
+	for _, l := range rep.Skipped {
+		if strings.Contains(l, "setting locked") {
+			t.Fatalf("an absent locked field was read as false: %s", l)
+		}
+	}
+	_ = err
+}

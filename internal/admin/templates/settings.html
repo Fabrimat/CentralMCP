@@ -5,7 +5,7 @@
 <section class="card" id="permissions">
   <h2>Who may change permissions</h2>
   <p>{{if $v.HumanOnly}}<span class="badge state-down">human-only</span> Permissions can be changed only here, by a person signed in to this admin UI.{{else}}<span class="badge state-ok">open</span> The admin MCP endpoint and config apply can change permissions, except locked rules.{{end}}</p>
-  <p class="hint">Human-only refuses every permission change made through the admin MCP endpoint, <code>centralmcp apply</code> or <code>centralmcp import</code>: tool filters, access rules, kind switches, adding, deleting or re-pointing servers, namespace members, API keys and tailnet identities. Refusals are logged. Single rules can be locked on each server page instead. This protects against an agent that holds an admin key; it does not protect against anyone who can read the admin password or the database on the host.</p>
+  <p class="hint">Human-only refuses every permission change made through the admin MCP endpoint, <code>centralmcp apply</code> or <code>centralmcp import</code>: tool filters, access rules, kind switches, adding, deleting or re-pointing servers, namespace members, API keys and tailnet identities. Refusals are logged. Single rules can be locked on each server page instead. This protects against a client that holds an admin key; it does not protect against anyone who can read the admin password or the database on the host.</p>
   <form method="post" action="/admin/settings/human-only">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="on" value="{{if $v.HumanOnly}}0{{else}}1{{end}}">

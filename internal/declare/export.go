@@ -80,7 +80,7 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 		rules := []Rule{}
 		for _, r := range sv.Rules {
 			rules = append(rules, Rule{Target: r.Target, Pattern: r.Pattern, Conditions: r.Conditions,
-				Namespace: slugOf[r.NamespaceID], Note: r.Note, Locked: r.Locked})
+				Namespace: slugOf[r.NamespaceID], Note: r.Note, Locked: ptr(r.Locked)})
 		}
 		out.Rules = &rules
 		if opts.PlainURLs && clearURL(sv.URL) {
