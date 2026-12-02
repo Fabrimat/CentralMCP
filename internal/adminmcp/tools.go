@@ -40,6 +40,10 @@ func trunc(s string, n int) (string, bool) {
 	return string(r[:n]) + "...", true
 }
 
+// eventTextWithheld replaces the text of an event that could not be
+// scrubbed because the store could not be read.
+const eventTextWithheld = "[withheld: the database could not be read to remove secrets]"
+
 // scrub replaces the server's own stored secret values (at least 8
 // characters) in text that came from the upstream, in case it echoes what
 // it received.
@@ -384,11 +388,12 @@ func (h *Handler) registerReadTools() {
 			}
 			// Event text is scrubbed of the secrets of the server it is
 			// about, like every other upstream text. A server deleted since
-			// has no stored secrets left to look for.
+			// has no stored secrets left to look for. When the store cannot
+			// be read the events are still listed (that is when they are
+			// needed), with the text of servers it would have to scrub
+			// withheld.
 			servers, err := h.svc.Store.ListServers(ctx)
-			if err != nil {
-				return out, "", err
-			}
+			storeOK := err == nil
 			byID := make(map[int64]*store.Server, len(servers))
 			for _, sv := range servers {
 				byID[sv.ID] = sv
@@ -400,6 +405,8 @@ func (h *Handler) registerReadTools() {
 				msg := e.Message
 				if sv := byID[e.ServerID]; sv != nil {
 					msg = scrub(sv, msg)
+				} else if !storeOK && msg != "" {
+					msg = eventTextWithheld
 				}
 				out.Events = append(out.Events, eventInfo{
 					Time: stamp(e.Time), Server: e.Name, Kind: string(e.Kind),

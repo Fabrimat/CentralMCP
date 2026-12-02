@@ -3,6 +3,7 @@ package adminmcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
+	"github.com/Fabrimat/CentralMCP/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -204,5 +206,45 @@ func TestHealthAndEventTextIsScrubbed(t *testing.T) {
 	}
 	if !strings.Contains(all, "invalid_client: [redacted]") {
 		t.Fatalf("the provider text was not scrubbed:\n%s", all)
+	}
+}
+
+// listFails is a store whose server list cannot be read.
+type listFails struct{ *store.Store }
+
+func (listFails) ListServers(context.Context) ([]*store.Server, error) {
+	return nil, errors.New("database is locked")
+}
+
+// When the store cannot be read, recent_events still lists the events, with
+// the text it could not scrub withheld.
+func TestRecentEventsWithoutTheStore(t *testing.T) {
+	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rejected "+r.Header.Get("Authorization"), http.StatusBadRequest)
+	}))
+	t.Cleanup(func() {
+		echo.CloseClientConnections()
+		echo.Close()
+	})
+	e := newEnv(t)
+	e.handler.svc.Store = listFails{e.st} // before any session exists
+	cs := e.connect(e.key)
+	ok(t, cs, "create_server", map[string]any{"name": "s", "url": echo.URL, "auth_mode": "static", "static_bearer": markerBearer}, nil)
+	ok(t, cs, "check_server", map[string]any{"name": "s"}, nil)
+
+	var events eventsOut
+	res := ok(t, cs, "recent_events", map[string]any{"limit": 100}, &events)
+	if len(events.Events) == 0 {
+		t.Fatal("no events listed")
+	}
+	withheld := false
+	for _, ev := range events.Events {
+		if ev.Text != "" && ev.Text != eventTextWithheld {
+			t.Fatalf("event text %q was not withheld", ev.Text)
+		}
+		withheld = withheld || ev.Text == eventTextWithheld
+	}
+	if !withheld || strings.Contains(structured(t, res), markerBearer) {
+		t.Fatalf("events = %+v", events.Events)
 	}
 }
