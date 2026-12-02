@@ -234,6 +234,11 @@ func (p *Pool) GetPrompt(ctx context.Context, serverID int64, params *mcp.GetPro
 		res, err = cs.GetPrompt(ctx, params)
 		return err
 	})
+	if err == nil {
+		if pol := p.toolPolicy(serverID); pol != nil && pol.redactor != nil {
+			pol.redactor.prompt(res)
+		}
+	}
 	return res, err
 }
 
@@ -245,6 +250,11 @@ func (p *Pool) ReadResource(ctx context.Context, serverID int64, params *mcp.Rea
 		res, err = cs.ReadResource(ctx, params)
 		return err
 	})
+	if err == nil {
+		if pol := p.toolPolicy(serverID); pol != nil && pol.redactor != nil {
+			pol.redactor.resource(res)
+		}
+	}
 	return res, err
 }
 

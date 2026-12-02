@@ -99,7 +99,7 @@
     <label for="tools_deny">Denied tools</label>
     <textarea id="tools_deny" name="tools_deny" rows="3" autocomplete="off" placeholder="get_me">{{$s.ToolsDeny}}</textarea>
     <p class="hint">Applied after the allowed list. A hidden tool is absent from tool lists and search, and calls to it fail.</p>
-    <label class="check"><input type="checkbox" name="redact_results"{{if $s.RedactResults}} checked{{end}}> Redact secrets in tool results</label>
+    <label class="check"><input type="checkbox" name="redact_results"{{if $s.RedactResults}} checked{{end}}> Redact secrets in tool results, resources and prompts</label>
     <p class="hint">Replaces the values of keys such as <code>access_token</code>, <code>refresh_token</code>, <code>token</code>, <code>api_key</code>, <code>secret</code>, <code>password</code> and <code>authorization</code> with <code>[redacted]</code>, at any depth.</p>
     <label for="redact_keys">Extra keys to redact</label>
     <textarea id="redact_keys" name="redact_keys" rows="2" autocomplete="off" placeholder="session_key">{{$s.RedactKeys}}</textarea>
