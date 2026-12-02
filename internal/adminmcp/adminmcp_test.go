@@ -150,8 +150,8 @@ func TestToolsHaveDescriptionsAndWarnAboutUpstreamText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	withUpstreamText := map[string]bool{"list_servers": true, "get_server": true, "recent_events": true, "check_server": true, "test_tool": true, "start_oauth": true, "complete_oauth_manual": true}
-	if len(res.Tools) != 23 {
+	withUpstreamText := map[string]bool{"list_servers": true, "get_server": true, "recent_events": true, "check_server": true, "test_tool": true, "start_oauth": true, "complete_oauth_manual": true, "tool_usage": true}
+	if len(res.Tools) != 24 {
 		t.Fatalf("%d tools", len(res.Tools))
 	}
 	for _, tl := range res.Tools {
@@ -517,6 +517,7 @@ func TestNoToolReturnsASecret(t *testing.T) {
 		{"get_server", map[string]any{"name": "oa"}},
 		{"get_server", map[string]any{"name": "missing"}},
 		{"recent_events", nil},
+		{"tool_usage", nil},
 		{"check_server", map[string]any{"name": "st"}},
 		{"check_server", map[string]any{"name": "oa"}},
 		{"reconnect_server", map[string]any{"name": "st"}},

@@ -93,3 +93,8 @@ table.list th { color: var(--muted); font-weight: 600; font-size: 0.85rem; }
 @media (max-width: 40rem) {
   table.list th:nth-child(n+4), table.list td:nth-child(n+4) { display: none; }
 }
+
+/* Usage page period switch. */
+.tabs { margin: 0 0 1rem; }
+.tabs a { margin-right: 1rem; }
+.tabs a[aria-current="page"] { font-weight: 600; text-decoration: none; }

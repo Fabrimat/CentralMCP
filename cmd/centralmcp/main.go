@@ -16,6 +16,7 @@ import (
 
 	"github.com/Fabrimat/CentralMCP/internal/admin"
 	"github.com/Fabrimat/CentralMCP/internal/adminmcp"
+	"github.com/Fabrimat/CentralMCP/internal/calllog"
 	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/control"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
@@ -138,14 +139,32 @@ func run() error {
 	// Metrics are off unless switched on. The token is a secret: only
 	// whether it is set is logged.
 	var mtr *metrics.Metrics
-	gwOpts := gateway.Options{Version: version}
+	var observers []func(gateway.Call)
 	if cfg.Metrics {
 		mtr = metrics.New(metrics.Sources{
 			Servers: db.ListServers, Health: pool.HealthAll, OAuth: tokens.Status,
 			Version: version, Started: time.Now(),
 		}, cfg.MetricsToken, slog.Default())
-		gwOpts.OnCall = func(c gateway.Call) { mtr.ObserveCall(c.Server, string(c.Outcome), c.Duration) }
+		observers = append(observers, func(c gateway.Call) { mtr.ObserveCall(c.Server, string(c.Outcome), c.Duration) })
 		slog.Info("metrics enabled", "path", "/metrics", "token", cfg.MetricsToken != "")
+	}
+	// The tool call log (metadata only) is off unless switched on. Deferred
+	// here, so it is flushed after the gateway stops and before the
+	// database is closed.
+	var calls *calllog.Log
+	if cfg.CallLog {
+		calls = calllog.New(db, calllog.Options{Retention: time.Duration(cfg.CallLogDays) * 24 * time.Hour})
+		defer calls.Close()
+		observers = append(observers, calls.Record)
+		slog.Info("tool call log enabled", "days", cfg.CallLogDays)
+	}
+	gwOpts := gateway.Options{Version: version}
+	if len(observers) > 0 {
+		gwOpts.OnCall = func(c gateway.Call) {
+			for _, o := range observers {
+				o(c)
+			}
+		}
 	}
 	gw := gateway.New(db, pool, gwOpts)
 	defer gw.Close()
@@ -161,6 +180,8 @@ func run() error {
 		OAuth:            tokens,
 		OAuthRedirectURI: cfg.OAuthRedirectURI(),
 		AdminMCP:         cfg.AdminMCP,
+		Usage:            usageSource(calls, db),
+		CallLogDropped:   droppedCounter(calls),
 	})
 	if err != nil {
 		return err
@@ -171,7 +192,7 @@ func run() error {
 	var adminMCP *adminmcp.Handler
 	if cfg.AdminMCP {
 		svc := &control.Service{Store: db, Upstreams: pool, OAuth: tokens, Reloader: gw}
-		adminMCP = adminmcp.New(svc, db, adminmcp.Options{Version: version, PublicURL: cfg.PublicURL.String()})
+		adminMCP = adminmcp.New(svc, db, adminmcp.Options{Version: version, PublicURL: cfg.PublicURL.String(), Usage: usageSource(calls, db)})
 		defer adminMCP.Close()
 		slog.Info("admin MCP endpoint enabled", "path", "/admin/mcp")
 	}
@@ -258,6 +279,26 @@ func cimdURL(cfg *config.Config) string {
 		return ""
 	}
 	return oauth.ClientMetadataURL(cfg.PublicURL.String())
+}
+
+// usageSource is the store when the call log is on, nil otherwise, so the
+// usage views can tell a log that is off from one that is empty. A typed nil
+// would not compare equal to nil in the interface.
+func usageSource(calls *calllog.Log, db *store.Store) interface {
+	admin.Usage
+	adminmcp.Usage
+} {
+	if calls == nil {
+		return nil
+	}
+	return db
+}
+
+func droppedCounter(calls *calllog.Log) func() uint64 {
+	if calls == nil {
+		return nil
+	}
+	return calls.Dropped
 }
 
 // adminMCPHandler avoids a non-nil interface holding a nil pointer, which

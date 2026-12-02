@@ -69,7 +69,11 @@ type env struct {
 	key     string // an admin key
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { t.Helper(); return newEnvWith(t, nil) }
+
+// newEnvWith is newEnv with changes to the handler options; the store is
+// passed so options can use it.
+func newEnvWith(t *testing.T, opts func(*Options, *store.Store)) *env {
 	t.Helper()
 	k := make([]byte, 32)
 	_, _ = rand.Read(k)
@@ -89,7 +93,11 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := New(svc, st, Options{Logger: quiet(), PublicURL: "https://mcp.example.test", TouchInterval: 20 * time.Millisecond})
+	o := Options{Logger: quiet(), PublicURL: "https://mcp.example.test", TouchInterval: 20 * time.Millisecond}
+	if opts != nil {
+		opts(&o, st)
+	}
+	h := New(svc, st, o)
 	srv := httptest.NewServer(httpserver.New(httpserver.Deps{DB: st, Upstreams: pool, Gateway: gw, Admin: adm, AdminMCP: h}))
 	_, key, err := st.CreateAdminKey(context.Background(), "test")
 	if err != nil {
