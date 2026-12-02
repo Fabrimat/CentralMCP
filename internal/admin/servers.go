@@ -115,6 +115,8 @@ type serverView struct {
 	// ToolsAllow, ToolsDeny and RedactKeys are one entry per line.
 	ToolsAllow    string
 	ToolsDeny     string
+	BlockKind     store.BlockKind
+	KindExcept    string
 	RedactResults bool
 	RedactKeys    string
 	// Tools are every tool of the server, the hidden ones included, from
@@ -157,6 +159,8 @@ func viewOf(sv *store.Server) serverView {
 		ToolTimeout:      sv.ToolTimeout,
 		ToolsAllow:       strings.Join(sv.ToolsAllow, "\n"),
 		ToolsDeny:        strings.Join(sv.ToolsDeny, "\n"),
+		BlockKind:        sv.BlockKind,
+		KindExcept:       strings.Join(sv.KindExcept, "\n"),
 		RedactResults:    sv.RedactResults,
 		RedactKeys:       strings.Join(sv.RedactKeys, "\n"),
 		LoopbackRedirect: sv.OAuthRedirectURI,
@@ -535,6 +539,11 @@ func serverInputFromForm(r *http.Request) (control.ServerInput, error) {
 		in.ToolsDeny = control.ParseListLines(r.PostFormValue("tools_deny"))
 		in.RedactKeys = control.ParseListLines(r.PostFormValue("redact_keys"))
 		in.RedactResults = &redact
+	}
+	if _, present := r.PostForm["block_kind"]; present {
+		k := store.BlockKind(r.PostFormValue("block_kind"))
+		in.BlockKind = &k
+		in.KindExcept = control.ParseListLines(r.PostFormValue("kind_except"))
 	}
 	params, err := control.ParseParamLines(r.PostFormValue("oauth_authorize_params"))
 	if err != nil {

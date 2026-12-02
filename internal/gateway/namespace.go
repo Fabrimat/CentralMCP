@@ -38,6 +38,12 @@ type member struct {
 // are checked per call.
 func (m member) exposes(tool string) bool { return m.access.ToolExposed(tool) }
 
+// offers is exposes plus the kind switch, which needs the tool's
+// annotations: it decides what reconcile lists.
+func (m member) offers(t *mcp.Tool) bool {
+	return m.access.ToolExposed(t.Name) && m.access.KindAllows(t.Name, upstream.Hints(t))
+}
+
 // registered is a tool currently exposed on the namespace server.
 type registered struct {
 	serverID    int64
@@ -342,7 +348,7 @@ func (ns *namespace) reconcile() {
 			tools, ok = ns.g.cats.tools(m.id, m.url)
 		}
 		for _, t := range tools {
-			if !m.exposes(t.Name) {
+			if !m.offers(t) {
 				continue
 			}
 			exposed := *t // copy: the pool's values are shared

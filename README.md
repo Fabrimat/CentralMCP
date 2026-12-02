@@ -103,6 +103,15 @@ operator in delete, delete_many
 - The tool stays listed; a refused call returns a tool error naming the rule (`blocked by the gateway's rule 3 (tool clickup_execute_operator when operator in delete)`). It is reported as `blocked` in the metrics and the call log.
 - Rules are enforced in the upstream pool, so they cover direct calls, lazy `call_tool` and the admin `test_tool`. A rule that cannot be read back (a hand-edited row) hides every tool of its server until it is removed.
 
+### Blocking by kind
+
+`Block tools by kind` on the server form (`block_kind` in the admin MCP) hides tools by the annotations the server gives them:
+
+- **Destructive tools:** hides every tool not marked read-only (`readOnlyHint`), unless it is marked non-destructive (`destructiveHint: false`).
+- **Every tool not marked read-only:** keeps only the read-only ones.
+
+Annotations are the upstream's own claims, not a guarantee. A tool without annotations counts as writing and destructive. Explicit denies (filter, rules) always win: the switch can only hide more. `Kind exceptions` (`kind_except`) lists patterns the switch leaves alone, for example one write tool you want on a read-only server. The pool checks the annotations of the live session on every call.
+
 ## Admin MCP endpoint
 
 With `CENTRALMCP_ADMIN_MCP=true`, an MCP client can administer the gateway at `<CENTRALMCP_PUBLIC_URL>/admin/mcp`: server health and events, checks and reconnects, servers, namespaces, namespace API keys and upstream OAuth. Create an admin API key in the admin UI (Settings, shown once) and send it as `Authorization: Bearer <key>`. Admin keys open nothing else, and namespace keys do not open this endpoint. Secrets are write-only: no tool returns them, and moving a server to another host requires re-entering or clearing its secrets. See `docs/design.md`.

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/Fabrimat/CentralMCP/internal/store"
 )
 
@@ -105,3 +107,12 @@ func (e *BlockedError) Error() string {
 }
 
 func (e *BlockedError) Unwrap() error { return ErrActionBlocked }
+
+// Hints are the annotations of a tool, for the kind switch of the access
+// policy. A nil tool, or one without annotations, has none.
+func Hints(t *mcp.Tool) store.ToolHints {
+	if t == nil || t.Annotations == nil {
+		return store.ToolHints{}
+	}
+	return store.ToolHints{Known: true, ReadOnly: t.Annotations.ReadOnlyHint, Destructive: t.Annotations.DestructiveHint}
+}

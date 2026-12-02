@@ -66,3 +66,36 @@ func TestToolSwitchAndRulesForm(t *testing.T) {
 		t.Fatalf("delete left %+v", got.Rules)
 	}
 }
+
+func TestKindSwitchForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	base := url.Values{"name": {"k"}, "url": {"https://k.test/mcp"}, "transport": {"streamable_http"}, "auth_mode": {"none"}, "enabled": {"on"},
+		"tools_allow": {""}, "tools_deny": {""}, "redact_results": {"on"}, "block_kind": {"write"}, "kind_except": {"create_*\r\n"}}
+	e.post("/admin/servers", base)
+	sv, err := e.store().GetServerByName(ctx, "k")
+	if err != nil || sv.BlockKind != store.BlockWrite || len(sv.KindExcept) != 1 || sv.KindExcept[0] != "create_*" {
+		t.Fatalf("stored %+v %v", sv, err)
+	}
+	if err := e.store().PutServerCatalog(ctx, &store.ServerCatalog{ServerID: sv.ID, URL: sv.URL,
+		ToolsJSON: `[{"name":"get_x","annotations":{"readOnlyHint":true}},{"name":"drop_x"},{"name":"create_x"}]`}); err != nil {
+		t.Fatal(err)
+	}
+	_, body := e.get("/admin/servers/" + itoa(sv.ID))
+	if !strings.Contains(body, `<option value="write" selected>`) || !strings.Contains(body, "hidden by the kind switch: it has no annotations") ||
+		!strings.Contains(body, "3 tools, 1 hidden") {
+		t.Fatalf("page: %s", body)
+	}
+	resp, _ := e.post("/admin/servers/"+itoa(sv.ID), func() url.Values {
+		v := url.Values{}
+		for k, s := range base {
+			v[k] = s
+		}
+		v["block_kind"] = []string{"bogus"}
+		return v
+	}())
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bogus kind: %d", resp.StatusCode)
+	}
+}

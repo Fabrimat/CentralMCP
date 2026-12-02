@@ -11,6 +11,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Fabrimat/CentralMCP/internal/store"
+	"github.com/Fabrimat/CentralMCP/internal/upstream"
 )
 
 // RuleInput is a new access rule.
@@ -175,7 +176,9 @@ func (s *Service) ServerTools(ctx context.Context, serverID int64) (tools []Tool
 		if t == nil {
 			continue
 		}
-		st := ToolStatus{Name: t.Name, Description: t.Description, Exposed: acc.ToolExposed(t.Name), Rules: acc.ToolRules(t.Name)}
+		hints := upstream.Hints(t)
+		st := ToolStatus{Name: t.Name, Description: t.Description, Rules: acc.ToolRules(t.Name),
+			Exposed: acc.ToolExposed(t.Name) && acc.KindAllows(t.Name, hints)}
 		if a := t.Annotations; a != nil {
 			ro := a.ReadOnlyHint
 			st.ReadOnly = &ro
@@ -189,11 +192,24 @@ func (s *Service) ServerTools(ctx context.Context, serverID int64) (tools []Tool
 		}
 		if !st.Exposed {
 			st.Reason = hiddenReason(sv, acc, t.Name, st.BlockedByRule)
+			if acc.ToolExposed(t.Name) {
+				st.Reason = kindReason(sv.BlockKind, hints)
+			}
 		}
 		tools = append(tools, st)
 	}
 	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
 	return tools, live, true, nil
+}
+
+func kindReason(k store.BlockKind, h store.ToolHints) string {
+	what := "it is not marked read-only"
+	if !h.Known {
+		what = "it has no annotations"
+	} else if k == store.BlockDestructive {
+		what = "it is not marked read-only or non-destructive"
+	}
+	return "hidden by the kind switch: " + what
 }
 
 func hiddenReason(sv *store.Server, acc *store.Access, name string, exact bool) string {

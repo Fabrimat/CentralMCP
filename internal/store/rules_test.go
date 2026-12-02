@@ -208,3 +208,33 @@ func TestCorruptStoredRuleFailsClosed(t *testing.T) {
 		t.Fatal("describe")
 	}
 }
+
+func TestKindAllows(t *testing.T) {
+	f, tr := false, true
+	ro := ToolHints{Known: true, ReadOnly: true}
+	safe := ToolHints{Known: true, Destructive: &f}
+	destr := ToolHints{Known: true, Destructive: &tr}
+	plain := ToolHints{Known: true} // destructive by default per the spec
+	none := ToolHints{}
+	for _, tc := range []struct {
+		kind BlockKind
+		h    ToolHints
+		want bool
+	}{
+		{BlockNone, none, true},
+		{BlockWrite, ro, true}, {BlockWrite, safe, false}, {BlockWrite, destr, false}, {BlockWrite, plain, false}, {BlockWrite, none, false},
+		{BlockDestructive, ro, true}, {BlockDestructive, safe, true}, {BlockDestructive, destr, false}, {BlockDestructive, plain, false}, {BlockDestructive, none, false},
+	} {
+		a := NewAccess(&Server{BlockKind: tc.kind})
+		if got := a.KindAllows("t", tc.h); got != tc.want {
+			t.Errorf("%q %+v = %v, want %v", tc.kind, tc.h, got, tc.want)
+		}
+	}
+	a := NewAccess(&Server{BlockKind: BlockWrite, KindExcept: []string{"create_*"}})
+	if !a.KindAllows("create_task", none) || a.KindAllows("delete_task", none) {
+		t.Fatal("kind exceptions")
+	}
+	if NewAccess(&Server{BlockKind: "bogus"}).Valid() || NewAccess(&Server{KindExcept: []string{CorruptToolPattern}}).Valid() {
+		t.Fatal("an invalid kind setting did not fail closed")
+	}
+}

@@ -171,6 +171,16 @@
     <label for="tools_deny">Denied tools</label>
     <textarea id="tools_deny" name="tools_deny" rows="3" autocomplete="off" placeholder="get_me">{{$s.ToolsDeny}}</textarea>
     <p class="hint">Applied after the allowed list. A hidden tool is absent from tool lists and search, and calls to it fail.</p>
+    <label for="block_kind">Block tools by kind</label>
+    <select id="block_kind" name="block_kind">
+      <option value=""{{if eq $s.BlockKind ""}} selected{{end}}>No</option>
+      <option value="destructive"{{if eq $s.BlockKind "destructive"}} selected{{end}}>Destructive tools</option>
+      <option value="write"{{if eq $s.BlockKind "write"}} selected{{end}}>Every tool not marked read-only</option>
+    </select>
+    <p class="hint">Uses the annotations the server gives its tools (<code>readOnlyHint</code>, <code>destructiveHint</code>). They are the server's own claims: a tool without them counts as writing and destructive, and denies above always win.</p>
+    <label for="kind_except">Kind exceptions</label>
+    <textarea id="kind_except" name="kind_except" rows="2" autocomplete="off" placeholder="create_task">{{$s.KindExcept}}</textarea>
+    <p class="hint">Patterns the kind switch leaves alone, one per line. The tool filter and the rules still apply to them.</p>
     <label class="check"><input type="checkbox" name="redact_results"{{if $s.RedactResults}} checked{{end}}> Redact secrets in tool results, resources and prompts</label>
     <p class="hint">Replaces the values of keys such as <code>access_token</code>, <code>refresh_token</code>, <code>token</code>, <code>api_key</code>, <code>secret</code>, <code>password</code> and <code>authorization</code> with <code>[redacted]</code>, at any depth.</p>
     <label for="redact_keys">Extra keys to redact</label>

@@ -43,6 +43,10 @@ type ServerInput struct {
 	// results; RedactKeys replaces the extra key names when non-nil.
 	RedactResults *bool
 	RedactKeys    []string
+	// BlockKind sets the kind switch when non-nil; KindExcept replaces its
+	// exceptions when non-nil.
+	BlockKind  *store.BlockKind
+	KindExcept []string
 
 	StaticBearer      string
 	ClearBearer       bool
@@ -192,6 +196,12 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 	}
 	if in.ToolsDeny != nil {
 		sv.ToolsDeny = cleanList(in.ToolsDeny)
+	}
+	if in.BlockKind != nil {
+		sv.BlockKind = *in.BlockKind
+	}
+	if in.KindExcept != nil {
+		sv.KindExcept = cleanList(in.KindExcept)
 	}
 	if in.RedactResults != nil {
 		sv.RedactResults = *in.RedactResults

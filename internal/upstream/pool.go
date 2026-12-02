@@ -509,6 +509,20 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	if err != nil {
 		return nil, err
 	}
+	if pol.access.KindActive() {
+		// The kind switch needs the tool's annotations, from the list of
+		// the session the call goes to. A tool missing from it has none.
+		var hints store.ToolHints
+		for _, t := range u.cachedTools() {
+			if t.Name == params.Name {
+				hints = Hints(t)
+				break
+			}
+		}
+		if !pol.access.KindAllows(params.Name, hints) {
+			return nil, ErrToolDisabled
+		}
+	}
 	if onProgress != nil {
 		token := fmt.Sprintf("cmcp-%d", u.progressSeq.Add(1))
 		pc := &progressCall{f: onProgress}
@@ -601,6 +615,8 @@ func sameConfig(a, b *store.Server) bool {
 	ca.ToolsAllow, cb.ToolsAllow = nil, nil
 	ca.ToolsDeny, cb.ToolsDeny = nil, nil
 	ca.Rules, cb.Rules = nil, nil
+	ca.BlockKind, cb.BlockKind = "", ""
+	ca.KindExcept, cb.KindExcept = nil, nil
 	ca.RedactResults, cb.RedactResults = false, false
 	ca.RedactKeys, cb.RedactKeys = nil, nil
 	if len(ca.StaticHeaders) == 0 {

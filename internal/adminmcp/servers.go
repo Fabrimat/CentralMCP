@@ -24,6 +24,8 @@ type createServerIn struct {
 	ToolTimeout          *int              `json:"tool_timeout_seconds,omitempty" jsonschema:"seconds a tool call may go without an answer or a progress notification before it fails (default 0, no timeout)"`
 	ToolsAllow           []string          `json:"tools_allow,omitempty" jsonschema:"glob patterns (* matches any run of characters including slashes, ? any one character, all else literal) over upstream tool names; only matching tools are exposed. Empty or omitted allows every tool. Example: [\"list_*\", \"get_*\", \"track_task\"]"`
 	ToolsDeny            []string          `json:"tools_deny,omitempty" jsonschema:"glob patterns over upstream tool names, applied after tools_allow: a matching tool is hidden from tool lists and search, and calls to it fail. Example: [\"get_me\"]"`
+	BlockKind            string            `json:"block_kind,omitempty" jsonschema:"hide tools by their annotations: \"\" none, \"destructive\" or \"write\" (every tool not marked read-only). Annotations are upstream claims; tools without them count as writing"`
+	KindExcept           []string          `json:"kind_except,omitempty" jsonschema:"globs the kind switch leaves alone"`
 	RedactResults        *bool             `json:"redact_results,omitempty" jsonschema:"replace the values of sensitive keys (access_token, refresh_token, id_token, token, account_token, api_key, apikey, secret, client_secret, password, authorization, icalendar_feed, auth_token, oauth_token, session_token, bearer_token, private_key, x_api_key, access_key, secret_key, secret_access_key) in tool results, resource contents and prompt messages with [redacted] (default true)"`
 	RedactKeys           []string          `json:"redact_keys,omitempty" jsonschema:"extra key names to redact besides the built-in ones; case and '-' versus '_' do not matter"`
 }
@@ -48,6 +50,8 @@ type updateServerIn struct {
 	ToolTimeout          *int              `json:"tool_timeout_seconds,omitempty" jsonschema:"seconds a tool call may go without an answer or a progress notification before it fails; 0 removes the timeout. Omit to keep it"`
 	ToolsAllow           []string          `json:"tools_allow,omitempty" jsonschema:"replace the allowed tool patterns (globs over upstream tool names (* any run, ? one character); empty allows every tool); an empty array removes them. Omit to keep them"`
 	ToolsDeny            []string          `json:"tools_deny,omitempty" jsonschema:"replace the denied tool patterns, applied after tools_allow; an empty array removes them. Omit to keep them"`
+	BlockKind            *string           `json:"block_kind,omitempty" jsonschema:"hide tools by their annotations: \"\" none, \"destructive\" or \"write\" (every tool not marked read-only). Annotations are upstream claims; tools without them count as writing. Omit to keep"`
+	KindExcept           []string          `json:"kind_except,omitempty" jsonschema:"replace the globs the kind switch leaves alone; an empty array removes them. Omit to keep them"`
 	RedactResults        *bool             `json:"redact_results,omitempty" jsonschema:"switch the redaction of sensitive keys in tool results, resource contents and prompt messages. Omit to keep it"`
 	RedactKeys           []string          `json:"redact_keys,omitempty" jsonschema:"replace the extra key names to redact; an empty array removes them. Omit to keep them"`
 }
@@ -93,7 +97,9 @@ func (h *Handler) registerServerTools() {
 			if !mode.Valid() {
 				return serverOut{}, "", invalid("auth_mode must be none, static or oauth.")
 			}
+			kind := store.BlockKind(in.BlockKind)
 			sv, err := h.svc.CreateServer(ctx, control.ServerInput{
+				BlockKind: &kind, KindExcept: in.KindExcept,
 				Name: &in.Name, URL: &in.URL, Transport: &transport, AuthMode: &mode, Enabled: &enabled,
 				OAuthClientID: &in.OAuthClientID, OAuthScopes: &in.OAuthScopes, OAuthRedirectURI: &in.OAuthRedirectURI,
 				OAuthAuthorizeParams: in.OAuthAuthorizeParams, ToolTimeout: in.ToolTimeout,
@@ -121,6 +127,13 @@ func (h *Handler) registerServerTools() {
 				StaticBearer: in.StaticBearer, ClearBearer: in.ClearStaticBearer,
 				StaticHeaders: in.StaticHeaders, ClearHeaders: in.ClearStaticHeaders,
 				OAuthClientSecret: in.OAuthClientSecret, ClearClientSecret: in.ClearOAuthSecret,
+			}
+			if in.BlockKind != nil {
+				k := store.BlockKind(*in.BlockKind)
+				ci.BlockKind = &k
+				ci.KindExcept = in.KindExcept
+			} else if in.KindExcept != nil {
+				ci.KindExcept = in.KindExcept
 			}
 			if in.Transport != nil {
 				t := store.Transport(*in.Transport)

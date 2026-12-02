@@ -791,3 +791,22 @@ func TestRuleToolsThroughMCP(t *testing.T) {
 		t.Fatalf("left %+v", list.Rules)
 	}
 }
+
+func TestKindSwitchThroughMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var out serverOut
+	ok(t, cs, "create_server", map[string]any{"name": "k", "url": "https://k.test/mcp", "auth_mode": "none", "block_kind": "destructive"}, &out)
+	if out.Config.BlockKind != "destructive" || len(out.Config.KindExcept) != 0 {
+		t.Fatalf("created %+v", out.Config)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "k", "kind_except": []string{"add_*"}}, &out)
+	if out.Config.BlockKind != "destructive" || !slices.Equal(out.Config.KindExcept, []string{"add_*"}) {
+		t.Fatalf("partial update %+v", out.Config)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "k", "block_kind": ""}, &out)
+	if out.Config.BlockKind != "" || len(out.Config.KindExcept) != 1 {
+		t.Fatalf("switched off %+v", out.Config)
+	}
+	fails(t, cs, "update_server", map[string]any{"name": "k", "block_kind": "everything"})
+}

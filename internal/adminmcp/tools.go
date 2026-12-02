@@ -228,6 +228,8 @@ type serverConfig struct {
 	AuthorizeParams  map[string]string `json:"oauth_authorize_params,omitempty"`
 	ToolsAllow       []string          `json:"tools_allow" jsonschema:"glob patterns over upstream tool names; empty means every tool is allowed"`
 	ToolsDeny        []string          `json:"tools_deny" jsonschema:"glob patterns, applied after tools_allow; matching tools are hidden and their calls fail"`
+	BlockKind        string            `json:"block_kind" jsonschema:"\"\", destructive or write: tools hidden by their annotations"`
+	KindExcept       []string          `json:"kind_except" jsonschema:"globs the kind switch leaves alone"`
 	RedactResults    bool              `json:"redact_results" jsonschema:"whether values of sensitive keys in tool results, resource contents and prompt messages are replaced with [redacted]"`
 	RedactKeys       []string          `json:"redact_keys" jsonschema:"extra key names redacted besides the built-in ones"`
 	OAuthConnected   *bool             `json:"oauth_connected,omitempty" jsonschema:"for oauth servers: whether tokens are stored for the current URL"`
@@ -245,6 +247,8 @@ func (h *Handler) serverConfig(ctx context.Context, sv *store.Server) serverConf
 		AuthorizeParams:  sv.OAuthAuthorizeParams,
 		ToolsAllow:       nonNil(sv.ToolsAllow),
 		ToolsDeny:        nonNil(sv.ToolsDeny),
+		BlockKind:        string(sv.BlockKind),
+		KindExcept:       nonNil(sv.KindExcept),
 		RedactResults:    sv.RedactResults,
 		RedactKeys:       nonNil(sv.RedactKeys),
 	}

@@ -408,6 +408,30 @@ func checkDuplicateKeys(raw []byte) error {
 	}
 }
 
+// BlockKind is a server's switch that hides tools by their annotations.
+type BlockKind string
+
+const (
+	// BlockNone hides nothing by kind.
+	BlockNone BlockKind = ""
+	// BlockDestructive hides tools that may be destructive: every tool not
+	// marked read-only, unless it is marked non-destructive.
+	BlockDestructive BlockKind = "destructive"
+	// BlockWrite hides every tool not marked read-only.
+	BlockWrite BlockKind = "write"
+)
+
+// Valid reports whether k is a known switch value.
+func (k BlockKind) Valid() bool { return k == BlockNone || k == BlockDestructive || k == BlockWrite }
+
+// ToolHints are the annotations of a tool as its upstream gives them.
+// Known is false when the tool has none, or is not in the server's list.
+type ToolHints struct {
+	Known       bool
+	ReadOnly    bool
+	Destructive *bool // nil: not given, which the MCP spec reads as true
+}
+
 // Access is what a server lets its callers do: its tool filter and its
 // access rules, checked together. Build it with NewAccess; the zero value
 // allows nothing.
@@ -415,6 +439,8 @@ type Access struct {
 	valid       bool
 	allow, deny []string
 	rules       []Rule
+	kind        BlockKind
+	kindExcept  []string
 }
 
 // NewAccess builds the access policy of a server from a copy of its
@@ -425,7 +451,10 @@ func NewAccess(sv *Server) *Access {
 		allow: append([]string(nil), sv.ToolsAllow...),
 		deny:  append([]string(nil), sv.ToolsDeny...),
 		rules: append([]Rule(nil), sv.Rules...),
-		valid: ToolFilterValid(sv.ToolsAllow, sv.ToolsDeny) == nil,
+		valid: ToolFilterValid(sv.ToolsAllow, sv.ToolsDeny) == nil &&
+			sv.BlockKind.Valid() && ValidateToolPatterns("kind exception", sv.KindExcept) == nil,
+		kind:       sv.BlockKind,
+		kindExcept: append([]string(nil), sv.KindExcept...),
 	}
 	for i := range a.rules {
 		r := &a.rules[i]
@@ -453,6 +482,35 @@ func (a *Access) ToolExposed(name string) bool {
 		}
 	}
 	return true
+}
+
+// KindActive reports whether the server hides tools by kind, so a caller
+// must look up a tool's annotations before letting it through.
+func (a *Access) KindActive() bool { return a != nil && a.kind != BlockNone }
+
+// KindAllows reports whether the kind switch lets a tool with these hints
+// through. Annotations are upstream claims, so they can only hide a tool
+// here, never expose one that another rule hides; a tool without them
+// counts as writing and destructive.
+func (a *Access) KindAllows(name string, h ToolHints) bool {
+	if !a.Valid() {
+		return false
+	}
+	if a.kind == BlockNone {
+		return true
+	}
+	for _, p := range a.kindExcept {
+		if MatchTool(p, name) {
+			return true
+		}
+	}
+	if !h.Known {
+		return false
+	}
+	if h.ReadOnly {
+		return true
+	}
+	return a.kind == BlockDestructive && h.Destructive != nil && !*h.Destructive
 }
 
 // BlockedCall is why a tool call is refused. Rule is nil when the tool is
