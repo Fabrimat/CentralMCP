@@ -46,6 +46,10 @@ type Config struct {
 	// provider fetches <PublicURL>/oauth/client-metadata.json itself, so
 	// that path must be reachable by it.
 	OAuthCIMD bool
+	// OAuthAllowPrivate lets the OAuth flows of every server reach private
+	// and tailnet addresses (CENTRALMCP_OAUTH_ALLOW_PRIVATE). Default off;
+	// a server can also opt in by itself.
+	OAuthAllowPrivate bool
 	// AdminMCP turns on the admin MCP endpoint at /admin/mcp. Default off.
 	AdminMCP bool
 	// Metrics serves /metrics (Prometheus text format) on the private
@@ -105,6 +109,14 @@ func load(getenv func(string) string) (*Config, error) {
 			errs = append(errs, fmt.Errorf("CENTRALMCP_OAUTH_CIMD must be true or false, got %q", v))
 		}
 		cfg.OAuthCIMD = b
+	}
+
+	if v := strings.TrimSpace(getenv("CENTRALMCP_OAUTH_ALLOW_PRIVATE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CENTRALMCP_OAUTH_ALLOW_PRIVATE must be true or false, got %q", v))
+		}
+		cfg.OAuthAllowPrivate = b
 	}
 
 	if v := strings.TrimSpace(getenv("CENTRALMCP_ADMIN_MCP")); v != "" {

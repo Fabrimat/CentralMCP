@@ -30,6 +30,9 @@ type ServerInput struct {
 	OAuthClientID    *string
 	OAuthScopes      *string
 	OAuthRedirectURI *string
+	// OAuthAllowPrivate switches the server's opt-in to private and tailnet
+	// addresses for its OAuth flows, when non-nil.
+	OAuthAllowPrivate *bool
 	// ToolTimeout is the per-call timeout in seconds; 0 means none.
 	ToolTimeout *int
 	// OAuthAuthorizeParams replaces the stored parameters when non-nil; an
@@ -184,6 +187,9 @@ func ApplyServer(base *store.Server, in ServerInput) (*store.Server, error) {
 	}
 	if in.OAuthScopes != nil {
 		sv.OAuthScopes = strings.TrimSpace(*in.OAuthScopes)
+	}
+	if in.OAuthAllowPrivate != nil {
+		sv.OAuthAllowPrivate = *in.OAuthAllowPrivate
 	}
 	if in.OAuthRedirectURI != nil {
 		sv.OAuthRedirectURI = strings.TrimSpace(*in.OAuthRedirectURI)

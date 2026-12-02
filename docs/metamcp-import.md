@@ -75,3 +75,40 @@ becomes `_`, and leading or trailing separators are removed. Servers and
 namespaces that already exist are kept as they are, so the import can be run
 again. API keys are not imported: create them in the admin UI. The report
 lists every decision and never prints secret values.
+
+## Example: two key profiles with stricter defaults
+
+The import copies servers and namespaces as they are, with nothing blocked.
+[`examples/personal-ops.json`](examples/personal-ops.json) is a configuration
+file for `centralmcp apply` that moves two MetaMCP namespaces and tightens
+them on the way:
+
+- `personal`, the key every client gets, adds the servers to a namespace that
+  already exists. Its `servers` list replaces the stored one, so it names the
+  servers that were already there (`lessmemory`, `TrackingTime`) too.
+- `ops` holds the servers that run code, move money or send things to people.
+  It has its own key, so a client gets it only when it is configured with it.
+- The kind switch and the tool filter are per server, not per namespace. A
+  server needed with different limits in the two namespaces is defined twice
+  (`Railway`, read-only, and `Railway-ops`), each with its own OAuth grant.
+- Servers without tool annotations (here `tailscale`) cannot use the kind
+  switch, which would hide all their tools: their limits are rules, with
+  `not_in` conditions that keep the read-only actions of multi-action tools.
+- Private hosts are given as `url_env`, so the file holds no internal address.
+  Bearer tokens are always variables.
+- No rule says `locked`: an apply never adds a locked rule. Apply the file,
+  create the API keys, then lock the rules and kind switches in the admin UI
+  and, last, turn on "Permissions are human-only".
+- OAuth settings the providers need: `prompt=consent` and `offline_access` for
+  a refresh token (Railway), a loopback redirect with paste-back (Reclaim), and
+  a client ID metadata document (ElevenLabs, which supports nothing else). The
+  last one needs `CENTRALMCP_OAUTH_CIMD=true` and a public https
+  `CENTRALMCP_PUBLIC_URL`, for example the Tailscale Funnel listener.
+
+```sh
+centralmcp apply -dry-run personal-ops.json   # with the variables set
+centralmcp apply personal-ops.json
+```
+
+`internal/declare/example_test.go` applies every file in `docs/examples` to
+a test store, so the example stays valid.

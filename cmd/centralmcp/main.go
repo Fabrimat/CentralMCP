@@ -129,8 +129,12 @@ func run() error {
 	tokens := oauth.New(db, oauth.Options{
 		RedirectURI:       cfg.OAuthRedirectURI(),
 		ClientMetadataURL: cimdURL(cfg),
+		AllowPrivate:      cfg.OAuthAllowPrivate,
 		Version:           version,
 	})
+	if cfg.OAuthAllowPrivate {
+		slog.Warn("OAuth flows may reach private and tailnet addresses for every server (CENTRALMCP_OAUTH_ALLOW_PRIVATE)")
+	}
 	pool := upstream.New(upstream.Options{Version: version, Tokens: tokens, LazyConnect: cfg.LazyConnect})
 	defer pool.Close()
 	// Before the first sync, so the first connection attempts are seen.

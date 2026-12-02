@@ -107,7 +107,7 @@ func Export(ctx context.Context, st Reader, opts ExportOptions) (*File, []EnvVar
 			params := map[string]string{}
 			maps.Copy(params, sv.OAuthAuthorizeParams)
 			o := &OAuth{ClientID: ptr(sv.OAuthClientID), Scopes: ptr(sv.OAuthScopes), RedirectURI: ptr(sv.OAuthRedirectURI),
-				AuthorizeParams: &params, ClientSecretEnv: ptr("")}
+				AuthorizeParams: &params, ClientSecretEnv: ptr(""), AllowPrivate: ptr(sv.OAuthAllowPrivate)}
 			if sv.OAuthClientSecret != "" {
 				o.ClientSecretEnv = ptr(envFor(sv.Name, "CLIENT_SECRET", "OAuth client secret of server "+sv.Name))
 			}

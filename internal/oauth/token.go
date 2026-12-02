@@ -118,6 +118,7 @@ func (m *Manager) announceParked(sv *store.Server, rq *tokenRequest) {
 }
 
 func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest) (string, error) {
+	ctx = m.forServer(ctx, sv)
 	l := m.lock(sv.ID)
 	l.Lock()
 	defer l.Unlock()
@@ -657,7 +658,7 @@ func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken 
 	if style == oauth2.AuthStyleInHeader {
 		req.SetBasicAuth(url.QueryEscape(ac.ClientID), url.QueryEscape(ac.ClientSecret))
 	}
-	resp, err := m.http.Do(req)
+	resp, err := m.client(req.Context()).Do(req)
 	if err != nil {
 		return nil, err
 	}

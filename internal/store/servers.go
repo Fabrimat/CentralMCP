@@ -66,6 +66,9 @@ type Server struct {
 	OAuthRedirectURI string
 	// OAuthAuthorizeParams are extra authorization request parameters.
 	OAuthAuthorizeParams map[string]string
+	// OAuthAllowPrivate lets the OAuth flows reach private and tailnet
+	// addresses (see oauth.Manager). Off by default.
+	OAuthAllowPrivate bool
 
 	// ToolTimeout is how many seconds a tool call may go without an answer
 	// or a progress notification before the gateway gives up on it. 0 means
@@ -261,13 +264,13 @@ func (s *Store) CreateServer(ctx context.Context, sv *Server) error {
 		(name, url, transport, auth_mode, static_bearer_enc, static_headers_enc,
 		 oauth_client_id, oauth_client_secret_enc, oauth_scopes, enabled, created_at, updated_at,
 		 oauth_redirect_uri, oauth_authorize_params, tool_timeout,
-		 tools_allow, tools_deny, redact_results, redact_keys, block_kind, kind_except)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 tools_allow, tools_deny, redact_results, redact_keys, block_kind, kind_except, oauth_allow_private)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sv.Name, sv.URL, sv.Transport, sv.AuthMode, sealed.bearer, sealed.headers,
 		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts, ts,
 		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ToolTimeout,
 		encodeList(sv.ToolsAllow), encodeList(sv.ToolsDeny), sv.RedactResults, encodeList(sv.RedactKeys),
-		sv.BlockKind, encodeList(sv.KindExcept))
+		sv.BlockKind, encodeList(sv.KindExcept), sv.OAuthAllowPrivate)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -293,13 +296,13 @@ func (s *Store) UpdateServer(ctx context.Context, sv *Server) error {
 		name = ?, url = ?, transport = ?, auth_mode = ?, static_bearer_enc = ?, static_headers_enc = ?,
 		oauth_client_id = ?, oauth_client_secret_enc = ?, oauth_scopes = ?, enabled = ?, updated_at = ?,
 		oauth_redirect_uri = ?, oauth_authorize_params = ?, tool_timeout = ?,
-		tools_allow = ?, tools_deny = ?, redact_results = ?, redact_keys = ?, block_kind = ?, kind_except = ?
+		tools_allow = ?, tools_deny = ?, redact_results = ?, redact_keys = ?, block_kind = ?, kind_except = ?, oauth_allow_private = ?
 		WHERE id = ?`,
 		sv.Name, sv.URL, sv.Transport, sv.AuthMode, sealed.bearer, sealed.headers,
 		sv.OAuthClientID, sealed.clientSecret, sv.OAuthScopes, sv.Enabled, ts,
 		sv.OAuthRedirectURI, encodeParams(sv.OAuthAuthorizeParams), sv.ToolTimeout,
 		encodeList(sv.ToolsAllow), encodeList(sv.ToolsDeny), sv.RedactResults, encodeList(sv.RedactKeys),
-		sv.BlockKind, encodeList(sv.KindExcept), sv.ID))
+		sv.BlockKind, encodeList(sv.KindExcept), sv.OAuthAllowPrivate, sv.ID))
 	if err != nil {
 		return err
 	}
@@ -333,7 +336,7 @@ func (s *Store) DeleteServer(ctx context.Context, id int64) error {
 const serverColumns = `s.id, s.name, s.url, s.transport, s.auth_mode, s.static_bearer_enc,
 	s.static_headers_enc, s.oauth_client_id, s.oauth_client_secret_enc, s.oauth_scopes,
 	s.enabled, s.created_at, s.updated_at, s.oauth_redirect_uri, s.oauth_authorize_params, s.tool_timeout,
-	s.tools_allow, s.tools_deny, s.redact_results, s.redact_keys, s.block_kind, s.kind_except, s.kind_locked`
+	s.tools_allow, s.tools_deny, s.redact_results, s.redact_keys, s.block_kind, s.kind_except, s.kind_locked, s.oauth_allow_private`
 
 // GetServer returns the server with the given ID.
 func (s *Store) GetServer(ctx context.Context, id int64) (*Server, error) {
@@ -386,7 +389,7 @@ func (s *Store) scanServer(row rowScanner) (*Server, error) {
 	err := row.Scan(&sv.ID, &sv.Name, &sv.URL, &sv.Transport, &sv.AuthMode, &bearer,
 		&headers, &sv.OAuthClientID, &clientSecret, &sv.OAuthScopes,
 		&sv.Enabled, &created, &updated, &sv.OAuthRedirectURI, &params, &sv.ToolTimeout,
-		&allow, &deny, &sv.RedactResults, &redactKeys, &sv.BlockKind, &kindExcept, &sv.KindLocked)
+		&allow, &deny, &sv.RedactResults, &redactKeys, &sv.BlockKind, &kindExcept, &sv.KindLocked, &sv.OAuthAllowPrivate)
 	if err != nil {
 		return nil, mapErr(err)
 	}

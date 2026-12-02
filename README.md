@@ -20,6 +20,12 @@ export CENTRALMCP_ADMIN_PASSWORD=change-me
 docker compose -f compose.example.yml up --build
 ```
 
+`compose.example.yml` is hardened. If you used an earlier copy, this is what changes:
+
+- **Port on loopback only** (`127.0.0.1:8080:8080`): the gateway is no longer reachable from other hosts on port 8080. Put a reverse proxy with TLS in front, use the built-in Tailscale listener, or write `8080:8080` to publish it as before (and keep `/admin` off the public internet).
+- **Read-only root filesystem** with a 16 MB `tmpfs` on `/tmp`: only the `/data` volume is writable (database, control socket, Tailscale state), so a compromised process cannot change the binary or plant files. `docker exec centralmcp /centralmcp health`, `export` and `apply` still work.
+- **`cap_drop: ALL` and `no-new-privileges`:** the process runs as `nonroot` and needs no Linux capability. Remove these lines only if you add something to the container that does.
+
 Upstream servers that listen only on the host's loopback need host networking: see the commented `network_mode: host` variant in `compose.example.yml` and "Deployment" in [docs/design.md](docs/design.md). With host networking, bind `CENTRALMCP_ADDR` to `127.0.0.1:8080`.
 
 | Variable | Default | Purpose |
@@ -44,6 +50,7 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | `CENTRALMCP_TS_FUNNEL` | `false` | `true` exposes only `/oauth/callback` and `/oauth/client-metadata.json` to the internet through Tailscale Funnel. Needs `CENTRALMCP_TS_ENABLE=true` |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64 (surrounding whitespace, such as the newline of a secret file, is ignored). Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required, or the hash below | Admin UI password |
+| `CENTRALMCP_OAUTH_ALLOW_PRIVATE` | `false` | `true` lets the OAuth flows of every server (discovery, registration, token and refresh requests) reach private and tailnet addresses. Prefer the per-server checkbox **Allow private and tailnet addresses** in the OAuth section of the server form (`oauth_allow_private`). Link-local addresses (cloud metadata) are refused either way. |
 | `CENTRALMCP_ADMIN_PASSWORD_HASH` | unset | bcrypt hash of the admin password, instead of `CENTRALMCP_ADMIN_PASSWORD` (not both). Make it with `echo 'the password' \| docker run -i --rm centralmcp hash-password` (or `centralmcp hash-password`, which reads one line from standard input). It keeps the password itself out of the environment, `docker inspect` and env files; it does not protect the database. |
 
 Settings that are accepted but have no effect or look like a mistake (`CENTRALMCP_OAUTH_CIMD` with an http public URL, `CENTRALMCP_TS_*` without `CENTRALMCP_TS_ENABLE=true`, a public URL with a query, fragment or user name) are logged as warnings at start, by name only.

@@ -51,3 +51,15 @@ func TestAdminPasswordHash(t *testing.T) {
 		t.Fatal("an empty password was hashed")
 	}
 }
+
+func TestOAuthAllowPrivate(t *testing.T) {
+	for v, want := range map[string]bool{"": false, "false": false, "true": true} {
+		cfg, err := load(env(map[string]string{"CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw", "CENTRALMCP_OAUTH_ALLOW_PRIVATE": v}))
+		if err != nil || cfg.OAuthAllowPrivate != want {
+			t.Errorf("%q: %v %v", v, cfg, err)
+		}
+	}
+	if _, err := load(env(map[string]string{"CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw", "CENTRALMCP_OAUTH_ALLOW_PRIVATE": "lan"})); err == nil {
+		t.Fatal("an invalid value was accepted")
+	}
+}
