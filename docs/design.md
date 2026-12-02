@@ -263,6 +263,7 @@ Enforcement is by membership in the gateway: a tool that is not in the namespace
 - `scripts/memcheck.sh` starts the image with N fake upstream servers, configures them through the admin UI, drives client traffic and reports the container RSS.
 - Releases: pushing a `v*` tag builds a multi-platform image and pushes it to GHCR (`.github/workflows/release.yml`). `latest` moves only with a stable version: a tag with a pre-release suffix (`v1.2.0-rc.1`) gets its own version tag only.
 - `centralmcp health` reports problems from the control socket (see Health command).
+- Stop (SIGTERM or SIGINT): MCP sessions are ended first, then the listeners shut down gracefully for up to 10 s. Connections still open after that are closed and logged; the process still exits 0, so a restart is not reported as a crash.
 - `centralmcp import-metamcp FILE` imports servers and namespaces from a MetaMCP export file (see `docs/metamcp-import.md`); OAuth servers arrive without tokens.
 
 ## Deployment

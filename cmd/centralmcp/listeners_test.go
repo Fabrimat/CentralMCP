@@ -150,3 +150,46 @@ func TestServeTailnetWithoutFunnelNeverOpensIt(t *testing.T) {
 	}
 	group.shutdown(context.Background())
 }
+
+// A connection still busy when the shutdown window ends is closed, and the
+// stop is not reported as an error.
+func TestShutdownClosesWhatOutlivesTheWindow(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	srv := newServer("", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select { // a stream that never ends by itself
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	group := &serverGroup{}
+	group.serve(ln, srv)
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := group.shutdown(ctx); err != nil {
+		t.Fatalf("shutdown = %v, want nil", err)
+	}
+	select {
+	case <-done: // the connection was closed
+	case <-time.After(5 * time.Second):
+		t.Fatal("the open connection was not closed")
+	}
+}
