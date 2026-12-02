@@ -25,6 +25,9 @@ const (
 	// OutcomeDisabled: the server's tool filter hides the tool; the call
 	// was not forwarded.
 	OutcomeDisabled Outcome = "disabled"
+	// OutcomeBlocked: an access rule refuses the call because of its
+	// arguments; the call never reached the upstream.
+	OutcomeBlocked Outcome = "blocked"
 	// OutcomeCanceled: the client went away or canceled the call.
 	OutcomeCanceled Outcome = "canceled"
 )

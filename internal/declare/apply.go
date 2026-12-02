@@ -2,6 +2,7 @@ package declare
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -36,7 +37,15 @@ type ApplyOptions struct {
 type Report struct {
 	Lines   []string
 	Changes int
+	// Skipped are the changes the control layer refused because they are
+	// locked or human-only; Apply then returns ErrSkipped.
+	Skipped []string
 }
+
+// ErrSkipped is returned, with the report, when some changes were refused
+// because they are locked or permissions are human-only. The other changes
+// were written.
+var ErrSkipped = errors.New("some changes were refused because they are locked or human-only (see SKIPPED above); make them in the admin UI")
 
 func (r *Report) add(change bool, format string, args ...any) {
 	r.Lines = append(r.Lines, fmt.Sprintf(format, args...))
@@ -50,6 +59,15 @@ type serverPlan struct {
 	existing *store.Server // nil: new
 	in       control.ServerInput
 	changed  []string
+	// rules: nil keeps the stored rules; otherwise the rules to add and
+	// the stored ones to remove.
+	file        Server
+	rules       *[]Rule
+	addRules    []Rule
+	removeRules []store.Rule
+	// lockNotes are differences in locked rules or lock states that an
+	// apply never makes: reported as skipped.
+	lockNotes []string
 }
 
 type nsPlan struct {
@@ -136,6 +154,23 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 			nplans = append(nplans, p)
 		}
 	}
+	// Rules, once the namespaces that will exist are known.
+	nsWillExist := map[string]bool{}
+	for slug := range nsInFile {
+		nsWillExist[slug] = true
+	}
+	for slug := range bySlug {
+		if !opts.Prune || nsInFile[slug] {
+			nsWillExist[slug] = true
+		}
+	}
+	slugOf := map[int64]string{}
+	for _, ns := range nss {
+		slugOf[ns.ID] = ns.Slug
+	}
+	for _, p := range splans {
+		errs = append(errs, planRules(p, nsWillExist, slugOf)...)
+	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("the configuration file was not applied, nothing was written:\n%w", errors.Join(errs...))
 	}
@@ -149,6 +184,23 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 			rep.add(true, "update server %s: %s", p.name, strings.Join(p.changed, ", "))
 		default:
 			rep.add(false, "server %s is unchanged", p.name)
+		}
+		for _, r := range p.removeRules {
+			if r.Locked {
+				rep.add(false, "server %s: rule %q is locked and will not be removed (SKIPPED on apply)", p.name, r.Describe())
+				continue
+			}
+			rep.add(true, "server %s: remove %s", p.name, r.Describe())
+		}
+		for _, n := range p.lockNotes {
+			rep.add(false, "server %s: %s (SKIPPED on apply)", p.name, n)
+		}
+		for _, r := range p.addRules {
+			if r.Locked != nil && *r.Locked {
+				rep.add(false, "server %s: rule %s %s is locked in the file: locks are set in the admin UI only (SKIPPED on apply)", p.name, r.Target, r.Pattern)
+				continue
+			}
+			rep.add(true, "server %s: add rule %s %s", p.name, r.Target, r.Pattern)
 		}
 	}
 	for _, p := range nplans {
@@ -201,7 +253,28 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 
 	// The writes, through the control layer. The gateway is not running in
 	// this process: no reload, and OAuth grants are removed in the store.
-	svc := &control.Service{Store: st, OAuth: storeOAuth{st}}
+	svc := &control.Service{Store: st, OAuth: storeOAuth{st}, Actor: "config apply"}
+	// skipped records a refusal of a locked or human-only change and lets
+	// the rest go on; any other error stops the apply.
+	skipped := func(err error, what string) error {
+		if !control.Is(err, control.KindForbidden) {
+			return err
+		}
+		line := "SKIPPED (locked): " + what + ": " + err.Error()
+		rep.Lines = append(rep.Lines, line)
+		rep.Skipped = append(rep.Skipped, line)
+		return nil
+	}
+	if f.PermissionsHumanOnly != nil && *f.PermissionsHumanOnly != svc.HumanOnly(ctx) {
+		_ = skipped(&control.Error{Kind: control.KindForbidden, Msg: "The setting is changed in the admin UI only."},
+			fmt.Sprintf("setting permissions_human_only to %v", *f.PermissionsHumanOnly))
+	}
+	for _, p := range splans {
+		if fs := p.file; fs.KindLocked != nil && p.existing != nil && *fs.KindLocked != p.existing.KindLocked {
+			_ = skipped(&control.Error{Kind: control.KindForbidden, Msg: "Locks are set in the admin UI only."},
+				fmt.Sprintf("setting kind_locked of server %s to %v", p.name, *fs.KindLocked))
+		}
+	}
 	ids := map[string]int64{}
 	for _, sv := range current {
 		ids[sv.Name] = sv.ID
@@ -211,12 +284,17 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 		case p.existing == nil:
 			sv, err := svc.CreateServer(ctx, p.in)
 			if err != nil {
-				return rep, fmt.Errorf("creating server %s: %w", p.name, err)
+				if err := skipped(err, "creating server "+p.name); err != nil {
+					return rep, fmt.Errorf("creating server %s: %w", p.name, err)
+				}
+				continue
 			}
 			ids[p.name] = sv.ID
 		case len(p.changed) > 0:
 			if _, _, err := svc.UpdateServer(ctx, p.existing.ID, p.in); err != nil {
-				return rep, fmt.Errorf("updating server %s: %w", p.name, err)
+				if err := skipped(err, "updating server "+p.name); err != nil {
+					return rep, fmt.Errorf("updating server %s: %w", p.name, err)
+				}
 			}
 		}
 	}
@@ -224,7 +302,9 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 		if p.members != nil {
 			memberIDs := make([]int64, 0, len(p.members))
 			for _, m := range p.members {
-				memberIDs = append(memberIDs, ids[m])
+				if id, ok := ids[m]; ok {
+					memberIDs = append(memberIDs, id)
+				}
 			}
 			p.in.Servers = &memberIDs
 		}
@@ -233,18 +313,25 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 		case p.existing == nil:
 			ns, err := svc.CreateNamespace(ctx, p.in)
 			if err != nil {
-				return rep, fmt.Errorf("creating namespace %s: %w", p.file.Slug, err)
+				if err := skipped(err, "creating namespace "+p.file.Slug); err != nil {
+					return rep, fmt.Errorf("creating namespace %s: %w", p.file.Slug, err)
+				}
+				continue
 			}
 			nsID = ns.ID
 		case len(p.changed) > 0:
 			nsID = p.existing.ID
 			if _, err := svc.UpdateNamespace(ctx, nsID, p.in); err != nil {
-				return rep, fmt.Errorf("updating namespace %s: %w", p.file.Slug, err)
+				if err := skipped(err, "updating namespace "+p.file.Slug); err != nil {
+					return rep, fmt.Errorf("updating namespace %s: %w", p.file.Slug, err)
+				}
 			}
 		}
 		for _, id := range p.addIDs {
 			if err := svc.AddNamespaceIdentity(ctx, nsID, id); err != nil {
-				return rep, fmt.Errorf("namespace %s: adding %s: %w", p.file.Slug, id, err)
+				if err := skipped(err, "namespace "+p.file.Slug+": adding "+id); err != nil {
+					return rep, fmt.Errorf("namespace %s: adding %s: %w", p.file.Slug, id, err)
+				}
 			}
 		}
 		for _, id := range p.removeIDs {
@@ -253,15 +340,25 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 			}
 		}
 	}
+	if err := applyRules(ctx, st, svc, splans, ids, skipped); err != nil {
+		return rep, err
+	}
 	for _, ns := range pruneNS {
 		if err := svc.DeleteNamespace(ctx, ns.ID); err != nil {
-			return rep, fmt.Errorf("deleting namespace %s: %w", ns.Slug, err)
+			if err := skipped(err, "deleting namespace "+ns.Slug); err != nil {
+				return rep, fmt.Errorf("deleting namespace %s: %w", ns.Slug, err)
+			}
 		}
 	}
 	for _, sv := range pruneSV {
 		if err := svc.DeleteServer(ctx, sv.ID); err != nil {
-			return rep, fmt.Errorf("deleting server %s: %w", sv.Name, err)
+			if err := skipped(err, "deleting server "+sv.Name); err != nil {
+				return rep, fmt.Errorf("deleting server %s: %w", sv.Name, err)
+			}
 		}
+	}
+	if len(rep.Skipped) > 0 {
+		return rep, ErrSkipped
 	}
 	return rep, nil
 }
@@ -273,10 +370,11 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 	bad := func(format string, args ...any) {
 		errs = append(errs, fmt.Errorf("server %s: %s", fs.Name, fmt.Sprintf(format, args...)))
 	}
-	p := &serverPlan{name: fs.Name, existing: existing}
+	p := &serverPlan{name: fs.Name, existing: existing, file: fs, rules: fs.Rules}
 	in := control.ServerInput{
 		Transport: fs.Transport, AuthMode: fs.Auth, Enabled: fs.Enabled, ToolTimeout: fs.ToolTimeout,
 		ToolsAllow: present(fs.ToolsAllow), ToolsDeny: present(fs.ToolsDeny), RedactResults: fs.RedactResults, RedactKeys: present(fs.RedactKeys),
+		BlockKind: fs.BlockKind, KindExcept: present(fs.KindExcept),
 	}
 	base := existing
 	if existing == nil {
@@ -343,6 +441,7 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 	}
 	if o := fs.OAuth; o != nil {
 		in.OAuthClientID, in.OAuthScopes, in.OAuthRedirectURI = o.ClientID, o.Scopes, o.RedirectURI
+		in.OAuthAllowPrivate = o.AllowPrivate
 		if o.AuthorizeParams != nil {
 			in.OAuthAuthorizeParams = map[string]string{}
 			maps.Copy(in.OAuthAuthorizeParams, *o.AuthorizeParams)
@@ -421,11 +520,14 @@ func serverChanges(a, b *store.Server) []string {
 	add(a.OAuthClientSecret != b.OAuthClientSecret, "oauth client secret")
 	add(a.OAuthScopes != b.OAuthScopes, "oauth scopes")
 	add(a.OAuthRedirectURI != b.OAuthRedirectURI, "oauth redirect_uri")
+	add(a.OAuthAllowPrivate != b.OAuthAllowPrivate, "oauth allow_private")
 	add(!maps.Equal(a.OAuthAuthorizeParams, b.OAuthAuthorizeParams), "oauth authorize_params")
 	add(!slices.Equal(a.ToolsAllow, b.ToolsAllow), "tools_allow")
 	add(!slices.Equal(a.ToolsDeny, b.ToolsDeny), "tools_deny")
 	add(a.RedactResults != b.RedactResults, "redact_results")
 	add(!slices.Equal(a.RedactKeys, b.RedactKeys), "redact_keys")
+	add(a.BlockKind != b.BlockKind, "block_kind")
+	add(!slices.Equal(a.KindExcept, b.KindExcept), "kind_except")
 	return out
 }
 
@@ -565,3 +667,122 @@ func (o storeOAuth) Disconnect(ctx context.Context, serverID int64) error {
 }
 
 func (o storeOAuth) Status(context.Context, *store.Server) oauth.Status { return oauth.Status{} }
+
+// ruleKey identifies a rule for an apply: everything but its note and
+// lock.
+func ruleKey(target store.RuleTarget, pattern string, conds []store.Condition, namespace string) string {
+	b, _ := json.Marshal(conds)
+	return string(target) + "\x00" + pattern + "\x00" + string(b) + "\x00" + namespace
+}
+
+// planRules compares the file's rules of a server with the stored ones.
+func planRules(p *serverPlan, nsWillExist map[string]bool, slugOf map[int64]string) []error {
+	if p.rules == nil {
+		return nil
+	}
+	var errs []error
+	want := map[string]Rule{}
+	for i, r := range *p.rules {
+		if r.Target == "" {
+			r.Target = store.RuleTool
+		}
+		sr := store.Rule{Target: r.Target, Pattern: r.Pattern, Conditions: r.Conditions, Note: r.Note}
+		if err := sr.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("server %s: rule %d: %s", p.name, i+1, strings.TrimPrefix(err.Error(), store.ErrInvalid.Error()+": ")))
+			continue
+		}
+		if r.Namespace != "" && !nsWillExist[r.Namespace] {
+			errs = append(errs, fmt.Errorf("server %s: rule %d: namespace %q does not exist", p.name, i+1, r.Namespace))
+			continue
+		}
+		k := ruleKey(r.Target, r.Pattern, r.Conditions, r.Namespace)
+		if _, dup := want[k]; dup {
+			errs = append(errs, fmt.Errorf("server %s: rule %d is in the list twice", p.name, i+1))
+			continue
+		}
+		want[k] = r
+	}
+	have := map[string]bool{}
+	if p.existing != nil {
+		for _, r := range p.existing.Rules {
+			k := ruleKey(r.Target, r.Pattern, r.Conditions, slugOf[r.NamespaceID])
+			fr, ok := want[k]
+			switch {
+			case !ok, fr.Note != r.Note && !r.Locked:
+				p.removeRules = append(p.removeRules, r)
+			default:
+				have[k] = true
+				if fr.Locked != nil && *fr.Locked != r.Locked {
+					p.lockNotes = append(p.lockNotes, fmt.Sprintf("setting locked=%v on %s (it is %v; locks are set in the admin UI)", *fr.Locked, r.Describe(), r.Locked))
+				}
+				if r.Locked && fr.Note != r.Note {
+					p.lockNotes = append(p.lockNotes, fmt.Sprintf("changing the note of locked %s", r.Describe()))
+				}
+			}
+		}
+	}
+	for _, r := range *p.rules {
+		if r.Target == "" {
+			r.Target = store.RuleTool
+		}
+		k := ruleKey(r.Target, r.Pattern, r.Conditions, r.Namespace)
+		if _, ok := want[k]; ok && !have[k] {
+			p.addRules = append(p.addRules, r)
+			have[k] = true
+		}
+	}
+	return errs
+}
+
+// applyRules removes and adds the planned rules through the control layer.
+// Locked rules are never touched: their removal is refused there, and a
+// rule locked in the file is not added (locks are set in the admin UI).
+func applyRules(ctx context.Context, st Store, svc *control.Service, plans []*serverPlan, ids map[string]int64,
+	skipped func(error, string) error) error {
+	nss, err := st.ListNamespaces(ctx)
+	if err != nil {
+		return err
+	}
+	nsID := map[string]int64{}
+	for _, ns := range nss {
+		nsID[ns.Slug] = ns.ID
+	}
+	for _, p := range plans {
+		id, ok := ids[p.name]
+		if !ok {
+			continue // its creation was skipped
+		}
+		for _, n := range p.lockNotes {
+			_ = skipped(&control.Error{Kind: control.KindForbidden, Msg: "Locks are changed in the admin UI only."}, "server "+p.name+": "+n)
+		}
+		for _, r := range p.removeRules {
+			if err := svc.RemoveRule(ctx, id, r.ID); err != nil {
+				if err := skipped(err, fmt.Sprintf("server %s: removing %s", p.name, r.Describe())); err != nil {
+					return fmt.Errorf("server %s: removing rule %d: %w", p.name, r.ID, err)
+				}
+			}
+		}
+		for _, r := range p.addRules {
+			what := fmt.Sprintf("server %s: adding rule %s %s", p.name, r.Target, r.Pattern)
+			if r.Locked != nil && *r.Locked {
+				_ = skipped(&control.Error{Kind: control.KindForbidden, Msg: "Locked rules are added in the admin UI only."}, what)
+				continue
+			}
+			in := control.RuleInput{Target: r.Target, Pattern: r.Pattern, Conditions: r.Conditions, Note: r.Note}
+			if r.Namespace != "" {
+				n, ok := nsID[r.Namespace]
+				if !ok {
+					_ = skipped(&control.Error{Kind: control.KindForbidden, Msg: "Its namespace was not created."}, what)
+					continue
+				}
+				in.NamespaceID = n
+			}
+			if _, err := svc.AddRule(ctx, id, in); err != nil {
+				if err := skipped(err, what); err != nil {
+					return fmt.Errorf("%s: %w", what, err)
+				}
+			}
+		}
+	}
+	return nil
+}
