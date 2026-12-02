@@ -814,14 +814,16 @@ func TestQuickSessionLossBacksOff(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		stableAfter time.Duration
+		maxLoss     time.Duration
 		grows       bool
 	}{
-		{"sessions end at once", time.Hour, true},
-		{"sessions were stable", time.Nanosecond, false},
+		{"sessions end at once", time.Hour, 0, true},
+		{"sessions were stable", time.Nanosecond, 0, false},
+		{"growth is capped", time.Hour, 60 * time.Millisecond, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFake(t, fakeOptions{})
-			p := newTestPool(t, Options{MinBackoff: 50 * time.Millisecond, MaxBackoff: 5 * time.Second, StableAfter: tc.stableAfter})
+			p := newTestPool(t, Options{MinBackoff: 50 * time.Millisecond, MaxBackoff: 5 * time.Second, StableAfter: tc.stableAfter, MaxLossBackoff: tc.maxLoss})
 			p.Sync([]*store.Server{server(1, f)})
 			ctx := context.Background()
 			if _, err := p.Tools(ctx, 1); err != nil {
@@ -844,12 +846,13 @@ func TestQuickSessionLossBacksOff(t *testing.T) {
 				last = nextDelay(t, p, 1)
 			}
 			// Delays: about 50, 100, 200, 400 ms when growing (minus up to
-			// 20% jitter and the time spent polling), about 50 ms otherwise.
+			// 20% jitter and the time spent polling), at most about 60 ms
+			// when capped or when every session was stable.
 			if tc.grows && last < 250*time.Millisecond {
 				t.Fatalf("fourth delay %v: the backoff did not grow", last)
 			}
 			if !tc.grows && last > 100*time.Millisecond {
-				t.Fatalf("fourth delay %v: a stable session should reconnect after the shortest delay", last)
+				t.Fatalf("fourth delay %v: want the shortest delay or the cap", last)
 			}
 		})
 	}

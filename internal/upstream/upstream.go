@@ -277,7 +277,7 @@ func (u *upstream) run() {
 				}
 			}
 			failures++
-			delay := u.pool.backoff(failures + quickLosses)
+			delay := u.pool.backoff(failures)
 			u.setFailed(err, failures, delay)
 			if !u.sleep(delay) {
 				return
@@ -299,17 +299,19 @@ func (u *upstream) run() {
 			return
 		}
 		// A session that lived for a while was healthy: reconnect after the
-		// shortest delay, then back off as usual if that fails too. One that
-		// ended soon after connecting keeps the delay growing, so a server
-		// that drops every session right away is not reconnected about once
-		// a second forever.
+		// shortest delay, then back off as usual if that fails too. Sessions
+		// that keep ending soon after connecting double the delay each time,
+		// so a server that drops every session right away is not reconnected
+		// about once a second forever. That delay is capped well below
+		// MaxBackoff: calls fail fast while it runs, and a server that only
+		// drops sessions (for example on one failing tool) still answers.
 		if time.Since(connectedAt) >= u.pool.opts.StableAfter {
 			quickLosses = 0
 		} else {
 			quickLosses++
 		}
 		failures = 1
-		delay := u.pool.backoff(failures + quickLosses)
+		delay := min(u.pool.backoff(max(failures, quickLosses)), u.pool.opts.MaxLossBackoff)
 		u.setLost(reason, delay)
 		u.pool.changed(u.cfg.ID) // its tools are no longer available
 		if !u.sleep(delay) {
