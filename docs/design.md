@@ -49,7 +49,7 @@ Single Go binary:
 
 | Package | Role |
 | --- | --- |
-| `cmd/centralmcp` | entrypoint, signal handling, `healthcheck` subcommand |
+| `cmd/centralmcp` | entrypoint, signal handling, listeners, subcommands `healthcheck`, `health` and `import-metamcp` |
 | `internal/config` | env configuration |
 | `internal/store` | SQLite (modernc.org/sqlite, WAL), embedded SQL migrations, repositories |
 | `internal/secrets` | AES-256-GCM sealing of secrets with `CENTRALMCP_SECRET_KEY` |
@@ -61,6 +61,9 @@ Single Go binary:
 | `internal/admin` | admin UI handlers, templates and static assets via `go:embed` |
 | `internal/adminmcp` | the admin MCP endpoint `/admin/mcp`: admin key check, tools |
 | `internal/httpserver` | route wiring, `/healthz` |
+| `internal/status` | the read-only control socket and the problem rules behind `centralmcp health` |
+| `internal/tailnet` | the optional built-in Tailscale node (tsnet): tailnet and Funnel listeners, identity lookup |
+| `internal/metamcp` | import of servers and namespaces from a MetaMCP export |
 
 MCP protocol: official SDK `github.com/modelcontextprotocol/go-sdk` (v1.8+):
 `mcp.StreamableHTTPHandler` for the inbound side, `mcp.StreamableClientTransport`
