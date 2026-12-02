@@ -71,9 +71,10 @@
 
 - `block_kind` (`""`, `destructive`, `write`) and `kind_except` are the kind switch, as on the server page.
 - `rules`, when present, replaces the server's access rules. A rule is matched by `target` (`tool`, `resource`, `prompt`; default `tool`), `pattern`, `conditions` (`path`, `not_in`, `values`) and `namespace` (a slug, empty for every namespace); a different `note` replaces an unlocked rule. Rules not in the list are removed, new ones added. Every rule is validated before anything is written; a namespace must exist after the apply.
-- Locks are never changed by an apply. Export writes `locked`, `kind_locked` and `permissions_human_only` so the file shows them. On apply:
+- Locks are never changed by an apply. Export writes `locked`, `kind_locked` and `permissions_human_only` so the file shows them; leaving `locked` out of a rule means no opinion. On apply:
   - a locked rule missing from the file is not removed;
   - a rule marked `locked` in the file is not added (lock it in the admin UI);
+  - a stored rule whose `locked` differs from the file's, or a locked rule whose `note` differs, is left as it is;
   - a different `kind_locked` or `permissions_human_only`, and any change the locks or the human-only setting refuse (see the README, Locking permissions), is not made.
   
   Each of these prints `SKIPPED (locked): ...`; the other changes are written, and the command exits with an error so the skip is not missed. The dry run lists locked rules it would not remove or add, but does not check the other locks.

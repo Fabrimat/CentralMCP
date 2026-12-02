@@ -65,6 +65,9 @@ type serverPlan struct {
 	rules       *[]Rule
 	addRules    []Rule
 	removeRules []store.Rule
+	// lockNotes are differences in locked rules or lock states that an
+	// apply never makes: reported as skipped.
+	lockNotes []string
 }
 
 type nsPlan struct {
@@ -189,8 +192,11 @@ func Apply(ctx context.Context, st Store, f *File, opts ApplyOptions) (*Report, 
 			}
 			rep.add(true, "server %s: remove %s", p.name, r.Describe())
 		}
+		for _, n := range p.lockNotes {
+			rep.add(false, "server %s: %s (SKIPPED on apply)", p.name, n)
+		}
 		for _, r := range p.addRules {
-			if r.Locked {
+			if r.Locked != nil && *r.Locked {
 				rep.add(false, "server %s: rule %s %s is locked in the file: locks are set in the admin UI only (SKIPPED on apply)", p.name, r.Target, r.Pattern)
 				continue
 			}
@@ -704,6 +710,12 @@ func planRules(p *serverPlan, nsWillExist map[string]bool, slugOf map[int64]stri
 				p.removeRules = append(p.removeRules, r)
 			default:
 				have[k] = true
+				if fr.Locked != nil && *fr.Locked != r.Locked {
+					p.lockNotes = append(p.lockNotes, fmt.Sprintf("setting locked=%v on %s (it is %v; locks are set in the admin UI)", *fr.Locked, r.Describe(), r.Locked))
+				}
+				if r.Locked && fr.Note != r.Note {
+					p.lockNotes = append(p.lockNotes, fmt.Sprintf("changing the note of locked %s", r.Describe()))
+				}
 			}
 		}
 	}
@@ -738,6 +750,9 @@ func applyRules(ctx context.Context, st Store, svc *control.Service, plans []*se
 		if !ok {
 			continue // its creation was skipped
 		}
+		for _, n := range p.lockNotes {
+			_ = skipped(&control.Error{Kind: control.KindForbidden, Msg: "Locks are changed in the admin UI only."}, "server "+p.name+": "+n)
+		}
 		for _, r := range p.removeRules {
 			if err := svc.RemoveRule(ctx, id, r.ID); err != nil {
 				if err := skipped(err, fmt.Sprintf("server %s: removing %s", p.name, r.Describe())); err != nil {
@@ -747,7 +762,7 @@ func applyRules(ctx context.Context, st Store, svc *control.Service, plans []*se
 		}
 		for _, r := range p.addRules {
 			what := fmt.Sprintf("server %s: adding rule %s %s", p.name, r.Target, r.Pattern)
-			if r.Locked {
+			if r.Locked != nil && *r.Locked {
 				_ = skipped(&control.Error{Kind: control.KindForbidden, Msg: "Locked rules are added in the admin UI only."}, what)
 				continue
 			}

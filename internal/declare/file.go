@@ -88,8 +88,9 @@ type Rule struct {
 	// for every namespace.
 	Namespace string `json:"namespace,omitempty"`
 	Note      string `json:"note,omitempty"`
-	// Locked is written by export; apply refuses to change it.
-	Locked bool `json:"locked,omitempty"`
+	// Locked is written by export; apply never changes it and reports a
+	// difference as skipped. Absent: no opinion.
+	Locked *bool `json:"locked,omitempty"`
 }
 
 // OAuth is the OAuth client of a server. Its grant is never in the file.
