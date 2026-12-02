@@ -80,10 +80,14 @@ func TestFunnelServerLimits(t *testing.T) {
 	if s.MaxHeaderBytes <= 0 || s.MaxHeaderBytes > 8<<10 {
 		t.Fatalf("MaxHeaderBytes = %d", s.MaxHeaderBytes)
 	}
-	// The plain and tailnet servers keep streams open: no body or idle limits.
+	// The plain and tailnet servers keep streams open: no read or write
+	// timeout. The idle timeout only applies between requests.
 	p := newServer(":0", http.NotFoundHandler())
-	if p.ReadTimeout != 0 || p.WriteTimeout != 0 || p.IdleTimeout != 0 {
+	if p.ReadTimeout != 0 || p.WriteTimeout != 0 {
 		t.Fatalf("plain server has stream-breaking timeouts: %+v", p)
+	}
+	if p.IdleTimeout <= 0 {
+		t.Fatal("plain server never closes idle keep-alive connections")
 	}
 }
 
