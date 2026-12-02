@@ -234,21 +234,27 @@ func TestLoadTailscaleControlURL(t *testing.T) {
 	}
 }
 
+// A public URL that breaks OAuth redirects is warned about, not refused:
+// a gateway without OAuth servers works with it and must keep starting.
 func TestLoadPublicURLShape(t *testing.T) {
-	for raw, ok := range map[string]bool{
-		"https://mcp.example.test":              true,
-		"https://mcp.example.test/gw":           true,
-		"https://mcp.example.test/?a=b":         false,
-		"https://mcp.example.test/?":            false,
-		"https://mcp.example.test/#top":         false,
-		"https://user:hunter2@mcp.example.test": false,
+	for raw, warn := range map[string]string{
+		"https://mcp.example.test":              "",
+		"https://mcp.example.test/gw":           "",
+		"https://mcp.example.test/?a=b":         "query or a fragment",
+		"https://mcp.example.test/?":            "query or a fragment",
+		"https://mcp.example.test/#top":         "query or a fragment",
+		"https://user:hunter2@mcp.example.test": "user name or password",
 	} {
-		_, err := load(env(map[string]string{"CENTRALMCP_PUBLIC_URL": raw, "CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw"}))
-		if (err == nil) != ok {
-			t.Errorf("%q: err = %v", raw, err)
+		cfg, err := load(env(map[string]string{"CENTRALMCP_PUBLIC_URL": raw, "CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw"}))
+		if err != nil {
+			t.Fatalf("%q refused: %v", raw, err)
 		}
-		if err != nil && strings.Contains(err.Error(), "hunter2") {
-			t.Errorf("the error shows the password: %v", err)
+		got := strings.Join(cfg.Warnings, "\n")
+		if (warn == "") != (got == "") || !strings.Contains(got, warn) {
+			t.Errorf("%q: warnings %q, want %q", raw, got, warn)
+		}
+		if strings.Contains(got, "hunter2") {
+			t.Errorf("a warning shows the password: %q", got)
 		}
 	}
 }

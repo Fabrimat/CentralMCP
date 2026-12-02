@@ -140,18 +140,21 @@ func load(getenv func(string) string) (*Config, error) {
 
 	rawURL := valueOr(getenv("CENTRALMCP_PUBLIC_URL"), "http://localhost:8080")
 	publicURL, err := url.Parse(strings.TrimRight(rawURL, "/"))
-	switch {
-	case err != nil || (publicURL.Scheme != "http" && publicURL.Scheme != "https") || publicURL.Host == "":
+	if err != nil || (publicURL.Scheme != "http" && publicURL.Scheme != "https") || publicURL.Host == "" {
 		errs = append(errs, fmt.Errorf("CENTRALMCP_PUBLIC_URL must be an absolute http(s) URL, got %q", rawURL))
-	case publicURL.User != nil:
-		// Not quoted: the user info may hold a password.
-		errs = append(errs, errors.New("CENTRALMCP_PUBLIC_URL must not contain a user name or password"))
-	case publicURL.RawQuery != "" || publicURL.ForceQuery || publicURL.Fragment != "":
-		// Paths are appended to it (/oauth/callback), which a query or a
-		// fragment would swallow.
-		errs = append(errs, fmt.Errorf("CENTRALMCP_PUBLIC_URL must not have a query or a fragment, got %q", rawURL))
-	default:
+	} else {
 		cfg.PublicURL = publicURL
+		// Warnings, not errors: a gateway without OAuth servers works with
+		// such a URL, and must keep starting. The URL is not quoted, since
+		// user info may hold a password.
+		if publicURL.User != nil {
+			cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_PUBLIC_URL contains a user name or password: it is sent to OAuth providers in every redirect URI; remove it")
+		}
+		if publicURL.RawQuery != "" || publicURL.ForceQuery || publicURL.Fragment != "" {
+			// Paths are appended to it (/oauth/callback), which a query or
+			// a fragment swallows.
+			cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_PUBLIC_URL has a query or a fragment: OAuth redirect URIs built from it are broken; remove it")
+		}
 	}
 	if cfg.OAuthCIMD && cfg.PublicURL != nil && cfg.PublicURL.Scheme != "https" {
 		cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_OAUTH_CIMD is ignored: client ID metadata documents need an https CENTRALMCP_PUBLIC_URL")
