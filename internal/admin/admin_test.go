@@ -21,6 +21,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/Fabrimat/CentralMCP/internal/config"
 	"github.com/Fabrimat/CentralMCP/internal/gateway"
 	"github.com/Fabrimat/CentralMCP/internal/httpserver"
 	"github.com/Fabrimat/CentralMCP/internal/oauth"
@@ -1190,5 +1191,20 @@ func TestRequestBodyLimit(t *testing.T) {
 	}
 
 	// Normal forms still work.
+	e.login()
+}
+
+// A bcrypt hash can replace the plain password; the plain one keeps working
+// when no hash is set (every other test).
+func TestLoginWithPasswordHash(t *testing.T) {
+	h, err := config.HashPassword("correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnvWith(t, func(o *Options, _ *store.Store) { o.Password, o.PasswordHash = "", h })
+	resp, _ := e.do(e.client, "POST", "/admin/login", url.Values{"password": {"wrong"}}, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password: %d", resp.StatusCode)
+	}
 	e.login()
 }

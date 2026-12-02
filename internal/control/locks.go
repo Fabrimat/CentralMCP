@@ -200,6 +200,7 @@ func connectionChanged(a, b *store.Server) bool {
 	return a.URL != b.URL || a.Transport != b.Transport || a.AuthMode != b.AuthMode ||
 		!reflect.DeepEqual(nonEmpty(a.StaticHeaders), nonEmpty(b.StaticHeaders)) ||
 		a.OAuthClientID != b.OAuthClientID || a.OAuthScopes != b.OAuthScopes || a.OAuthRedirectURI != b.OAuthRedirectURI ||
+		a.OAuthAllowPrivate != b.OAuthAllowPrivate ||
 		!reflect.DeepEqual(nonEmpty(a.OAuthAuthorizeParams), nonEmpty(b.OAuthAuthorizeParams))
 }
 
