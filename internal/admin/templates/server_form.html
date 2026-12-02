@@ -288,6 +288,8 @@
       <label for="oauth_authorize_params">Extra authorize parameters</label>
       <textarea id="oauth_authorize_params" name="oauth_authorize_params" rows="3" autocomplete="off" placeholder="prompt=consent">{{$s.AuthorizeParams}}</textarea>
       <p class="hint">One <code>Name=value</code> per line, added to the authorization request.</p>
+      <label class="check"><input type="checkbox" name="oauth_allow_private"{{if $s.OAuthAllowPrivate}} checked{{end}}> Allow private and tailnet addresses</label>
+      <p class="hint">Off by default: discovery, registration and token requests refuse private (10.x, 192.168.x, fc00::/7) and tailnet (100.64.0.0/10) addresses, so a server cannot point the gateway at your network. Turn it on only for a self-hosted authorization server on your LAN or tailnet. Link-local addresses (cloud metadata) stay refused.</p>
     </div>
   </fieldset>
 

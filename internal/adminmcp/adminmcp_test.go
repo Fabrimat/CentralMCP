@@ -873,3 +873,21 @@ func TestLocksRefuseTheAdminMCP(t *testing.T) {
 		t.Fatalf("rules changed: %+v", got.Rules)
 	}
 }
+
+func TestOAuthAllowPrivateThroughMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	var out serverOut
+	ok(t, cs, "create_server", map[string]any{"name": "lan", "url": "https://auth.lan/mcp", "auth_mode": "oauth"}, &out)
+	if out.Config.OAuthAllowPrivate {
+		t.Fatal("on by default")
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "lan", "oauth_allow_private": true}, &out)
+	if !out.Config.OAuthAllowPrivate {
+		t.Fatalf("not switched on: %+v", out.Config)
+	}
+	ok(t, cs, "update_server", map[string]any{"name": "lan", "enabled": false}, &out)
+	if !out.Config.OAuthAllowPrivate {
+		t.Fatal("a partial update switched it off")
+	}
+}

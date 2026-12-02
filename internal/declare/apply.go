@@ -435,6 +435,7 @@ func planServer(fs Server, existing *store.Server, getenv func(string) string) (
 	}
 	if o := fs.OAuth; o != nil {
 		in.OAuthClientID, in.OAuthScopes, in.OAuthRedirectURI = o.ClientID, o.Scopes, o.RedirectURI
+		in.OAuthAllowPrivate = o.AllowPrivate
 		if o.AuthorizeParams != nil {
 			in.OAuthAuthorizeParams = map[string]string{}
 			maps.Copy(in.OAuthAuthorizeParams, *o.AuthorizeParams)
@@ -513,6 +514,7 @@ func serverChanges(a, b *store.Server) []string {
 	add(a.OAuthClientSecret != b.OAuthClientSecret, "oauth client secret")
 	add(a.OAuthScopes != b.OAuthScopes, "oauth scopes")
 	add(a.OAuthRedirectURI != b.OAuthRedirectURI, "oauth redirect_uri")
+	add(a.OAuthAllowPrivate != b.OAuthAllowPrivate, "oauth allow_private")
 	add(!maps.Equal(a.OAuthAuthorizeParams, b.OAuthAuthorizeParams), "oauth authorize_params")
 	add(!slices.Equal(a.ToolsAllow, b.ToolsAllow), "tools_allow")
 	add(!slices.Equal(a.ToolsDeny, b.ToolsDeny), "tools_deny")
