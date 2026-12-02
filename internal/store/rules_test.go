@@ -272,6 +272,7 @@ func TestResourceRuleSpellings(t *testing.T) {
 		"notes://host/x/../secret", "file:///priv%00ate/a", "%zz",
 		"file:/private/a", "file:private/a", "file://localhost/private/a", "file://LOCALHOST/private/a",
 		"file:///private\\a", "file:%2Fprivate/a",
+		"/private/a", "private/a", "file://evil/private/a", "file://localhost:1/private/a", "notes://u@host/secret",
 	} {
 		if a.ResourceExposed(uri) {
 			t.Errorf("%s is exposed", uri)

@@ -565,12 +565,15 @@ func (a *Access) ResourceExposed(uri string) bool {
 // case, a file URI always as file:///path (an empty or localhost host, one
 // slash or none), the path percent-decoded and cleaned of "." and ".."
 // segments, the query and fragment as they are. ok is false for a URI that
-// does not parse, whose path encodes a '/', a '\' or a control character,
+// does not parse, has no scheme or a user part, is a file URI with a host
+// other than localhost, whose path encodes a '/', a '\' or a control character,
 // or that is opaque (no "//" or "/" after the scheme) and holds a '%':
 // such spellings exist to slip past patterns.
 func CanonicalURI(raw string) (string, bool) {
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || u.Scheme == "" || u.User != nil {
+		// No scheme: a relative reference has no single spelling. A user
+		// part would put another authority before the host.
 		return "", false
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -599,7 +602,11 @@ func CanonicalURI(raw string) (string, bool) {
 		}
 	}
 	host := strings.ToLower(u.Host)
-	if scheme == "file" && host == "localhost" {
+	if scheme == "file" {
+		// A file URI names a local file: any other host is refused.
+		if host != "" && host != "localhost" {
+			return "", false
+		}
 		host = ""
 	}
 	var b strings.Builder
