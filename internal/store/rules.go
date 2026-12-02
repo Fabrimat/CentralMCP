@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -537,9 +539,75 @@ func (a *Access) PromptExposed(name string) bool {
 }
 
 // ResourceExposed reports whether a resource URI, or a resource template's
-// URI template, is listed and may be read.
+// URI template, is listed and may be read. A URI is matched as it was sent
+// and in a canonical form (see CanonicalURI), so another spelling of a
+// blocked URI is blocked too; a URI that has no canonical form is refused
+// while the server has resource rules.
 func (a *Access) ResourceExposed(uri string) bool {
-	return a.Valid() && !a.matchWhole(RuleResource, uri)
+	if !a.Valid() || a.matchWhole(RuleResource, uri) {
+		return false
+	}
+	has := false
+	for i := range a.rules {
+		if a.rules[i].Target == RuleResource {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return true
+	}
+	canon, ok := CanonicalURI(uri)
+	return ok && !a.matchWhole(RuleResource, canon)
+}
+
+// CanonicalURI is one spelling of a resource URI: scheme and host in lower
+// case, the path percent-decoded and cleaned of "." and ".." segments, the
+// query and fragment as they are. ok is false for a URI that does not
+// parse, or whose path decodes to a '/' or a control character that was
+// encoded: such spellings exist to slip past patterns.
+func CanonicalURI(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", false
+	}
+	if u.Opaque != "" {
+		// mailto:x, urn:a:b: no path to clean.
+		return strings.ToLower(u.Scheme) + ":" + u.Opaque, true
+	}
+	esc := u.EscapedPath()
+	if lower := strings.ToLower(esc); strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return "", false
+	}
+	p, err := url.PathUnescape(esc)
+	if err != nil || strings.IndexFunc(p, unicode.IsControl) >= 0 {
+		return "", false
+	}
+	if p != "" {
+		trailing := strings.HasSuffix(p, "/") && p != "/"
+		p = path.Clean("/" + strings.TrimPrefix(p, "/"))
+		if !strings.HasPrefix(u.EscapedPath(), "/") && u.Host == "" && !strings.HasPrefix(raw, u.Scheme+":/") {
+			p = strings.TrimPrefix(p, "/")
+		}
+		if trailing && p != "/" {
+			p += "/"
+		}
+	}
+	var b strings.Builder
+	if u.Scheme != "" {
+		b.WriteString(strings.ToLower(u.Scheme) + ":")
+	}
+	if u.Host != "" || strings.HasPrefix(raw[len(u.Scheme):], "://") {
+		b.WriteString("//" + strings.ToLower(u.Host))
+	}
+	b.WriteString(p)
+	if u.RawQuery != "" || u.ForceQuery {
+		b.WriteString("?" + u.RawQuery)
+	}
+	if u.Fragment != "" {
+		b.WriteString("#" + u.Fragment)
+	}
+	return b.String(), true
 }
 
 // KindActive reports whether the server hides tools by kind, so a caller

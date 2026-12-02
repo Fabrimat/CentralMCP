@@ -263,3 +263,28 @@ func TestPromptAndResourceRules(t *testing.T) {
 		t.Fatal("a corrupt rule did not hide resources")
 	}
 }
+
+func TestResourceRuleSpellings(t *testing.T) {
+	a := NewAccess(&Server{Rules: []Rule{{Target: RuleResource, Pattern: "file:///private/*"}, {Target: RuleResource, Pattern: "notes://host/secret"}}})
+	for _, uri := range []string{
+		"file:///private/a", "FILE:///private/a", "file:///pub/../private/a", "file:///./private/a",
+		"file:///%70rivate/a", "file:///private%2Fa", "file:///pub/%2e%2e/private/a", "notes://HOST/secret",
+		"notes://host/x/../secret", "file:///priv%00ate/a", "%zz",
+	} {
+		if a.ResourceExposed(uri) {
+			t.Errorf("%s is exposed", uri)
+		}
+	}
+	for _, uri := range []string{"file:///pub/a", "notes://host/other", "file:///private"} {
+		if !a.ResourceExposed(uri) {
+			t.Errorf("%s is blocked", uri)
+		}
+	}
+	// Without resource rules, odd URIs are left to the upstream.
+	if !NewAccess(&Server{}).ResourceExposed("%zz") {
+		t.Fatal("a server without resource rules refused a URI")
+	}
+	if got, ok := CanonicalURI("Notes://Host/a/./b/../c?x=1"); !ok || got != "notes://host/a/c?x=1" {
+		t.Fatalf("canonical = %q %v", got, ok)
+	}
+}
