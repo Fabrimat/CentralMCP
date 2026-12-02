@@ -126,6 +126,10 @@ type serverView struct {
 	ToolsLive   bool
 	ToolsKnown  bool
 	HiddenTools int
+	// Items are the prompts, resources and resource templates of a
+	// connected server; ItemsKnown is false when it is not connected.
+	Items      []control.ItemStatus
+	ItemsKnown bool
 	// Rules are the server's access rules.
 	Rules []ruleRow
 	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
@@ -229,6 +233,9 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 				}
 			}
 		}
+		if items, known, err := a.svc().ServerItems(context.Background(), sv.ID); err == nil {
+			v.Items, v.ItemsKnown = items, known
+		}
 		for _, r := range sv.Rules {
 			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
 		}
@@ -248,7 +255,11 @@ func (a *Admin) setToolBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	blocked := r.PostFormValue("blocked") == "1"
-	err := a.svc().SetToolBlocked(r.Context(), sv.ID, r.PostFormValue("tool"), blocked)
+	target := store.RuleTarget(r.PostFormValue("target"))
+	if target == "" {
+		target = store.RuleTool
+	}
+	err := a.svc().SetBlocked(r.Context(), sv.ID, target, r.PostFormValue("tool"), blocked)
 	a.afterRuleChange(w, r, sv, err)
 }
 
@@ -260,7 +271,11 @@ func (a *Admin) addRule(w http.ResponseWriter, r *http.Request) {
 	}
 	conds, err := store.ParseConditions(r.PostFormValue("conditions"))
 	if err == nil {
-		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: store.RuleTool,
+		target := store.RuleTarget(r.PostFormValue("target"))
+		if target == "" {
+			target = store.RuleTool
+		}
+		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: target,
 			Pattern: r.PostFormValue("pattern"), Conditions: conds, Note: r.PostFormValue("note")})
 	}
 	a.afterRuleChange(w, r, sv, err)

@@ -84,7 +84,7 @@ Each server has a tool filter and a result redaction, both set on the server pag
 - `Redact secrets in tool results, resources and prompts` (`redact_results`, on by default, also for existing servers) replaces with `"[redacted]"` the value of the keys `access_token`, `refresh_token`, `id_token`, `token`, `account_token`, `api_key`, `apikey`, `secret`, `client_secret`, `password`, `authorization`, `icalendar_feed`, `auth_token`, `oauth_token`, `session_token`, `bearer_token`, `private_key`, `x_api_key`, `access_key`, `secret_key` and `secret_access_key` at any depth, plus the server's extra keys (`redact_keys`). Case, `-` and `_` do not matter (`accessToken` is `access_token`); the whole key must match, so `max_tokens` is left alone. It covers structured content, text that is a JSON document, the text of embedded resources, and (with a conservative pattern) `"key": "value"` pairs inside other text. Values that are null or boolean are kept.
 - Nothing is denied by default: the deny rule (for example `get_me`) must be saved on each server that needs it. Redaction is the safety net behind it, not a substitute.
 - False positives: a tool whose purpose is to return a token or a password gets `"[redacted]"` until redaction is turned off for that server; a `token` key used as a pagination cursor is redacted too; and a non-string value under a sensitive key becomes a string, which can break a tool's output schema.
-- Limits: this is a safety net, not a guarantee (a secret under another key name, or not quoted as a JSON string, is not found). Resource texts and prompt messages are redacted the same way (resource blobs are not checked); the tool filter applies to tools only.
+- Limits: this is a safety net, not a guarantee (a secret under another key name, or not quoted as a JSON string, is not found). Resource texts and prompt messages are redacted the same way (resource blobs are not checked); the tool filter applies to tools only, rules can block prompts and resources.
 
 ## Blocking single tools and single actions
 
@@ -102,6 +102,15 @@ operator in delete, delete_many
 - Values ignore case and surrounding spaces and accept `*` and `?`; argument names ignore case; numbers compare by value. A value that is an object cannot be compared, and a call whose arguments repeat a key is refused.
 - The tool stays listed; a refused call returns a tool error naming the rule (`blocked by the gateway's rule 3 (tool clickup_execute_operator when operator in delete)`). It is reported as `blocked` in the metrics and the call log.
 - Rules are enforced in the upstream pool, so they cover direct calls, lazy `call_tool` and the admin `test_tool`. A rule that cannot be read back (a hand-edited row) hides every tool of its server until it is removed.
+
+### Prompts and resources
+
+Rules block prompts and resources the same way, without conditions. In the add-rule form pick **Resources (URI)** or **Prompts**; the section also lists the prompts, resources and resource templates of a connected server with a Block button each.
+
+- A resource rule is a glob over the URI (`file:///private/*`). A resource it matches is not listed, and a read of a matching URI is refused, also when the read would go through a template. A template is hidden when the glob matches its URI template (`notes://items/{id}` is matched by `notes://items/*`).
+- A prompt rule is a glob over the upstream prompt name.
+- Refused reads and gets return a JSON-RPC error saying the item is blocked. The pool refuses them too.
+- An invalid filter or rule now hides the server's prompts and resources too, not only its tools.
 
 ### Blocking by kind
 

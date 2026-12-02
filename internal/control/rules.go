@@ -80,22 +80,30 @@ func ToolPattern(name string) string {
 	}, name)
 }
 
-// SetToolBlocked blocks one tool of a server by name, with a rule without
-// conditions, or lifts such rules for that name. Lifting removes only the
-// rules made for exactly this tool: patterns covering more tools, and the
-// server's tool filter, stay as they are.
+// SetToolBlocked blocks one tool of a server by name, see SetBlocked.
 func (s *Service) SetToolBlocked(ctx context.Context, serverID int64, tool string, blocked bool) error {
-	if strings.TrimSpace(tool) == "" {
-		return invalidf("tool name is required")
+	return s.SetBlocked(ctx, serverID, store.RuleTool, tool, blocked)
+}
+
+// SetBlocked blocks one tool, prompt or resource of a server by its name
+// (a resource by its URI), with a rule without conditions, or lifts such
+// rules for that name. Lifting removes only the rules made for exactly this
+// name: patterns covering more, and the server's tool filter, stay.
+func (s *Service) SetBlocked(ctx context.Context, serverID int64, target store.RuleTarget, name string, blocked bool) error {
+	if strings.TrimSpace(name) == "" {
+		return invalidf("a name is required")
 	}
-	pattern := ToolPattern(tool)
+	if !target.Valid() {
+		return invalidf("unknown rule target")
+	}
+	pattern := ToolPattern(name)
 	rules, err := s.ListRules(ctx, serverID)
 	if err != nil {
 		return err
 	}
 	var exact []store.Rule
 	for _, r := range rules {
-		if r.Target == store.RuleTool && r.Whole() && r.Pattern == pattern {
+		if r.Target == target && r.Whole() && r.Pattern == pattern {
 			exact = append(exact, r)
 		}
 	}
@@ -103,7 +111,7 @@ func (s *Service) SetToolBlocked(ctx context.Context, serverID int64, tool strin
 		if len(exact) > 0 {
 			return nil
 		}
-		_, err := s.AddRule(ctx, serverID, RuleInput{Target: store.RuleTool, Pattern: pattern})
+		_, err := s.AddRule(ctx, serverID, RuleInput{Target: target, Pattern: pattern})
 		return err
 	}
 	for _, r := range exact {
@@ -112,6 +120,62 @@ func (s *Service) SetToolBlocked(ctx context.Context, serverID int64, tool strin
 		}
 	}
 	return nil
+}
+
+// ItemStatus is one prompt, resource or resource template of a server as
+// the admin sees it.
+type ItemStatus struct {
+	Target  store.RuleTarget
+	Kind    string // prompt, resource or template
+	Name    string // the prompt name, the resource URI or the URI template
+	Exposed bool
+	// BlockedByRule: a rule made for exactly this name hides it.
+	BlockedByRule bool
+}
+
+type cachedCatalog interface {
+	CachedCatalog(serverID int64) (upstream.Catalog, bool)
+}
+
+// ServerItems returns the prompts, resources and resource templates of a
+// connected server, the blocked ones included. ok is false when the server
+// is not connected: unlike tools, they have no stored list.
+func (s *Service) ServerItems(ctx context.Context, serverID int64) (items []ItemStatus, ok bool, err error) {
+	sv, err := s.Store.GetServer(ctx, serverID)
+	if err != nil {
+		return nil, false, fromStore(err)
+	}
+	c, has := s.Upstreams.(cachedCatalog)
+	if !has {
+		return nil, false, nil
+	}
+	cat, ok := c.CachedCatalog(serverID)
+	if !ok {
+		return nil, false, nil
+	}
+	acc := store.NewAccess(sv)
+	exact := func(target store.RuleTarget, name string) bool {
+		p := ToolPattern(name)
+		for _, r := range sv.Rules {
+			if r.Target == target && r.Whole() && r.Pattern == p {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range cat.Prompts {
+		items = append(items, ItemStatus{Target: store.RulePrompt, Kind: "prompt", Name: p.Name,
+			Exposed: acc.PromptExposed(p.Name), BlockedByRule: exact(store.RulePrompt, p.Name)})
+	}
+	for _, r := range cat.Resources {
+		items = append(items, ItemStatus{Target: store.RuleResource, Kind: "resource", Name: r.URI,
+			Exposed: acc.ResourceExposed(r.URI), BlockedByRule: exact(store.RuleResource, r.URI)})
+	}
+	for _, t := range cat.Templates {
+		items = append(items, ItemStatus{Target: store.RuleResource, Kind: "template", Name: t.URITemplate,
+			Exposed: acc.ResourceExposed(t.URITemplate), BlockedByRule: exact(store.RuleResource, t.URITemplate)})
+	}
+	return items, true, nil
 }
 
 // ToolStatus is one tool of a server as the admin sees it: whether callers

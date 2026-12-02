@@ -19,12 +19,24 @@ import (
 // RuleTarget is what an access rule blocks.
 type RuleTarget string
 
-// RuleTool blocks the tools whose upstream name matches the rule's pattern,
-// or only some of their calls when the rule has conditions.
-const RuleTool RuleTarget = "tool"
+const (
+	// RuleTool blocks the tools whose upstream name matches the rule's
+	// pattern, or only some of their calls when the rule has conditions.
+	RuleTool RuleTarget = "tool"
+	// RuleResource blocks the resources whose URI, and the resource
+	// templates whose URI template, matches the pattern: they are not
+	// listed and reads of a matching URI are refused.
+	RuleResource RuleTarget = "resource"
+	// RulePrompt blocks the prompts whose upstream name matches the
+	// pattern.
+	RulePrompt RuleTarget = "prompt"
+)
 
 // Valid reports whether t is a known target.
-func (t RuleTarget) Valid() bool { return t == RuleTool }
+func (t RuleTarget) Valid() bool { return t == RuleTool || t == RuleResource || t == RulePrompt }
+
+// MaxResourcePatternLen is the longest resource URI pattern.
+const MaxResourcePatternLen = 512
 
 // Limits of access rules.
 const (
@@ -82,8 +94,15 @@ func (r *Rule) Validate() error {
 	if !r.Target.Valid() {
 		return invalid("rule target %q is not supported", r.Target)
 	}
-	if err := ValidateToolPatterns("rule", []string{r.Pattern}); err != nil {
+	if r.Target == RuleResource {
+		if err := validateResourcePattern(r.Pattern); err != nil {
+			return err
+		}
+	} else if err := ValidateToolPatterns("rule", []string{r.Pattern}); err != nil {
 		return err
+	}
+	if r.Target != RuleTool && len(r.Conditions) > 0 {
+		return invalid("argument conditions are supported for tool rules only")
 	}
 	if len(r.Conditions) > MaxRuleConditions {
 		return invalid("a rule has at most %d conditions", MaxRuleConditions)
@@ -95,6 +114,22 @@ func (r *Rule) Validate() error {
 	}
 	if len(r.Note) > MaxRuleNoteLen || strings.IndexFunc(r.Note, unicode.IsControl) >= 0 {
 		return invalid("rule note must be at most %d bytes without control characters", MaxRuleNoteLen)
+	}
+	return nil
+}
+
+// validateResourcePattern is ValidateToolPatterns for one URI pattern,
+// which may be longer.
+func validateResourcePattern(p string) error {
+	switch {
+	case p == "":
+		return invalid("resource pattern is empty")
+	case len(p) > MaxResourcePatternLen:
+		return invalid("resource pattern is %d bytes, at most %d are allowed", len(p), MaxResourcePatternLen)
+	case strings.IndexFunc(p, unicode.IsSpace) >= 0 || strings.IndexFunc(p, unicode.IsControl) >= 0:
+		return invalid("resource pattern %q contains whitespace or control characters", p)
+	case strings.ContainsAny(p, `[]\`):
+		return invalid("resource pattern %q: character classes and escapes are not supported, use * and ?", p)
 	}
 	return nil
 }
@@ -482,6 +517,29 @@ func (a *Access) ToolExposed(name string) bool {
 		}
 	}
 	return true
+}
+
+// matchWhole reports whether a rule without conditions of the target
+// matches the name.
+func (a *Access) matchWhole(target RuleTarget, name string) bool {
+	for i := range a.rules {
+		r := &a.rules[i]
+		if r.Target == target && r.Whole() && MatchTool(r.Pattern, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// PromptExposed reports whether a prompt is listed and may be got.
+func (a *Access) PromptExposed(name string) bool {
+	return a.Valid() && !a.matchWhole(RulePrompt, name)
+}
+
+// ResourceExposed reports whether a resource URI, or a resource template's
+// URI template, is listed and may be read.
+func (a *Access) ResourceExposed(uri string) bool {
+	return a.Valid() && !a.matchWhole(RuleResource, uri)
 }
 
 // KindActive reports whether the server hides tools by kind, so a caller

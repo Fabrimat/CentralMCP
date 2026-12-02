@@ -238,3 +238,28 @@ func TestKindAllows(t *testing.T) {
 		t.Fatal("an invalid kind setting did not fail closed")
 	}
 }
+
+func TestPromptAndResourceRules(t *testing.T) {
+	a := NewAccess(&Server{Rules: []Rule{{Target: RulePrompt, Pattern: "secret_*"}, {Target: RuleResource, Pattern: "file:///private/*"}}})
+	if a.PromptExposed("secret_x") || !a.PromptExposed("greet") || a.ResourceExposed("file:///private/a") || !a.ResourceExposed("file:///pub") {
+		t.Fatal("prompt and resource rules")
+	}
+	if !a.ToolExposed("secret_x") {
+		t.Fatal("a prompt rule hid a tool")
+	}
+	for _, bad := range []Rule{
+		{Target: RuleResource, Pattern: "x", Conditions: []Condition{{Path: "a", Values: []string{"b"}}}},
+		{Target: RuleResource, Pattern: strings.Repeat("a", MaxResourcePatternLen+1)},
+		{Target: RulePrompt, Pattern: "a b"},
+	} {
+		if bad.Validate() == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+	if (&Rule{Target: RuleResource, Pattern: "https://x.test/" + strings.Repeat("a", 300)}).Validate() != nil {
+		t.Fatal("a long URI pattern was refused")
+	}
+	if NewAccess(&Server{Rules: []Rule{{Target: RuleTool, Pattern: "x", corrupt: true}}}).ResourceExposed("y") {
+		t.Fatal("a corrupt rule did not hide resources")
+	}
+}

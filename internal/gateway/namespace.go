@@ -362,6 +362,9 @@ func (ns *namespace) reconcile() {
 		}
 		cat, _ := ns.g.pool.CachedCatalog(m.id)
 		for _, pr := range cat.Prompts {
+			if !m.access.PromptExposed(pr.Name) {
+				continue
+			}
 			exposed := *pr
 			exposed.Name = m.name + ToolSeparator + pr.Name
 			h := ns.promptHandler(m.id, pr.Name)
@@ -369,12 +372,18 @@ func (ns *namespace) reconcile() {
 				add: func() error { return safely(func() { ns.server.AddPrompt(&exposed, h) }) }}, &exposed)
 		}
 		for _, r := range cat.Resources {
+			if !m.access.ResourceExposed(r.URI) {
+				continue
+			}
 			exposed := *r
 			h := ns.resourceHandler(m.id)
 			put(want{kind: "resource", name: exposed.URI, serverID: m.id,
 				add: func() error { return safely(func() { ns.server.AddResource(&exposed, h) }) }}, &exposed)
 		}
 		for _, tpl := range cat.Templates {
+			if !m.access.ResourceExposed(tpl.URITemplate) {
+				continue
+			}
 			// Two members' templates whose literal prefixes (the text
 			// before the first expression) overlap could both match one
 			// URI: the first member keeps it.
@@ -494,6 +503,12 @@ func upstreamError(ctx context.Context, err error) error {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	switch {
+	case errors.Is(err, upstream.ErrPromptBlocked):
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "this prompt is blocked by the gateway's configuration"}
+	case errors.Is(err, upstream.ErrResourceBlocked):
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "this resource is blocked by the gateway's configuration"}
 	}
 	var rpcErr *jsonrpc.Error
 	if !unreachable(err) && errors.As(err, &rpcErr) {

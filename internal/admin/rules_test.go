@@ -99,3 +99,28 @@ func TestKindSwitchForm(t *testing.T) {
 		t.Fatalf("bogus kind: %d", resp.StatusCode)
 	}
 }
+
+func TestPromptAndResourceRulesForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	sv := &store.Server{Name: "r", URL: "https://r.test/mcp", Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true}
+	if err := e.store().CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	path := "/admin/servers/" + itoa(sv.ID)
+	_, body := e.get(path)
+	if !strings.Contains(body, `<option value="resource">`) || !strings.Contains(body, "Prompts and resources are listed while the server is connected") {
+		t.Fatalf("page: %s", body)
+	}
+	e.post(path+"/rules", url.Values{"target": {"resource"}, "pattern": {"file:///private/*"}})
+	e.post(path+"/tools/block", url.Values{"target": {"prompt"}, "tool": {"secret"}, "blocked": {"1"}})
+	got, _ := e.store().GetServer(ctx, sv.ID)
+	if len(got.Rules) != 2 || got.Rules[0].Target != store.RuleResource || got.Rules[1].Target != store.RulePrompt {
+		t.Fatalf("rules = %+v", got.Rules)
+	}
+	resp, _ := e.post(path+"/rules", url.Values{"target": {"prompt"}, "pattern": {"x"}, "conditions": {"a in b"}})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("conditions on a prompt rule: %d", resp.StatusCode)
+	}
+}

@@ -16,8 +16,8 @@ type conditionInfo struct {
 
 type ruleInfo struct {
 	ID         int64           `json:"id"`
-	Target     string          `json:"target" jsonschema:"tool"`
-	Pattern    string          `json:"pattern" jsonschema:"glob over upstream tool names"`
+	Target     string          `json:"target" jsonschema:"tool, resource or prompt"`
+	Pattern    string          `json:"pattern" jsonschema:"glob over upstream tool or prompt names, or resource URIs"`
 	Conditions []conditionInfo `json:"conditions,omitempty" jsonschema:"all must hold for a call to be refused; none: the tool is blocked and hidden"`
 	Note       string          `json:"note,omitempty"`
 	Corrupt    bool            `json:"corrupt,omitempty" jsonschema:"the stored rule is unreadable: every tool of the server is hidden until it is removed"`
@@ -41,7 +41,8 @@ type rulesOut struct {
 
 type addRuleIn struct {
 	Server     string          `json:"server" jsonschema:"the server name"`
-	Tool       string          `json:"tool" jsonschema:"glob over upstream tool names (without the server prefix), e.g. clickup_execute_operator or delete_*"`
+	Target     string          `json:"target,omitempty" jsonschema:"tool (default), resource or prompt"`
+	Tool       string          `json:"tool" jsonschema:"glob over upstream tool or prompt names (without the server prefix), e.g. clickup_execute_operator or delete_*, or over resource URIs (templates match by their URI template)"`
 	Conditions []conditionInfo `json:"conditions,omitempty" jsonschema:"argument conditions, all of which must hold for a call to be refused. Omit to block the tool outright, which also hides it"`
 	Note       string          `json:"note,omitempty" jsonschema:"why the rule exists"`
 }
@@ -59,7 +60,7 @@ type setToolBlockedIn struct {
 
 func (h *Handler) registerRuleTools() {
 	tool(h, "list_rules",
-		"List a server's access rules: tools blocked outright, and tool calls refused when their arguments match (for example one operation of a tool that runs many).",
+		"List a server's access rules: tools, prompts and resources blocked outright, and tool calls refused when their arguments match (for example one operation of a tool that runs many).",
 		true, func(ctx context.Context, in serverNameIn) (rulesOut, string, error) {
 			sv, err := h.svc.ServerByName(ctx, in.Server)
 			if err != nil {
@@ -77,13 +78,17 @@ func (h *Handler) registerRuleTools() {
 		})
 
 	tool(h, "add_rule",
-		"Add an access rule to a server. Without conditions the matching tools are blocked and hidden. With conditions, a call to a matching tool is refused when every condition holds on its arguments; the tool stays listed. Example: tool clickup_execute_operator, conditions [{path: operator, values: [delete, delete_many]}].",
+		"Add an access rule to a server. target is tool (default), resource (URI glob; templates match by their URI template) or prompt. Without conditions the matching items are blocked and hidden. With conditions, a call to a matching tool is refused when every condition holds on its arguments; the tool stays listed. Example: tool clickup_execute_operator, conditions [{path: operator, values: [delete, delete_many]}].",
 		false, func(ctx context.Context, in addRuleIn) (ruleInfo, string, error) {
 			sv, err := h.svc.ServerByName(ctx, in.Server)
 			if err != nil {
 				return ruleInfo{}, "", err
 			}
-			ri := control.RuleInput{Target: store.RuleTool, Pattern: in.Tool, Note: in.Note}
+			target := store.RuleTarget(in.Target)
+			if target == "" {
+				target = store.RuleTool
+			}
+			ri := control.RuleInput{Target: target, Pattern: in.Tool, Note: in.Note}
 			for _, c := range in.Conditions {
 				ri.Conditions = append(ri.Conditions, store.Condition{Path: c.Path, NotIn: c.NotIn, Values: c.Values})
 			}

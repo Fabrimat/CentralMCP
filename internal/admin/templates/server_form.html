@@ -105,6 +105,35 @@
   <p class="hint">The tool list is not known yet: use Check now to connect the server.</p>
   {{end}}
 
+  <h3>Prompts and resources</h3>
+  {{if $s.ItemsKnown}}{{if $s.Items}}
+  <table class="list">
+    <thead><tr><th>Name or URI</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+    {{range $s.Items}}
+    <tr>
+      <td><span class="hint">{{.Kind}}</span> <code>{{.Name}}</code></td>
+      <td>{{if .Exposed}}<span class="badge state-ok">allowed</span>{{else}}<span class="badge state-disabled">hidden</span>{{end}}</td>
+      <td>
+        {{if .BlockedByRule}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/tools/block">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="target" value="{{.Target}}"><input type="hidden" name="tool" value="{{.Name}}"><input type="hidden" name="blocked" value="0">
+          <button type="submit" class="secondary">Unblock</button>
+        </form>
+        {{else if .Exposed}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/tools/block">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="target" value="{{.Target}}"><input type="hidden" name="tool" value="{{.Name}}"><input type="hidden" name="blocked" value="1">
+          <button type="submit" class="danger">Block</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="hint">This server offers no prompts or resources.</p>{{end}}
+  {{else}}<p class="hint">Prompts and resources are listed while the server is connected. Rules for them can be added below at any time.</p>{{end}}
+
   <h3>Rules</h3>
   {{if $s.Rules}}
   <table class="list">
@@ -130,12 +159,18 @@
 
   <form method="post" action="/admin/servers/{{$s.ID}}/rules" class="form">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
-    <label for="rule_pattern">Tool</label>
-    <input id="rule_pattern" name="pattern" required maxlength="128" autocomplete="off" placeholder="clickup_execute_operator">
-    <p class="hint">The upstream tool name, without the server prefix; <code>*</code> and <code>?</code> match several.</p>
+    <label for="rule_target">Blocks</label>
+    <select id="rule_target" name="target">
+      <option value="tool" selected>Tools</option>
+      <option value="resource">Resources (URI)</option>
+      <option value="prompt">Prompts</option>
+    </select>
+    <label for="rule_pattern">Name</label>
+    <input id="rule_pattern" name="pattern" required maxlength="512" autocomplete="off" placeholder="clickup_execute_operator">
+    <p class="hint">The upstream tool or prompt name without the server prefix, or a resource URI (a resource template is matched by its URI template); <code>*</code> and <code>?</code> match several.</p>
     <label for="rule_conditions">Block only calls where (optional)</label>
     <textarea id="rule_conditions" name="conditions" rows="3" autocomplete="off" placeholder="model in automation&#10;operator in delete, delete_many"></textarea>
-    <p class="hint">One condition per line, all must hold: <code>argument in value, value</code> blocks those values; <code>argument not in value, value</code> allows only those values and blocks the rest, a missing argument included. Nested arguments are written <code>body.type</code>. Values ignore case and accept <code>*</code>. Empty blocks the whole tool.</p>
+    <p class="hint">Tools only. One condition per line, all must hold: <code>argument in value, value</code> blocks those values; <code>argument not in value, value</code> allows only those values and blocks the rest, a missing argument included. Nested arguments are written <code>body.type</code>. Values ignore case and accept <code>*</code>. Empty blocks the whole tool.</p>
     <label for="rule_note">Note</label>
     <input id="rule_note" name="note" maxlength="200" autocomplete="off" placeholder="why">
     <div class="buttons"><button type="submit">Add rule</button></div>

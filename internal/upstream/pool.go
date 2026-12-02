@@ -229,6 +229,12 @@ func (p *Pool) CachedCatalog(serverID int64) (Catalog, bool) {
 // GetPrompt gets a prompt from a server, with the same error handling as
 // CallTool.
 func (p *Pool) GetPrompt(ctx context.Context, serverID int64, params *mcp.GetPromptParams) (*mcp.GetPromptResult, error) {
+	if pol := p.toolPolicy(serverID); pol == nil || !pol.access.PromptExposed(params.Name) {
+		if pol == nil {
+			return nil, ErrUnknownServer
+		}
+		return nil, ErrPromptBlocked
+	}
 	var res *mcp.GetPromptResult
 	err := p.do(ctx, serverID, func(cs *mcp.ClientSession) (err error) {
 		res, err = cs.GetPrompt(ctx, params)
@@ -245,6 +251,12 @@ func (p *Pool) GetPrompt(ctx context.Context, serverID int64, params *mcp.GetPro
 // ReadResource reads a resource from a server, with the same error
 // handling as CallTool.
 func (p *Pool) ReadResource(ctx context.Context, serverID int64, params *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
+	if pol := p.toolPolicy(serverID); pol == nil || !pol.access.ResourceExposed(params.URI) {
+		if pol == nil {
+			return nil, ErrUnknownServer
+		}
+		return nil, ErrResourceBlocked
+	}
 	var res *mcp.ReadResourceResult
 	err := p.do(ctx, serverID, func(cs *mcp.ClientSession) (err error) {
 		res, err = cs.ReadResource(ctx, params)

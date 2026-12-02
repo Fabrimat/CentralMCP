@@ -782,6 +782,13 @@ func TestRuleToolsThroughMCP(t *testing.T) {
 		t.Fatalf("rules = %+v", list.Rules)
 	}
 	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "a b"})
+	var pr ruleInfo
+	ok(t, cs, "add_rule", map[string]any{"server": "cu", "target": "resource", "tool": "file:///private/*"}, &pr)
+	if pr.Target != "resource" {
+		t.Fatalf("resource rule %+v", pr)
+	}
+	ok(t, cs, "remove_rule", map[string]any{"server": "cu", "id": pr.ID}, nil)
+	fails(t, cs, "add_rule", map[string]any{"server": "cu", "target": "nope", "tool": "x"})
 	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "x", "conditions": []any{map[string]any{"path": "", "values": []string{"a"}}}})
 	fails(t, cs, "remove_rule", map[string]any{"server": "cu", "id": 999})
 	ok(t, cs, "set_tool_blocked", map[string]any{"server": "cu", "tool": "get_me", "blocked": false}, nil)
