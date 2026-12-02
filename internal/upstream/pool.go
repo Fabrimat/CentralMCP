@@ -35,6 +35,11 @@ type Options struct {
 	// MinBackoff and MaxBackoff bound the reconnect delay. Defaults 1s and
 	// 5m.
 	MinBackoff, MaxBackoff time.Duration
+	// StableAfter is how long a session must last to count as healthy.
+	// Sessions that keep ending sooner double the reconnect delay each time
+	// instead of starting again from MinBackoff, up to MaxLossBackoff.
+	// Defaults 30s and 30s.
+	StableAfter, MaxLossBackoff time.Duration
 	// DownAfter is how many consecutive failed reconnects turn a degraded
 	// server into down. Default 3.
 	DownAfter int
@@ -146,6 +151,12 @@ func New(opts Options) *Pool {
 	}
 	if opts.MaxBackoff < opts.MinBackoff {
 		opts.MaxBackoff = max(5*time.Minute, opts.MinBackoff)
+	}
+	if opts.StableAfter <= 0 {
+		opts.StableAfter = 30 * time.Second
+	}
+	if opts.MaxLossBackoff < opts.MinBackoff {
+		opts.MaxLossBackoff = max(30*time.Second, opts.MinBackoff)
 	}
 	if opts.DownAfter <= 0 {
 		opts.DownAfter = 3
