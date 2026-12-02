@@ -53,6 +53,9 @@ type Reloader = control.Reloader
 // Options configures the admin UI.
 type Options struct {
 	Password string
+	// PasswordHash is a bcrypt hash of the password, used instead of
+	// Password when set.
+	PasswordHash string
 	// PublicURL is shown as the base of namespace endpoints.
 	PublicURL string
 	Version   string
@@ -97,8 +100,8 @@ type Admin struct {
 
 // New returns the admin UI. Mount it at "/admin/".
 func New(st Store, ups Upstreams, rl Reloader, opts Options) (*Admin, error) {
-	if opts.Password == "" {
-		return nil, errors.New("admin: a password is required")
+	if opts.Password == "" && opts.PasswordHash == "" {
+		return nil, errors.New("admin: a password or a password hash is required")
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()

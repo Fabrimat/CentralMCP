@@ -43,7 +43,8 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | `CENTRALMCP_TS_LOG_UPLOAD` | `false` | `true` lets the Tailscale node upload its logs to Tailscale's log service. Off by default; a tailnet with network flow logs enabled refuses a node that does not upload, so set it to `true` there |
 | `CENTRALMCP_TS_FUNNEL` | `false` | `true` exposes only `/oauth/callback` and `/oauth/client-metadata.json` to the internet through Tailscale Funnel. Needs `CENTRALMCP_TS_ENABLE=true` |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64 (surrounding whitespace, such as the newline of a secret file, is ignored). Encrypts stored secrets |
-| `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
+| `CENTRALMCP_ADMIN_PASSWORD` | required, or the hash below | Admin UI password |
+| `CENTRALMCP_ADMIN_PASSWORD_HASH` | unset | bcrypt hash of the admin password, instead of `CENTRALMCP_ADMIN_PASSWORD` (not both). Make it with `echo 'the password' \| docker run -i --rm centralmcp hash-password` (or `centralmcp hash-password`, which reads one line from standard input). It keeps the password itself out of the environment, `docker inspect` and env files; it does not protect the database. |
 
 Settings that are accepted but have no effect or look like a mistake (`CENTRALMCP_OAUTH_CIMD` with an http public URL, `CENTRALMCP_TS_*` without `CENTRALMCP_TS_ENABLE=true`, a public URL with a query, fragment or user name) are logged as warnings at start, by name only.
 
@@ -134,7 +135,7 @@ An agent holding an admin key (admin MCP endpoint) or running `centralmcp apply`
 
 Refusals return an error saying it must be done in the admin UI, and are logged at warning level (`permission change refused`, with the action and the caller). `centralmcp apply` applies the other changes, prints `SKIPPED (locked): ...` for each refused one and exits with an error; its dry run does not check locks. `centralmcp export`, `list_rules` and `get_server` show the lock state.
 
-What a person is: a request with the admin UI session cookie, which needs `CENTRALMCP_ADMIN_PASSWORD`. Anything that can read that password, or the database and the secret key on the host (for example through `docker exec` or the Docker volume), can bypass every lock. Locks protect against agents that only hold MCP or admin keys, not against agents with a shell on the host.
+What a person is: a request with the admin UI session cookie, which needs the admin password. Anything that can read that password (set `CENTRALMCP_ADMIN_PASSWORD_HASH` instead so the environment holds only a hash), or the database and the secret key on the host (for example through `docker exec` or the Docker volume), can bypass every lock. Locks protect against agents that only hold MCP or admin keys, not against agents with a shell on the host.
 
 ## Admin MCP endpoint
 

@@ -59,6 +59,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
+		if err := hashPassword(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "import-metamcp" {
 		if err := importMetaMCP(os.Args[2:]); err != nil {
 			logger.Error("import failed", "err", err)
@@ -192,6 +199,7 @@ func run() error {
 
 	adminUI, err := admin.New(db, pool, gw, admin.Options{
 		Password:         cfg.AdminPassword,
+		PasswordHash:     cfg.AdminPasswordHash,
 		PublicURL:        cfg.PublicURL.String(),
 		Version:          version,
 		OAuth:            tokens,
