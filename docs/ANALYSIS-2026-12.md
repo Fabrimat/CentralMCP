@@ -106,8 +106,8 @@ day, M a few days.
 
 ### Pull requests
 
-Each is based on `feat/tool-filter` (#14) and independent of the others;
-they merge together without conflicts.
+Each is based on `feat/tool-filter` (#14) and independent of the others,
+except #31, which is stacked on #30. They merge together without conflicts.
 
 | Proposal | Pull request |
 | --- | --- |
@@ -120,8 +120,17 @@ they merge together without conflicts.
 | P7 | #22 |
 | P8 | #24 |
 | P9 | #23 |
+| P10 | #25 |
+| P11 | #26 |
+| P12 | #29 |
+| P13 | #27 |
+| P14 | #28 |
+| Direction 3: metrics endpoint | #30 |
+| Direction 1: tool call log and usage view | #31 (stacked on #30) |
+| Direction 2: configuration as code | #32 |
 
-P10 to P14 are not done yet.
+Direction 4 (inbound OAuth for clients) is not started: it is a new
+security surface and a stated non-goal of v1.
 
 ### New directions
 
@@ -159,4 +168,5 @@ P10 to P14 are not done yet.
 - Associated data and a format version for sealed secrets (finding 21).
 - Hardening defaults in `compose.example.yml` (loopback port binding,
   read-only root, dropped capabilities), which change how the example runs.
-- The new directions above.
+- Inbound OAuth for clients (direction 4).
+- Storing tool call arguments or results in the call log (#31 stores metadata only; payloads need redaction, sealing at rest and a size cap).
