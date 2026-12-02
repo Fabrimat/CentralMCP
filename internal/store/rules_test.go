@@ -270,6 +270,8 @@ func TestResourceRuleSpellings(t *testing.T) {
 		"file:///private/a", "FILE:///private/a", "file:///pub/../private/a", "file:///./private/a",
 		"file:///%70rivate/a", "file:///private%2Fa", "file:///pub/%2e%2e/private/a", "notes://HOST/secret",
 		"notes://host/x/../secret", "file:///priv%00ate/a", "%zz",
+		"file:/private/a", "file:private/a", "file://localhost/private/a", "file://LOCALHOST/private/a",
+		"file:///private\\a", "file:%2Fprivate/a",
 	} {
 		if a.ResourceExposed(uri) {
 			t.Errorf("%s is exposed", uri)
@@ -286,5 +288,22 @@ func TestResourceRuleSpellings(t *testing.T) {
 	}
 	if got, ok := CanonicalURI("Notes://Host/a/./b/../c?x=1"); !ok || got != "notes://host/a/c?x=1" {
 		t.Fatalf("canonical = %q %v", got, ok)
+	}
+	if got, ok := CanonicalURI("urn:x:%41"); ok {
+		t.Fatalf("an opaque URI with an escape was accepted: %q", got)
+	}
+	o := NewAccess(&Server{Rules: []Rule{{Target: RuleResource, Pattern: "urn:secret:*"}}})
+	if o.ResourceExposed("URN:secret:a") || o.ResourceExposed("urn:secret%3Aa") || !o.ResourceExposed("urn:public:a") {
+		t.Fatal("opaque URIs")
+	}
+	for _, bad := range []string{"FILE:///x", "file:/x", "file://host/x", "notes://Host/x", "file:///a/../b", "file:///a%20b"} {
+		if (&Rule{Target: RuleResource, Pattern: bad}).Validate() == nil {
+			t.Errorf("pattern %q accepted", bad)
+		}
+	}
+	for _, good := range []string{"file:///x/*", "notes://host/*", "*secret*", "urn:a:*"} {
+		if err := (&Rule{Target: RuleResource, Pattern: good}).Validate(); err != nil {
+			t.Errorf("pattern %q refused: %v", good, err)
+		}
 	}
 }

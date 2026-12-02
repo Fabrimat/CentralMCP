@@ -133,7 +133,7 @@ func validateResourcePattern(p string) error {
 	case strings.ContainsAny(p, `[]\`):
 		return invalid("resource pattern %q: character classes and escapes are not supported, use * and ?", p)
 	}
-	return nil
+	return validateResourceSpelling(p)
 }
 
 func (c Condition) validate() error {
@@ -562,52 +562,97 @@ func (a *Access) ResourceExposed(uri string) bool {
 }
 
 // CanonicalURI is one spelling of a resource URI: scheme and host in lower
-// case, the path percent-decoded and cleaned of "." and ".." segments, the
-// query and fragment as they are. ok is false for a URI that does not
-// parse, or whose path decodes to a '/' or a control character that was
-// encoded: such spellings exist to slip past patterns.
+// case, a file URI always as file:///path (an empty or localhost host, one
+// slash or none), the path percent-decoded and cleaned of "." and ".."
+// segments, the query and fragment as they are. ok is false for a URI that
+// does not parse, whose path encodes a '/', a '\' or a control character,
+// or that is opaque (no "//" or "/" after the scheme) and holds a '%':
+// such spellings exist to slip past patterns.
 func CanonicalURI(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "", false
 	}
-	if u.Opaque != "" {
-		// mailto:x, urn:a:b: no path to clean.
-		return strings.ToLower(u.Scheme) + ":" + u.Opaque, true
+	scheme := strings.ToLower(u.Scheme)
+	if u.Opaque != "" && scheme != "file" {
+		if strings.Contains(u.Opaque, "%") || strings.IndexFunc(u.Opaque, unicode.IsControl) >= 0 {
+			return "", false
+		}
+		return scheme + ":" + u.Opaque + suffix(u), true
 	}
 	esc := u.EscapedPath()
+	if u.Opaque != "" { // file:x
+		esc = "/" + u.Opaque
+	}
 	if lower := strings.ToLower(esc); strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
 		return "", false
 	}
 	p, err := url.PathUnescape(esc)
-	if err != nil || strings.IndexFunc(p, unicode.IsControl) >= 0 {
+	if err != nil || strings.IndexFunc(p, unicode.IsControl) >= 0 || strings.Contains(p, `\`) {
 		return "", false
 	}
 	if p != "" {
 		trailing := strings.HasSuffix(p, "/") && p != "/"
-		p = path.Clean("/" + strings.TrimPrefix(p, "/"))
-		if !strings.HasPrefix(u.EscapedPath(), "/") && u.Host == "" && !strings.HasPrefix(raw, u.Scheme+":/") {
-			p = strings.TrimPrefix(p, "/")
-		}
+		p = path.Clean("/" + p)
 		if trailing && p != "/" {
 			p += "/"
 		}
 	}
-	var b strings.Builder
-	if u.Scheme != "" {
-		b.WriteString(strings.ToLower(u.Scheme) + ":")
+	host := strings.ToLower(u.Host)
+	if scheme == "file" && host == "localhost" {
+		host = ""
 	}
-	if u.Host != "" || strings.HasPrefix(raw[len(u.Scheme):], "://") {
-		b.WriteString("//" + strings.ToLower(u.Host))
+	var b strings.Builder
+	if scheme != "" {
+		b.WriteString(scheme + ":")
+	}
+	if host != "" || scheme == "file" || strings.HasPrefix(raw[len(u.Scheme):], "://") {
+		b.WriteString("//" + host)
 	}
 	b.WriteString(p)
+	b.WriteString(suffix(u))
+	return b.String(), true
+}
+
+func suffix(u *url.URL) string {
+	s := ""
 	if u.RawQuery != "" || u.ForceQuery {
-		b.WriteString("?" + u.RawQuery)
+		s += "?" + u.RawQuery
 	}
 	if u.Fragment != "" {
-		b.WriteString("#" + u.Fragment)
+		s += "#" + u.Fragment
 	}
-	return b.String(), true
+	return s
+}
+
+// validateResourceSpelling refuses a resource pattern that is not written
+// the way CanonicalURI spells URIs, which it is matched against: with a '%',
+// a "." or ".." segment, an upper-case scheme or host, or a file URI not of
+// the form file:///path.
+func validateResourceSpelling(p string) error {
+	bad := func() error {
+		return invalid("resource pattern %q: write it as the gateway spells URIs: lower-case scheme and host, no %%-escapes, no . or .. segments, file:///path for files", p)
+	}
+	if strings.Contains(p, "%") || strings.Contains(p, "/./") || strings.Contains(p, "/../") ||
+		strings.HasSuffix(p, "/.") || strings.HasSuffix(p, "/..") {
+		return bad()
+	}
+	scheme, rest, ok := strings.Cut(p, ":")
+	if !ok {
+		return nil
+	}
+	if scheme != strings.ToLower(scheme) {
+		return bad()
+	}
+	if strings.EqualFold(scheme, "file") && !strings.HasPrefix(rest, "///") && !strings.HasPrefix(rest, "*") {
+		return bad()
+	}
+	if host, ok := strings.CutPrefix(rest, "//"); ok {
+		if h, _, _ := strings.Cut(host, "/"); h != strings.ToLower(h) {
+			return bad()
+		}
+	}
+	return nil
 }
 
 // KindActive reports whether the server hides tools by kind, so a caller
