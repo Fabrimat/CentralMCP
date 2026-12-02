@@ -26,7 +26,7 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | --- | --- | --- |
 | `CENTRALMCP_ADDR` | `:8080` | Listen address |
 | `CENTRALMCP_DATA_DIR` | `/data` | SQLite database directory |
-| `CENTRALMCP_PUBLIC_URL` | `http://localhost:8080` | External base URL; OAuth providers redirect to `<PUBLIC_URL>/oauth/callback`. A path is allowed; a query, a fragment or a user name breaks OAuth redirects and is warned about at start |
+| `CENTRALMCP_PUBLIC_URL` | `http://localhost:8080` | External base URL; OAuth providers redirect to `<PUBLIC_URL>/oauth/callback`. A path is allowed; a query or a fragment breaks OAuth redirects and is warned about at start; a user name or password is dropped, with a warning |
 | `CENTRALMCP_LAZY_CONNECT` | `false` | `true` opens upstream sessions on first use instead of when a server is added or changed |
 | `CENTRALMCP_WEBHOOK_URL` | unset | Optional. Receives a JSON POST when a server has been down for `CENTRALMCP_WEBHOOK_AFTER` and when it recovers. Treated as a secret: never logged or shown |
 | `CENTRALMCP_WEBHOOK_AFTER` | `5m` | How long a server must stay down before the webhook is called |

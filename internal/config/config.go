@@ -148,7 +148,10 @@ func load(getenv func(string) string) (*Config, error) {
 		// such a URL, and must keep starting. The URL is not quoted, since
 		// user info may hold a password.
 		if publicURL.User != nil {
-			cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_PUBLIC_URL contains a user name or password: it is sent to OAuth providers in every redirect URI; remove it")
+			// Dropped, so it is never logged, sent in a webhook or put in a
+			// redirect URI.
+			publicURL.User = nil
+			cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_PUBLIC_URL contains a user name or password: it is ignored; remove it")
 		}
 		if publicURL.RawQuery != "" || publicURL.ForceQuery || publicURL.Fragment != "" {
 			// Paths are appended to it (/oauth/callback), which a query or

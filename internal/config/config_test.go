@@ -256,6 +256,9 @@ func TestLoadPublicURLShape(t *testing.T) {
 		if strings.Contains(got, "hunter2") {
 			t.Errorf("a warning shows the password: %q", got)
 		}
+		if cfg.PublicURL.User != nil || strings.Contains(cfg.OAuthRedirectURI(), "hunter2") {
+			t.Errorf("%q: user info kept in %q", raw, cfg.PublicURL)
+		}
 	}
 }
 
