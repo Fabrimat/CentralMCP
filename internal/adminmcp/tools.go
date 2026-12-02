@@ -219,38 +219,42 @@ func (h *Handler) serverInfo(ctx context.Context, sv *store.Server, hl upstream.
 }
 
 type serverConfig struct {
-	HasBearer        bool              `json:"has_bearer" jsonschema:"whether a static bearer token is stored"`
-	HeaderNames      []string          `json:"header_names" jsonschema:"names of the stored static headers (values are never returned)"`
-	HasClientSecret  bool              `json:"has_client_secret" jsonschema:"whether an OAuth client secret is stored"`
-	OAuthClientID    string            `json:"oauth_client_id,omitempty"`
-	OAuthScopes      string            `json:"oauth_scopes,omitempty"`
-	OAuthRedirectURI string            `json:"oauth_redirect_uri,omitempty"`
-	AuthorizeParams  map[string]string `json:"oauth_authorize_params,omitempty"`
-	ToolsAllow       []string          `json:"tools_allow" jsonschema:"glob patterns over upstream tool names; empty means every tool is allowed"`
-	ToolsDeny        []string          `json:"tools_deny" jsonschema:"glob patterns, applied after tools_allow; matching tools are hidden and their calls fail"`
-	BlockKind        string            `json:"block_kind" jsonschema:"\"\", destructive or write: tools hidden by their annotations"`
-	KindExcept       []string          `json:"kind_except" jsonschema:"globs the kind switch leaves alone"`
-	RedactResults    bool              `json:"redact_results" jsonschema:"whether values of sensitive keys in tool results, resource contents and prompt messages are replaced with [redacted]"`
-	RedactKeys       []string          `json:"redact_keys" jsonschema:"extra key names redacted besides the built-in ones"`
-	OAuthConnected   *bool             `json:"oauth_connected,omitempty" jsonschema:"for oauth servers: whether tokens are stored for the current URL"`
-	OAuthExpiresAt   string            `json:"oauth_token_expires_at,omitempty"`
+	HasBearer         bool              `json:"has_bearer" jsonschema:"whether a static bearer token is stored"`
+	HeaderNames       []string          `json:"header_names" jsonschema:"names of the stored static headers (values are never returned)"`
+	HasClientSecret   bool              `json:"has_client_secret" jsonschema:"whether an OAuth client secret is stored"`
+	OAuthClientID     string            `json:"oauth_client_id,omitempty"`
+	OAuthScopes       string            `json:"oauth_scopes,omitempty"`
+	OAuthRedirectURI  string            `json:"oauth_redirect_uri,omitempty"`
+	OAuthAllowPrivate bool              `json:"oauth_allow_private,omitempty"`
+	AuthorizeParams   map[string]string `json:"oauth_authorize_params,omitempty"`
+	ToolsAllow        []string          `json:"tools_allow" jsonschema:"glob patterns over upstream tool names; empty means every tool is allowed"`
+	ToolsDeny         []string          `json:"tools_deny" jsonschema:"glob patterns, applied after tools_allow; matching tools are hidden and their calls fail"`
+	BlockKind         string            `json:"block_kind" jsonschema:"\"\", destructive or write: tools hidden by their annotations"`
+	KindExcept        []string          `json:"kind_except" jsonschema:"globs the kind switch leaves alone"`
+	KindLocked        bool              `json:"kind_locked" jsonschema:"the kind switch is locked: only a person in the admin UI can change it"`
+	RedactResults     bool              `json:"redact_results" jsonschema:"whether values of sensitive keys in tool results, resource contents and prompt messages are replaced with [redacted]"`
+	RedactKeys        []string          `json:"redact_keys" jsonschema:"extra key names redacted besides the built-in ones"`
+	OAuthConnected    *bool             `json:"oauth_connected,omitempty" jsonschema:"for oauth servers: whether tokens are stored for the current URL"`
+	OAuthExpiresAt    string            `json:"oauth_token_expires_at,omitempty"`
 }
 
 func (h *Handler) serverConfig(ctx context.Context, sv *store.Server) serverConfig {
 	c := serverConfig{
-		HasBearer:        sv.StaticBearer != "",
-		HeaderNames:      []string{},
-		HasClientSecret:  sv.OAuthClientSecret != "",
-		OAuthClientID:    sv.OAuthClientID,
-		OAuthScopes:      sv.OAuthScopes,
-		OAuthRedirectURI: sv.OAuthRedirectURI,
-		AuthorizeParams:  sv.OAuthAuthorizeParams,
-		ToolsAllow:       nonNil(sv.ToolsAllow),
-		ToolsDeny:        nonNil(sv.ToolsDeny),
-		BlockKind:        string(sv.BlockKind),
-		KindExcept:       nonNil(sv.KindExcept),
-		RedactResults:    sv.RedactResults,
-		RedactKeys:       nonNil(sv.RedactKeys),
+		HasBearer:         sv.StaticBearer != "",
+		HeaderNames:       []string{},
+		HasClientSecret:   sv.OAuthClientSecret != "",
+		OAuthClientID:     sv.OAuthClientID,
+		OAuthScopes:       sv.OAuthScopes,
+		OAuthRedirectURI:  sv.OAuthRedirectURI,
+		OAuthAllowPrivate: sv.OAuthAllowPrivate,
+		AuthorizeParams:   sv.OAuthAuthorizeParams,
+		ToolsAllow:        nonNil(sv.ToolsAllow),
+		ToolsDeny:         nonNil(sv.ToolsDeny),
+		BlockKind:         string(sv.BlockKind),
+		KindExcept:        nonNil(sv.KindExcept),
+		KindLocked:        sv.KindLocked,
+		RedactResults:     sv.RedactResults,
+		RedactKeys:        nonNil(sv.RedactKeys),
 	}
 	for n := range sv.StaticHeaders {
 		c.HeaderNames = append(c.HeaderNames, n)

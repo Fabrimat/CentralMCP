@@ -105,6 +105,14 @@
   <p class="hint">The tool list is not known yet: use Check now to connect the server.</p>
   {{end}}
 
+  <h3>Locks</h3>
+  <p class="hint">A locked rule can be unlocked, and so changed or removed, only here by a signed-in person: never through the admin MCP endpoint, config apply or import. While a server has a locked rule, automation also cannot delete it, change its URL, transport, authentication mode or headers, or add another server on the same host. {{if $s.HumanOnly}}<strong>Permissions are human-only</strong>: every permission change is reserved to this UI (Settings).{{else}}To reserve every permission change to this UI, use Settings.{{end}}</p>
+  <form method="post" action="/admin/servers/{{$s.ID}}/kind-lock">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="locked" value="{{if $s.KindLocked}}0{{else}}1{{end}}">
+    <p>Kind switch: <code>{{if $s.BlockKind}}{{$s.BlockKind}}{{else}}off{{end}}</code> {{if $s.KindLocked}}<span class="badge state-down">locked</span>{{end}}
+    <button type="submit" class="secondary">{{if $s.KindLocked}}Unlock{{else}}Lock{{end}} the kind switch</button></p>
+  </form>
+
   <h3>Prompts and resources</h3>
   {{if $s.ItemsKnown}}{{if $s.Items}}
   <table class="list">
@@ -137,17 +145,24 @@
   <h3>Rules</h3>
   {{if $s.Rules}}
   <table class="list">
-    <thead><tr><th>Rule</th><th>Note</th><th></th></tr></thead>
+    <thead><tr><th>Rule</th><th>Applies in</th><th>Note</th><th></th></tr></thead>
     <tbody>
     {{range $s.Rules}}
     <tr>
-      <td><code>{{.Text}}</code>{{if .Corrupt}} <span class="badge state-down">unreadable: every tool is hidden until it is removed</span>{{end}}</td>
+      <td>{{if .Locked}}<span class="badge state-down">locked</span> {{end}}<code>{{.Text}}</code>{{if .Corrupt}} <span class="badge state-down">unreadable: every tool is hidden until it is removed</span>{{end}}</td>
+      <td>{{.Scope}}</td>
       <td>{{.Note}}</td>
       <td>
+        <form method="post" action="/admin/servers/{{$s.ID}}/rules/{{.ID}}/lock">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="locked" value="{{if .Locked}}0{{else}}1{{end}}">
+          <button type="submit" class="secondary">{{if .Locked}}Unlock{{else}}Lock{{end}}</button>
+        </form>
+        {{if not .Locked}}
         <form method="post" action="/admin/servers/{{$s.ID}}/rules/{{.ID}}/delete" hx-confirm="Remove this rule?">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
           <button type="submit" class="secondary">Remove</button>
         </form>
+        {{end}}
       </td>
     </tr>
     {{end}}
@@ -171,8 +186,15 @@
     <label for="rule_conditions">Block only calls where (optional)</label>
     <textarea id="rule_conditions" name="conditions" rows="3" autocomplete="off" placeholder="model in automation&#10;operator in delete, delete_many"></textarea>
     <p class="hint">Tools only. One condition per line, all must hold: <code>argument in value, value</code> blocks those values; <code>argument not in value, value</code> allows only those values and blocks the rest, a missing argument included. Nested arguments are written <code>body.type</code>. Values ignore case and accept <code>*</code>. Empty blocks the whole tool.</p>
+    <label for="rule_namespace">Applies in</label>
+    <select id="rule_namespace" name="namespace">
+      <option value="" selected>Every namespace</option>
+      {{range $s.Namespaces}}<option value="{{.ID}}">{{.Slug}}</option>{{end}}
+    </select>
+    <p class="hint">A namespace is a key profile: a rule for one namespace blocks the clients that use its keys or tailnet identities, and not the others. The tool list above shows the rules of every namespace; the per-tool buttons always apply everywhere.</p>
     <label for="rule_note">Note</label>
     <input id="rule_note" name="note" maxlength="200" autocomplete="off" placeholder="why">
+    <label class="check"><input type="checkbox" name="locked"> Lock it: only a person in this UI can unlock or remove it</label>
     <div class="buttons"><button type="submit">Add rule</button></div>
   </form>
 </section>
@@ -266,6 +288,8 @@
       <label for="oauth_authorize_params">Extra authorize parameters</label>
       <textarea id="oauth_authorize_params" name="oauth_authorize_params" rows="3" autocomplete="off" placeholder="prompt=consent">{{$s.AuthorizeParams}}</textarea>
       <p class="hint">One <code>Name=value</code> per line, added to the authorization request.</p>
+      <label class="check"><input type="checkbox" name="oauth_allow_private"{{if $s.OAuthAllowPrivate}} checked{{end}}> Allow private and tailnet addresses</label>
+      <p class="hint">Off by default: discovery, registration and token requests refuse private (10.x, 192.168.x, fc00::/7) and tailnet (100.64.0.0/10) addresses, so a server cannot point the gateway at your network. Turn it on only for a self-hosted authorization server on your LAN or tailnet. Link-local addresses (cloud metadata) stay refused.</p>
     </div>
   </fieldset>
 

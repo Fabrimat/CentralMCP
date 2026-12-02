@@ -20,6 +20,7 @@ type createServerIn struct {
 	OAuthClientSecret    string            `json:"oauth_client_secret,omitempty" jsonschema:"oauth: client secret (write-only)"`
 	OAuthScopes          string            `json:"oauth_scopes,omitempty" jsonschema:"oauth: space separated scopes"`
 	OAuthRedirectURI     string            `json:"oauth_redirect_uri,omitempty" jsonschema:"oauth: loopback redirect URI (http on 127.0.0.1, localhost or [::1]) for providers that accept only those"`
+	OAuthAllowPrivate    bool              `json:"oauth_allow_private,omitempty" jsonschema:"oauth: let discovery, registration and token requests reach private and tailnet addresses (a self-hosted authorization server). Default false"`
 	OAuthAuthorizeParams map[string]string `json:"oauth_authorize_params,omitempty" jsonschema:"oauth: extra authorization request parameters, for example prompt=consent"`
 	ToolTimeout          *int              `json:"tool_timeout_seconds,omitempty" jsonschema:"seconds a tool call may go without an answer or a progress notification before it fails (default 0, no timeout)"`
 	ToolsAllow           []string          `json:"tools_allow,omitempty" jsonschema:"glob patterns (* matches any run of characters including slashes, ? any one character, all else literal) over upstream tool names; only matching tools are exposed. Empty or omitted allows every tool. Example: [\"list_*\", \"get_*\", \"track_task\"]"`
@@ -46,6 +47,7 @@ type updateServerIn struct {
 	ClearOAuthSecret     bool              `json:"clear_oauth_client_secret,omitempty" jsonschema:"remove the stored client secret"`
 	OAuthScopes          *string           `json:"oauth_scopes,omitempty"`
 	OAuthRedirectURI     *string           `json:"oauth_redirect_uri,omitempty" jsonschema:"loopback redirect URI; an empty string removes it"`
+	OAuthAllowPrivate    *bool             `json:"oauth_allow_private,omitempty" jsonschema:"let the OAuth flows reach private and tailnet addresses. Omit to keep"`
 	OAuthAuthorizeParams map[string]string `json:"oauth_authorize_params,omitempty" jsonschema:"replace the extra authorization parameters; an empty object removes them. Omit to keep them"`
 	ToolTimeout          *int              `json:"tool_timeout_seconds,omitempty" jsonschema:"seconds a tool call may go without an answer or a progress notification before it fails; 0 removes the timeout. Omit to keep it"`
 	ToolsAllow           []string          `json:"tools_allow,omitempty" jsonschema:"replace the allowed tool patterns (globs over upstream tool names (* any run, ? one character); empty allows every tool); an empty array removes them. Omit to keep them"`
@@ -101,7 +103,7 @@ func (h *Handler) registerServerTools() {
 			sv, err := h.svc.CreateServer(ctx, control.ServerInput{
 				BlockKind: &kind, KindExcept: in.KindExcept,
 				Name: &in.Name, URL: &in.URL, Transport: &transport, AuthMode: &mode, Enabled: &enabled,
-				OAuthClientID: &in.OAuthClientID, OAuthScopes: &in.OAuthScopes, OAuthRedirectURI: &in.OAuthRedirectURI,
+				OAuthClientID: &in.OAuthClientID, OAuthScopes: &in.OAuthScopes, OAuthRedirectURI: &in.OAuthRedirectURI, OAuthAllowPrivate: &in.OAuthAllowPrivate,
 				OAuthAuthorizeParams: in.OAuthAuthorizeParams, ToolTimeout: in.ToolTimeout,
 				ToolsAllow: in.ToolsAllow, ToolsDeny: in.ToolsDeny, RedactResults: in.RedactResults, RedactKeys: in.RedactKeys,
 				StaticBearer: in.StaticBearer, StaticHeaders: in.StaticHeaders, OAuthClientSecret: in.OAuthClientSecret,
@@ -121,7 +123,7 @@ func (h *Handler) registerServerTools() {
 			}
 			ci := control.ServerInput{
 				Name: in.NewName, URL: in.URL, Enabled: in.Enabled,
-				OAuthClientID: in.OAuthClientID, OAuthScopes: in.OAuthScopes, OAuthRedirectURI: in.OAuthRedirectURI,
+				OAuthClientID: in.OAuthClientID, OAuthScopes: in.OAuthScopes, OAuthRedirectURI: in.OAuthRedirectURI, OAuthAllowPrivate: in.OAuthAllowPrivate,
 				OAuthAuthorizeParams: in.OAuthAuthorizeParams, ToolTimeout: in.ToolTimeout,
 				ToolsAllow: in.ToolsAllow, ToolsDeny: in.ToolsDeny, RedactResults: in.RedactResults, RedactKeys: in.RedactKeys,
 				StaticBearer: in.StaticBearer, ClearBearer: in.ClearStaticBearer,

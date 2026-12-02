@@ -480,7 +480,7 @@ func safely(f func()) (err error) {
 // promptHandler forwards prompts/get to the upstream prompt.
 func (ns *namespace) promptHandler(serverID int64, name string) mcp.PromptHandler {
 	return func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		res, err := ns.g.pool.GetPrompt(ctx, serverID, &mcp.GetPromptParams{Name: name, Arguments: req.Params.Arguments})
+		res, err := ns.g.pool.GetPrompt(upstream.WithNamespace(ctx, ns.id), serverID, &mcp.GetPromptParams{Name: name, Arguments: req.Params.Arguments})
 		return res, upstreamError(ctx, err)
 	}
 }
@@ -489,7 +489,7 @@ func (ns *namespace) promptHandler(serverID int64, name string) mcp.PromptHandle
 // to the server that listed it.
 func (ns *namespace) resourceHandler(serverID int64) mcp.ResourceHandler {
 	return func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		res, err := ns.g.pool.ReadResource(ctx, serverID, &mcp.ReadResourceParams{URI: req.Params.URI})
+		res, err := ns.g.pool.ReadResource(upstream.WithNamespace(ctx, ns.id), serverID, &mcp.ReadResourceParams{URI: req.Params.URI})
 		return res, upstreamError(ctx, err)
 	}
 }
@@ -625,6 +625,8 @@ func (ns *namespace) member(serverID int64) (member, bool) {
 // to answer with; the call is not retried. A result that arrived always wins
 // over a timeout that fired at the same moment.
 func (ns *namespace) callUpstream(ctx context.Context, req *mcp.CallToolRequest, serverID int64, params *mcp.CallToolParams) (res, timedOut *mcp.CallToolResult, err error) {
+	// The pool applies this namespace's access rules.
+	ctx = upstream.WithNamespace(ctx, ns.id)
 	m, _ := ns.member(serverID)
 	timeout := m.toolTimeout
 	var clientToken any

@@ -3,6 +3,7 @@ package metamcp
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"strings"
 	"testing"
 
@@ -254,5 +255,34 @@ func TestImportRejectsInvalidHeaders(t *testing.T) {
 	}
 	if strings.Contains(text, "VALUE-MARK") {
 		t.Fatalf("a header value reached the report:\n%s", text)
+	}
+}
+
+func TestImportRespectsLocks(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+	sv := &store.Server{Name: "docs", URL: "https://docs.example/mcp", Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true}
+	if err := st.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRule(ctx, &store.Rule{ServerID: sv.ID, Target: store.RuleTool, Pattern: "x", Locked: true}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := Parse(strings.NewReader(`{"mcpServers": {"docs2": {"type": "streamable_http", "url": "https://DOCS.example/mcp/"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Import(ctx, st, e, false)
+	if err != nil || !strings.Contains(strings.Join(rep.Lines, "\n"), "is on the same host and has locked rules") {
+		t.Fatalf("twin: %v %v", err, rep)
+	}
+	if svs, _ := st.ListServers(ctx); len(svs) != 1 {
+		t.Fatal("the twin was imported")
+	}
+	if err := st.SetHumanOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Import(ctx, st, e, true); !errors.Is(err, ErrHumanOnly) {
+		t.Fatalf("human-only: %v", err)
 	}
 }
