@@ -283,6 +283,7 @@ func (h *Handler) registerTools() {
 	h.registerOAuthTools()
 	h.registerNamespaceTools()
 	h.registerUsageTools()
+	h.registerRuleTools()
 }
 
 type listServersOut struct {

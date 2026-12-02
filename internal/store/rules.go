@@ -1,0 +1,541 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// RuleTarget is what an access rule blocks.
+type RuleTarget string
+
+// RuleTool blocks the tools whose upstream name matches the rule's pattern,
+// or only some of their calls when the rule has conditions.
+const RuleTool RuleTarget = "tool"
+
+// Valid reports whether t is a known target.
+func (t RuleTarget) Valid() bool { return t == RuleTool }
+
+// Limits of access rules.
+const (
+	MaxRules            = 200 // per server
+	MaxRuleConditions   = 8
+	MaxRulePathSegments = 8
+	MaxRulePathSegLen   = 64
+	MaxRuleValues       = 64
+	MaxRuleValueLen     = 256
+	MaxRuleNoteLen      = 200
+)
+
+// Condition is a test on one argument of a tool call. Path names the
+// argument: keys joined by '.', for example "operator" or "body.type".
+// Arrays met on the way, and an array at the end, are looked into element
+// by element.
+//
+// Without NotIn the condition holds when a value found at Path matches one
+// of Values. With NotIn it holds when the argument is missing or any value
+// found does not match one of Values: an "only these values" list.
+//
+// Values are globs (see MatchTool) compared without regard to case or
+// surrounding whitespace; numbers and booleans are compared in their JSON
+// form. A value that is an object, or an array inside an array, cannot be
+// compared and always makes the condition hold, so the call is refused
+// rather than guessed about. A null counts as missing.
+type Condition struct {
+	Path   string   `json:"path"`
+	NotIn  bool     `json:"not_in,omitempty"`
+	Values []string `json:"values"`
+}
+
+// Rule is an access rule of a server. A call is refused when the target's
+// name matches Pattern and every condition holds; a rule without conditions
+// blocks the target outright and hides it from listings.
+type Rule struct {
+	ID         int64
+	ServerID   int64
+	Target     RuleTarget
+	Pattern    string
+	Conditions []Condition
+	Note       string
+	CreatedAt  time.Time
+
+	// corrupt is set on a stored rule that could not be decoded or does
+	// not validate. Such a rule makes its server's policy fail closed.
+	corrupt bool
+}
+
+// Whole reports whether the rule blocks its target outright.
+func (r *Rule) Whole() bool { return len(r.Conditions) == 0 }
+
+// Validate reports whether the rule would be accepted by CreateRule.
+func (r *Rule) Validate() error {
+	if !r.Target.Valid() {
+		return invalid("rule target %q is not supported", r.Target)
+	}
+	if err := ValidateToolPatterns("rule", []string{r.Pattern}); err != nil {
+		return err
+	}
+	if len(r.Conditions) > MaxRuleConditions {
+		return invalid("a rule has at most %d conditions", MaxRuleConditions)
+	}
+	for _, c := range r.Conditions {
+		if err := c.validate(); err != nil {
+			return err
+		}
+	}
+	if len(r.Note) > MaxRuleNoteLen || strings.IndexFunc(r.Note, unicode.IsControl) >= 0 {
+		return invalid("rule note must be at most %d bytes without control characters", MaxRuleNoteLen)
+	}
+	return nil
+}
+
+func (c Condition) validate() error {
+	segs := strings.Split(c.Path, ".")
+	if c.Path == "" || len(segs) > MaxRulePathSegments {
+		return invalid("argument path must have 1 to %d keys joined by '.'", MaxRulePathSegments)
+	}
+	for _, s := range segs {
+		if s == "" || len(s) > MaxRulePathSegLen || strings.IndexFunc(s, unicode.IsSpace) >= 0 || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+			return invalid("argument path %q: every key must be 1-%d bytes without whitespace", c.Path, MaxRulePathSegLen)
+		}
+	}
+	if len(c.Values) == 0 || len(c.Values) > MaxRuleValues {
+		return invalid("argument %q needs 1 to %d values", c.Path, MaxRuleValues)
+	}
+	for _, v := range c.Values {
+		switch {
+		case strings.TrimSpace(v) == "" || len(v) > MaxRuleValueLen:
+			return invalid("argument %q: values must be non-empty and at most %d bytes", c.Path, MaxRuleValueLen)
+		case strings.IndexFunc(v, unicode.IsControl) >= 0:
+			return invalid("argument %q: value %q contains control characters", c.Path, v)
+		case strings.ContainsAny(v, `[]\`):
+			return invalid("argument %q: value %q: character classes and escapes are not supported, use * and ?", c.Path, v)
+		}
+	}
+	return nil
+}
+
+// String writes the condition the way the admin UI reads it:
+// "operator in delete, archive" or "model not in task, list".
+func (c Condition) String() string {
+	op := " in "
+	if c.NotIn {
+		op = " not in "
+	}
+	return c.Path + op + strings.Join(c.Values, ", ")
+}
+
+// ParseConditions reads conditions one per line, "<path> in <v1>, <v2>" or
+// "<path> not in <v1>, <v2>". Blank lines are skipped.
+func ParseConditions(text string) ([]Condition, error) {
+	var out []Condition
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		path, rest, ok := strings.Cut(line, " ")
+		rest = strings.TrimSpace(rest)
+		var c Condition
+		switch {
+		case !ok:
+			return nil, invalid("condition %q: write <argument> in <values> or <argument> not in <values>", line)
+		case strings.HasPrefix(rest, "not in "):
+			c.NotIn, rest = true, rest[len("not in "):]
+		case strings.HasPrefix(rest, "in "):
+			rest = rest[len("in "):]
+		default:
+			return nil, invalid("condition %q: write <argument> in <values> or <argument> not in <values>", line)
+		}
+		c.Path = path
+		for _, v := range strings.Split(rest, ",") {
+			if v = strings.TrimSpace(v); v != "" {
+				c.Values = append(c.Values, v)
+			}
+		}
+		if err := c.validate(); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func normalizeValue(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+// leaf is one value found at a condition's path.
+type leaf struct {
+	text    string
+	missing bool
+	opaque  bool
+}
+
+// leaves returns the values at path in v, looking into arrays element by
+// element.
+func leaves(v any, path []string, out []leaf) []leaf {
+	switch x := v.(type) {
+	case nil:
+		return append(out, leaf{missing: true})
+	case []any:
+		if len(path) == 0 {
+			if len(x) == 0 {
+				return append(out, leaf{missing: true})
+			}
+			for _, e := range x {
+				switch e.(type) {
+				case []any, map[string]any:
+					out = append(out, leaf{opaque: true})
+				default:
+					out = leaves(e, nil, out)
+				}
+			}
+			return out
+		}
+		if len(x) == 0 {
+			return append(out, leaf{missing: true})
+		}
+		for _, e := range x {
+			out = leaves(e, path, out)
+		}
+		return out
+	case map[string]any:
+		if len(path) == 0 {
+			return append(out, leaf{opaque: true})
+		}
+		next, ok := x[path[0]]
+		if !ok {
+			return append(out, leaf{missing: true})
+		}
+		return leaves(next, path[1:], out)
+	}
+	if len(path) > 0 {
+		// A scalar where the path goes on: the argument is not there.
+		return append(out, leaf{missing: true})
+	}
+	switch x := v.(type) {
+	case string:
+		return append(out, leaf{text: normalizeValue(x)})
+	case json.Number:
+		return append(out, leaf{text: normalizeValue(x.String())})
+	case bool:
+		return append(out, leaf{text: fmt.Sprint(x)})
+	}
+	return append(out, leaf{opaque: true})
+}
+
+func (c Condition) matchesValue(s string) bool {
+	for _, p := range c.Values {
+		if MatchTool(normalizeValue(p), s) {
+			return true
+		}
+	}
+	return false
+}
+
+// holds reports whether the condition holds for the decoded arguments.
+func (c Condition) holds(args any) bool {
+	ls := leaves(args, strings.Split(c.Path, "."), nil)
+	if c.NotIn {
+		for _, l := range ls {
+			if l.missing || l.opaque || !c.matchesValue(l.text) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, l := range ls {
+		if l.opaque || (!l.missing && c.matchesValue(l.text)) {
+			return true
+		}
+	}
+	return false
+}
+
+// DecodeArguments turns tool call arguments, as a map, a json.RawMessage or
+// anything else that marshals to JSON, into plain values with numbers kept
+// as json.Number, ready for the rule conditions.
+func DecodeArguments(args any) (any, error) {
+	var raw []byte
+	switch a := args.(type) {
+	case nil:
+		return map[string]any{}, nil
+	case json.RawMessage:
+		raw = a
+	case []byte:
+		raw = a
+	default:
+		b, err := json.Marshal(a)
+		if err != nil {
+			return nil, err
+		}
+		raw = b
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return map[string]any{}, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// Access is what a server lets its callers do: its tool filter and its
+// access rules, checked together. Build it with NewAccess; the zero value
+// allows nothing.
+type Access struct {
+	valid       bool
+	allow, deny []string
+	rules       []Rule
+}
+
+// NewAccess builds the access policy of a server from a copy of its
+// filter and rules. A filter or a rule that does not validate makes the
+// policy refuse everything: it fails closed rather than guess.
+func NewAccess(sv *Server) *Access {
+	a := &Access{
+		allow: append([]string(nil), sv.ToolsAllow...),
+		deny:  append([]string(nil), sv.ToolsDeny...),
+		rules: append([]Rule(nil), sv.Rules...),
+		valid: ToolFilterValid(sv.ToolsAllow, sv.ToolsDeny) == nil,
+	}
+	for i := range a.rules {
+		r := &a.rules[i]
+		if r.corrupt || r.Validate() != nil {
+			a.valid = false
+		}
+	}
+	return a
+}
+
+// Valid reports whether the policy is usable; an invalid one refuses
+// everything.
+func (a *Access) Valid() bool { return a != nil && a.valid }
+
+// ToolExposed reports whether the tool is listed and may be called at all:
+// the filter lets it through and no rule without conditions blocks it.
+func (a *Access) ToolExposed(name string) bool {
+	if !a.Valid() || !ToolAllowed(a.allow, a.deny, name) {
+		return false
+	}
+	for i := range a.rules {
+		r := &a.rules[i]
+		if r.Target == RuleTool && r.Whole() && MatchTool(r.Pattern, name) {
+			return false
+		}
+	}
+	return true
+}
+
+// BlockedCall is why a tool call is refused. Rule is nil when the tool is
+// not exposed at all.
+type BlockedCall struct {
+	Rule *Rule
+}
+
+// CheckCall reports whether a call to the tool with these arguments is
+// refused, and by what. Arguments that cannot be decoded are refused when a
+// rule with conditions covers the tool.
+func (a *Access) CheckCall(name string, args any) *BlockedCall {
+	if !a.ToolExposed(name) {
+		return &BlockedCall{}
+	}
+	var decoded any
+	var decodeErr error
+	decodedOnce := false
+	for i := range a.rules {
+		r := &a.rules[i]
+		if r.Target != RuleTool || r.Whole() || !MatchTool(r.Pattern, name) {
+			continue
+		}
+		if !decodedOnce {
+			decoded, decodeErr = DecodeArguments(args)
+			decodedOnce = true
+		}
+		if decodeErr != nil {
+			return &BlockedCall{Rule: r}
+		}
+		all := true
+		for _, c := range r.Conditions {
+			if !c.holds(decoded) {
+				all = false
+				break
+			}
+		}
+		if all {
+			rc := *r
+			return &BlockedCall{Rule: &rc}
+		}
+	}
+	return nil
+}
+
+// ToolRules returns the rules with conditions that cover the tool, for
+// describing to a caller what is blocked.
+func (a *Access) ToolRules(name string) []Rule {
+	if a == nil {
+		return nil
+	}
+	var out []Rule
+	for _, r := range a.rules {
+		if r.Target == RuleTool && !r.Whole() && MatchTool(r.Pattern, name) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Describe is the rule for a person or an agent reading an error: its ID,
+// what it covers and its conditions. It carries no upstream text.
+func (r *Rule) Describe() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "rule %d (%s %s", r.ID, r.Target, r.Pattern)
+	for i, c := range r.Conditions {
+		if i == 0 {
+			b.WriteString(" when ")
+		} else {
+			b.WriteString(" and ")
+		}
+		b.WriteString(c.String())
+	}
+	b.WriteString(")")
+	return b.String()
+}
+
+const ruleColumns = "id, server_id, target, pattern, conditions, note, created_at"
+
+func scanRule(row rowScanner) (*Rule, error) {
+	var r Rule
+	var conds string
+	var created int64
+	if err := row.Scan(&r.ID, &r.ServerID, &r.Target, &r.Pattern, &conds, &r.Note, &created); err != nil {
+		return nil, mapErr(err)
+	}
+	r.CreatedAt = fromUnix(created)
+	if conds != "" {
+		if err := json.Unmarshal([]byte(conds), &r.Conditions); err != nil || len(r.Conditions) == 0 {
+			r.corrupt = true
+		}
+	}
+	if r.Validate() != nil {
+		r.corrupt = true
+	}
+	return &r, nil
+}
+
+// Corrupt reports whether the stored rule could not be read back as a valid
+// rule; it makes its server refuse everything until it is removed.
+func (r *Rule) Corrupt() bool { return r.corrupt }
+
+// CreateRule stores a new rule.
+func (s *Store) CreateRule(ctx context.Context, r *Rule) error {
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	conds := ""
+	if len(r.Conditions) > 0 {
+		b, err := json.Marshal(r.Conditions)
+		if err != nil {
+			return err
+		}
+		conds = string(b)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var n int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM access_rules WHERE server_id = ?", r.ServerID).Scan(&n); err != nil {
+		return err
+	}
+	if n >= MaxRules {
+		return invalid("a server has at most %d rules", MaxRules)
+	}
+	ts := now()
+	res, err := tx.ExecContext(ctx,
+		"INSERT INTO access_rules (server_id, target, pattern, conditions, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+		r.ServerID, r.Target, r.Pattern, conds, r.Note, ts)
+	if err != nil {
+		if strings.Contains(err.Error(), "FOREIGN KEY") {
+			return ErrNotFound
+		}
+		return mapErr(err)
+	}
+	if r.ID, err = res.LastInsertId(); err != nil {
+		return err
+	}
+	r.CreatedAt = fromUnix(ts)
+	return tx.Commit()
+}
+
+// GetRule returns one rule.
+func (s *Store) GetRule(ctx context.Context, id int64) (*Rule, error) {
+	return scanRule(s.db.QueryRowContext(ctx, "SELECT "+ruleColumns+" FROM access_rules WHERE id = ?", id))
+}
+
+// DeleteRule removes one rule.
+func (s *Store) DeleteRule(ctx context.Context, id int64) error {
+	return affected(s.db.ExecContext(ctx, "DELETE FROM access_rules WHERE id = ?", id))
+}
+
+// ListRules returns the rules of a server in the order they were made.
+func (s *Store) ListRules(ctx context.Context, serverID int64) ([]Rule, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+ruleColumns+" FROM access_rules WHERE server_id = ? ORDER BY id", serverID)
+	if err != nil {
+		return nil, err
+	}
+	return collectRules(rows)
+}
+
+func collectRules(rows *sql.Rows) ([]Rule, error) {
+	defer rows.Close()
+	var out []Rule
+	for rows.Next() {
+		r, err := scanRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// attachRules fills in the Rules of each server.
+func (s *Store) attachRules(ctx context.Context, servers []*Server) error {
+	if len(servers) == 0 {
+		return nil
+	}
+	byID := make(map[int64]*Server, len(servers))
+	for _, sv := range servers {
+		sv.Rules = nil
+		byID[sv.ID] = sv
+	}
+	var rows *sql.Rows
+	var err error
+	if len(servers) == 1 {
+		rows, err = s.db.QueryContext(ctx, "SELECT "+ruleColumns+" FROM access_rules WHERE server_id = ? ORDER BY id", servers[0].ID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, "SELECT "+ruleColumns+" FROM access_rules ORDER BY id")
+	}
+	if err != nil {
+		return err
+	}
+	rules, err := collectRules(rows)
+	if err != nil {
+		return err
+	}
+	for _, r := range rules {
+		if sv, ok := byID[r.ServerID]; ok {
+			sv.Rules = append(sv.Rules, r)
+		}
+	}
+	return nil
+}

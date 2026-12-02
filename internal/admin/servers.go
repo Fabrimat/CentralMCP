@@ -2,7 +2,6 @@ package admin
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -91,9 +90,12 @@ func (a *Admin) loadServerRows(ctx context.Context) ([]serverRow, error) {
 }
 
 // toolRow is an upstream tool in the server form.
-type toolRow struct {
-	Name   string
-	Hidden bool
+// ruleRow is one access rule as the server page shows it.
+type ruleRow struct {
+	ID      int64
+	Text    string
+	Note    string
+	Corrupt bool
 }
 
 // serverView is the server form. It never carries stored secret values,
@@ -115,10 +117,15 @@ type serverView struct {
 	ToolsDeny     string
 	RedactResults bool
 	RedactKeys    string
-	// UpstreamTools are the server's last known tools, each marked when the
-	// tool filter hides it.
-	UpstreamTools []toolRow
-	HiddenTools   int
+	// Tools are every tool of the server, the hidden ones included, from
+	// its live list or, when ToolsLive is false, its last-known-good list.
+	// ToolsKnown is false when neither is available.
+	Tools       []control.ToolStatus
+	ToolsLive   bool
+	ToolsKnown  bool
+	HiddenTools int
+	// Rules are the server's access rules.
+	Rules []ruleRow
 	// LoopbackRedirect and AuthorizeParams (Name=value lines) are the
 	// provider-specific OAuth settings.
 	LoopbackRedirect string
@@ -209,7 +216,18 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 		v.Health = &h
 	}
 	if sv.ID != 0 {
-		v.UpstreamTools, v.HiddenTools = a.toolRows(sv)
+		tools, live, known, err := a.svc().ServerTools(context.Background(), sv.ID)
+		if err == nil {
+			v.Tools, v.ToolsLive, v.ToolsKnown = tools, live, known
+			for _, t := range tools {
+				if !t.Exposed {
+					v.HiddenTools++
+				}
+			}
+		}
+		for _, r := range sv.Rules {
+			v.Rules = append(v.Rules, ruleRow{ID: r.ID, Text: r.Describe(), Note: r.Note, Corrupt: r.Corrupt()})
+		}
 	}
 	if a.opts.OAuth != nil && sv.AuthMode == store.AuthOAuth && sv.ID != 0 {
 		st := a.opts.OAuth.Status(context.Background(), sv)
@@ -219,28 +237,61 @@ func (a *Admin) viewWithHealth(sv *store.Server) serverView {
 	return v
 }
 
-// toolRows lists the last known tools of a server, from the stored
-// catalog, and how many of them the tool filter hides.
-func (a *Admin) toolRows(sv *store.Server) (rows []toolRow, hidden int) {
-	c, err := a.store.GetServerCatalog(context.Background(), sv.ID)
-	if err != nil {
-		return nil, 0
+// setToolBlocked is the per-tool switch of the server page.
+func (a *Admin) setToolBlocked(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
 	}
-	var tools []struct {
-		Name string `json:"name"`
+	blocked := r.PostFormValue("blocked") == "1"
+	err := a.svc().SetToolBlocked(r.Context(), sv.ID, r.PostFormValue("tool"), blocked)
+	a.afterRuleChange(w, r, sv, err)
+}
+
+// addRule adds an access rule from the server page.
+func (a *Admin) addRule(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
 	}
-	if json.Unmarshal([]byte(c.ToolsJSON), &tools) != nil {
-		return nil, 0
+	conds, err := store.ParseConditions(r.PostFormValue("conditions"))
+	if err == nil {
+		_, err = a.svc().AddRule(r.Context(), sv.ID, control.RuleInput{Target: store.RuleTool,
+			Pattern: r.PostFormValue("pattern"), Conditions: conds, Note: r.PostFormValue("note")})
 	}
-	for _, t := range tools {
-		h := !sv.ToolAllowed(t.Name)
-		if h {
-			hidden++
+	a.afterRuleChange(w, r, sv, err)
+}
+
+// deleteRule removes an access rule from the server page.
+func (a *Admin) deleteRule(w http.ResponseWriter, r *http.Request) {
+	sv, ok := a.serverFromPath(w, r)
+	if !ok {
+		return
+	}
+	id, perr := strconv.ParseInt(r.PathValue("rid"), 10, 64)
+	if perr != nil {
+		http.NotFound(w, r)
+		return
+	}
+	a.afterRuleChange(w, r, sv, a.svc().RemoveRule(r.Context(), sv.ID, id))
+}
+
+// afterRuleChange goes back to the server page, showing the error of a
+// change that was refused.
+func (a *Admin) afterRuleChange(w http.ResponseWriter, r *http.Request, sv *store.Server, err error) {
+	if err != nil && !control.Is(err, control.KindReload) {
+		if control.Is(err, control.KindNotFound) {
+			http.NotFound(w, r)
+			return
 		}
-		rows = append(rows, toolRow{Name: t.Name, Hidden: h})
+		if fresh, gerr := a.store.GetServer(r.Context(), sv.ID); gerr == nil {
+			sv = fresh
+		}
+		a.render(w, r, formStatus(err), "server_form", page{Title: sv.Name, Nav: "servers",
+			Error: formMessage(err), Data: a.viewWithHealth(sv)})
+		return
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-	return rows, hidden
+	http.Redirect(w, r, fmt.Sprintf("/admin/servers/%d?saved=1#tools", sv.ID), http.StatusSeeOther)
 }
 
 // oauthConnect starts an authorization and shows a link to the provider.

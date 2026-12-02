@@ -1128,8 +1128,8 @@ func TestToolFilterForm(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, body = e.get(path)
-	if !strings.Contains(body, "2 hidden by the filter") || !strings.Contains(body, "<code>get_me</code> <span") ||
-		strings.Contains(body, "<code>get_task</code> <span") {
+	if !strings.Contains(body, "3 tools, 2 hidden, from the last-known-good list") ||
+		strings.Count(body, "hidden by the tool filter") != 2 || strings.Count(body, `<span class="badge state-ok">allowed</span>`) != 1 {
 		t.Fatalf("hidden markers wrong: %s", body)
 	}
 	if !strings.Contains(body, "list_*\nget_*\ntrack_task") {

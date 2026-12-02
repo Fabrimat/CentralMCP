@@ -191,5 +191,5 @@ func (s *Store) ListNamespaceServers(ctx context.Context, namespaceID int64) ([]
 	if err != nil {
 		return nil, err
 	}
-	return s.scanServers(rows)
+	return s.scanServers(ctx, rows)
 }

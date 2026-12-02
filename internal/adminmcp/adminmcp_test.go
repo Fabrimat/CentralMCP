@@ -151,7 +151,7 @@ func TestToolsHaveDescriptionsAndWarnAboutUpstreamText(t *testing.T) {
 		t.Fatal(err)
 	}
 	withUpstreamText := map[string]bool{"list_servers": true, "get_server": true, "recent_events": true, "check_server": true, "test_tool": true, "start_oauth": true, "complete_oauth_manual": true, "tool_usage": true}
-	if len(res.Tools) != 24 {
+	if len(res.Tools) != 28 {
 		t.Fatalf("%d tools", len(res.Tools))
 	}
 	for _, tl := range res.Tools {
@@ -528,6 +528,10 @@ func TestNoToolReturnsASecret(t *testing.T) {
 		{"update_server", map[string]any{"name": "st2", "static_headers": map[string]any{"X-Other": markerHeader}}},
 		{"update_server", map[string]any{"name": "st2", "static_headers": map[string]any{"Content-Type": markerHeader}}},
 		{"set_server_enabled", map[string]any{"name": "st2", "enabled": false}},
+		{"add_rule", map[string]any{"server": "st", "tool": "echo", "conditions": []any{map[string]any{"path": "msg", "values": []string{"x"}}}}},
+		{"set_tool_blocked", map[string]any{"server": "st", "tool": "other", "blocked": true}},
+		{"list_rules", map[string]any{"server": "st"}},
+		{"remove_rule", map[string]any{"server": "st", "id": 1}},
 		{"start_oauth", map[string]any{"name": "oa"}},
 		{"complete_oauth_manual", map[string]any{"name": "oa", "redirect_url": "http://127.0.0.1:9/cb?code=" + markerCode}},
 		{"disconnect_oauth", map[string]any{"name": "oa", "confirm": true}},
@@ -758,5 +762,32 @@ func TestToolFilterThroughMCP(t *testing.T) {
 		"tools_allow": []string{"x"}, "redact_results": false}, &out)
 	if out.Config.RedactResults || !slices.Equal(out.Config.ToolsAllow, []string{"x"}) {
 		t.Fatalf("created = %+v", out.Config)
+	}
+}
+
+func TestRuleToolsThroughMCP(t *testing.T) {
+	e := newEnv(t)
+	cs := e.connect(e.key)
+	ok(t, cs, "create_server", map[string]any{"name": "cu", "url": "https://cu.test/mcp", "auth_mode": "none"}, nil)
+	var r ruleInfo
+	ok(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "execute_operator", "note": "no deletes",
+		"conditions": []any{map[string]any{"path": "operator", "values": []string{"delete"}}}}, &r)
+	if r.ID == 0 || r.Pattern != "execute_operator" || len(r.Conditions) != 1 {
+		t.Fatalf("added %+v", r)
+	}
+	ok(t, cs, "set_tool_blocked", map[string]any{"server": "cu", "tool": "get_me", "blocked": true}, nil)
+	var list rulesOut
+	ok(t, cs, "list_rules", map[string]any{"server": "cu"}, &list)
+	if len(list.Rules) != 2 || list.Rules[1].Pattern != "get_me" || len(list.Rules[1].Conditions) != 0 {
+		t.Fatalf("rules = %+v", list.Rules)
+	}
+	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "a b"})
+	fails(t, cs, "add_rule", map[string]any{"server": "cu", "tool": "x", "conditions": []any{map[string]any{"path": "", "values": []string{"a"}}}})
+	fails(t, cs, "remove_rule", map[string]any{"server": "cu", "id": 999})
+	ok(t, cs, "set_tool_blocked", map[string]any{"server": "cu", "tool": "get_me", "blocked": false}, nil)
+	ok(t, cs, "remove_rule", map[string]any{"server": "cu", "id": r.ID}, nil)
+	ok(t, cs, "list_rules", map[string]any{"server": "cu"}, &list)
+	if len(list.Rules) != 0 {
+		t.Fatalf("left %+v", list.Rules)
 	}
 }

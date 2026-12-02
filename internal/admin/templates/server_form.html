@@ -71,6 +71,78 @@
 </section>
 {{end}}
 
+{{if not $s.New}}
+<section class="card" id="tools">
+  <h2>Tools and access rules</h2>
+  <p class="hint">Block a tool here and it disappears from tool lists and search, and calls to it fail, in every namespace. Rules are checked by the gateway on every call, including calls from the admin test.</p>
+  {{if $s.ToolsKnown}}
+  <p class="hint">{{len $s.Tools}} tools{{if $s.HiddenTools}}, {{$s.HiddenTools}} hidden{{end}}, from the {{if $s.ToolsLive}}live list{{else}}last-known-good list (the server is not connected){{end}}.</p>
+  <table class="list">
+    <thead><tr><th>Tool</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+    {{range $s.Tools}}
+    <tr>
+      <td><code>{{.Name}}</code>{{if .ReadOnly}}{{if deref .ReadOnly}} <span class="badge">read-only</span>{{end}}{{end}}</td>
+      <td>{{if .Exposed}}<span class="badge state-ok">allowed</span>{{range .Rules}} <span class="badge state-degraded" title="{{.Describe}}">some calls blocked</span>{{end}}{{else}}<span class="badge state-disabled">hidden</span> <span class="hint">{{.Reason}}</span>{{end}}</td>
+      <td>
+        {{if .BlockedByRule}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/tools/block">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="tool" value="{{.Name}}"><input type="hidden" name="blocked" value="0">
+          <button type="submit" class="secondary">Unblock</button>
+        </form>
+        {{else if .Exposed}}
+        <form method="post" action="/admin/servers/{{$s.ID}}/tools/block">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="tool" value="{{.Name}}"><input type="hidden" name="blocked" value="1">
+          <button type="submit" class="danger">Block</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">The tool list is not known yet: use Check now to connect the server.</p>
+  {{end}}
+
+  <h3>Rules</h3>
+  {{if $s.Rules}}
+  <table class="list">
+    <thead><tr><th>Rule</th><th>Note</th><th></th></tr></thead>
+    <tbody>
+    {{range $s.Rules}}
+    <tr>
+      <td><code>{{.Text}}</code>{{if .Corrupt}} <span class="badge state-down">unreadable: every tool is hidden until it is removed</span>{{end}}</td>
+      <td>{{.Note}}</td>
+      <td>
+        <form method="post" action="/admin/servers/{{$s.ID}}/rules/{{.ID}}/delete" hx-confirm="Remove this rule?">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <button type="submit" class="secondary">Remove</button>
+        </form>
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="hint">No rules.</p>
+  {{end}}
+
+  <form method="post" action="/admin/servers/{{$s.ID}}/rules" class="form">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <label for="rule_pattern">Tool</label>
+    <input id="rule_pattern" name="pattern" required maxlength="128" autocomplete="off" placeholder="clickup_execute_operator">
+    <p class="hint">The upstream tool name, without the server prefix; <code>*</code> and <code>?</code> match several.</p>
+    <label for="rule_conditions">Block only calls where (optional)</label>
+    <textarea id="rule_conditions" name="conditions" rows="3" autocomplete="off" placeholder="model in automation&#10;operator in delete, delete_many"></textarea>
+    <p class="hint">One condition per line, all must hold: <code>argument in value, value</code> blocks those values; <code>argument not in value, value</code> allows only those values and blocks the rest, a missing argument included. Nested arguments are written <code>body.type</code>. Values ignore case and accept <code>*</code>. Empty blocks the whole tool.</p>
+    <label for="rule_note">Note</label>
+    <input id="rule_note" name="note" maxlength="200" autocomplete="off" placeholder="why">
+    <div class="buttons"><button type="submit">Add rule</button></div>
+  </form>
+</section>
+{{end}}
+
 <form method="post" action="{{if $s.New}}/admin/servers{{else}}/admin/servers/{{$s.ID}}{{end}}" class="card form">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
 
@@ -104,12 +176,7 @@
     <label for="redact_keys">Extra keys to redact</label>
     <textarea id="redact_keys" name="redact_keys" rows="2" autocomplete="off" placeholder="session_key">{{$s.RedactKeys}}</textarea>
     <p class="hint">One key name per line; case and <code>-</code> versus <code>_</code> do not matter.</p>
-    {{if $s.UpstreamTools}}
-    <p class="hint">Tools of this server as last seen{{if $s.HiddenTools}}, {{$s.HiddenTools}} hidden by the filter{{end}} (saved settings):</p>
-    <ul class="oauth-facts">
-      {{range $s.UpstreamTools}}<li><code>{{.Name}}</code>{{if .Hidden}} <span class="badge state-disabled">hidden</span>{{end}}</li>{{end}}
-    </ul>
-    {{end}}
+    <p class="hint">To block single tools or single actions of a tool, use <a href="#tools">Tools and access rules</a> below.</p>
   </fieldset>
 
   <label class="check"><input type="checkbox" name="enabled"{{if $s.Enabled}} checked{{end}}> Enabled</label>

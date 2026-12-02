@@ -85,6 +85,11 @@ type Server struct {
 	RedactResults bool
 	RedactKeys    []string
 
+	// Rules are the server's access rules, filled in by the methods that
+	// read servers. They are written only through CreateRule and
+	// DeleteRule; CreateServer and UpdateServer ignore them.
+	Rules []Rule
+
 	Enabled   bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -284,8 +289,20 @@ func (s *Store) UpdateServer(ctx context.Context, sv *Server) error {
 
 // DeleteServer removes a server. Its namespace mappings and OAuth state are
 // removed with it.
+// Its access rules are removed too, in the same transaction.
 func (s *Store) DeleteServer(ctx context.Context, id int64) error {
-	return affected(s.db.ExecContext(ctx, "DELETE FROM servers WHERE id = ?", id))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM access_rules WHERE server_id = ?", id); err != nil {
+		return err
+	}
+	if err := affected(tx.ExecContext(ctx, "DELETE FROM servers WHERE id = ?", id)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 const serverColumns = `s.id, s.name, s.url, s.transport, s.auth_mode, s.static_bearer_enc,
@@ -295,14 +312,28 @@ const serverColumns = `s.id, s.name, s.url, s.transport, s.auth_mode, s.static_b
 
 // GetServer returns the server with the given ID.
 func (s *Store) GetServer(ctx context.Context, id int64) (*Server, error) {
-	return s.scanServer(s.db.QueryRowContext(ctx,
-		"SELECT "+serverColumns+" FROM servers s WHERE s.id = ?", id))
+	return s.withRules(ctx)(s.scanServer(s.db.QueryRowContext(ctx,
+		"SELECT "+serverColumns+" FROM servers s WHERE s.id = ?", id)))
+}
+
+// withRules returns a function that attaches the rules to a server just
+// read, passing errors through.
+func (s *Store) withRules(ctx context.Context) func(*Server, error) (*Server, error) {
+	return func(sv *Server, err error) (*Server, error) {
+		if err != nil {
+			return nil, err
+		}
+		if err := s.attachRules(ctx, []*Server{sv}); err != nil {
+			return nil, err
+		}
+		return sv, nil
+	}
 }
 
 // GetServerByName returns the server with the given name.
 func (s *Store) GetServerByName(ctx context.Context, name string) (*Server, error) {
-	return s.scanServer(s.db.QueryRowContext(ctx,
-		"SELECT "+serverColumns+" FROM servers s WHERE s.name = ?", name))
+	return s.withRules(ctx)(s.scanServer(s.db.QueryRowContext(ctx,
+		"SELECT "+serverColumns+" FROM servers s WHERE s.name = ?", name)))
 }
 
 // ListServers returns every server ordered by name.
@@ -311,7 +342,7 @@ func (s *Store) ListServers(ctx context.Context) ([]*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.scanServers(rows)
+	return s.scanServers(ctx, rows)
 }
 
 type rowScanner interface {
@@ -375,15 +406,25 @@ func (s *Store) scanServer(row rowScanner) (*Server, error) {
 	return &sv, nil
 }
 
-func (s *Store) scanServers(rows *sql.Rows) ([]*Server, error) {
-	defer rows.Close()
-	var out []*Server
-	for rows.Next() {
-		sv, err := s.scanServer(rows)
-		if err != nil {
-			return nil, err
+func (s *Store) scanServers(ctx context.Context, rows *sql.Rows) ([]*Server, error) {
+	out, err := func() ([]*Server, error) {
+		defer rows.Close()
+		var out []*Server
+		for rows.Next() {
+			sv, err := s.scanServer(rows)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, sv)
 		}
-		out = append(out, sv)
+		return out, rows.Err()
+	}()
+	if err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	// After the rows are closed: the store may have a single connection.
+	if err := s.attachRules(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

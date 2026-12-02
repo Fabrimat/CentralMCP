@@ -1,0 +1,68 @@
+package admin
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/Fabrimat/CentralMCP/internal/store"
+)
+
+// The server page lists every tool with a per-tool switch, and takes rules
+// with argument conditions.
+func TestToolSwitchAndRulesForm(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	ctx := context.Background()
+	sv := &store.Server{Name: "cu", URL: "https://cu.test/mcp", Transport: store.TransportStreamableHTTP, AuthMode: store.AuthNone, Enabled: true}
+	if err := e.store().CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store().PutServerCatalog(ctx, &store.ServerCatalog{ServerID: sv.ID, URL: sv.URL,
+		ToolsJSON: `[{"name":"get_me"},{"name":"execute_operator","annotations":{"readOnlyHint":true}}]`}); err != nil {
+		t.Fatal(err)
+	}
+	path := "/admin/servers/" + itoa(sv.ID)
+	_, body := e.get(path)
+	if strings.Count(body, `<button type="submit" class="danger">Block</button>`) != 2 || !strings.Contains(body, "read-only") {
+		t.Fatalf("tool switches missing: %s", body)
+	}
+
+	resp, _ := e.post(path+"/tools/block", url.Values{"tool": {"get_me"}, "blocked": {"1"}})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("block: %d", resp.StatusCode)
+	}
+	got, _ := e.store().GetServer(ctx, sv.ID)
+	if len(got.Rules) != 1 || got.Rules[0].Pattern != "get_me" || !got.Rules[0].Whole() {
+		t.Fatalf("rules = %+v", got.Rules)
+	}
+	_, body = e.get(path)
+	if !strings.Contains(body, "Unblock") || !strings.Contains(body, "1 hidden") {
+		t.Fatalf("blocked tool not shown: %s", body)
+	}
+	e.post(path+"/tools/block", url.Values{"tool": {"get_me"}, "blocked": {"0"}})
+	if got, _ := e.store().GetServer(ctx, sv.ID); len(got.Rules) != 0 {
+		t.Fatalf("unblock left %+v", got.Rules)
+	}
+
+	e.post(path+"/rules", url.Values{"pattern": {"execute_operator"}, "conditions": {"model in automation\r\noperator in delete, delete_many"}, "note": {"no deletes"}})
+	got, _ = e.store().GetServer(ctx, sv.ID)
+	if len(got.Rules) != 1 || got.Rules[0].Describe() != "rule 2 (tool execute_operator when model in automation and operator in delete, delete_many)" {
+		t.Fatalf("rules = %+v", got.Rules)
+	}
+	_, body = e.get(path)
+	if !strings.Contains(body, "some calls blocked") || !strings.Contains(body, "no deletes") {
+		t.Fatalf("rule not shown: %s", body)
+	}
+	// A malformed condition is refused with a message, nothing is stored.
+	resp, body = e.post(path+"/rules", url.Values{"pattern": {"x"}, "conditions": {"operator is delete"}})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "write &lt;argument&gt; in &lt;values&gt;") {
+		t.Fatalf("bad rule: %d", resp.StatusCode)
+	}
+	e.post(path+"/rules/"+itoa(got.Rules[0].ID)+"/delete", url.Values{})
+	if got, _ := e.store().GetServer(ctx, sv.ID); len(got.Rules) != 0 {
+		t.Fatalf("delete left %+v", got.Rules)
+	}
+}

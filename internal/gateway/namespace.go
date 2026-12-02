@@ -28,12 +28,15 @@ type member struct {
 	enabled bool
 	// toolTimeout is the per-call timeout, 0 for none.
 	toolTimeout time.Duration
-	// allow and deny are the server's tool filter, over upstream names.
-	allow, deny []string
+	// access is the server's tool filter and access rules, over upstream
+	// names.
+	access *store.Access
 }
 
-// exposes reports whether the tool filter lets the upstream tool through.
-func (m member) exposes(tool string) bool { return store.ToolAllowed(m.allow, m.deny, tool) }
+// exposes reports whether the tool filter and the access rules let the
+// upstream tool through. Rules with conditions do not hide a tool; they
+// are checked per call.
+func (m member) exposes(tool string) bool { return m.access.ToolExposed(tool) }
 
 // registered is a tool currently exposed on the namespace server.
 type registered struct {
@@ -236,6 +239,13 @@ func (ns *namespace) unavailableTool(req mcp.Request) (res *mcp.CallToolResult, 
 // hides. It names the tool the caller asked for and nothing else.
 func disabledResult(serverName, tool string) *mcp.CallToolResult {
 	return toolError("tool %q of server %q is disabled by the gateway's configuration", tool, serverName)
+}
+
+// blockedResult is the tool error for a call an access rule refuses. It
+// names the rule, so the caller can tell which action is blocked and stop
+// retrying it, and carries no upstream text.
+func blockedResult(serverName, tool string, r *store.Rule) *mcp.CallToolResult {
+	return toolError("this call to tool %q of server %q is blocked by the gateway's %s; other calls to the tool may still work", tool, serverName, r.Describe())
 }
 
 // unavailableByName is the part of unavailableTool that needs no request:
@@ -551,6 +561,11 @@ func (ns *namespace) forward(serverID int64, toolName string) func(context.Conte
 		if errors.Is(err, upstream.ErrToolDisabled) {
 			name, _ := ns.member(serverID)
 			return disabledResult(name.name, toolName), OutcomeDisabled, nil
+		}
+		var blocked *upstream.BlockedError
+		if errors.As(err, &blocked) {
+			name, _ := ns.member(serverID)
+			return blockedResult(name.name, toolName, &blocked.Rule), OutcomeBlocked, nil
 		}
 		var rpcErr *jsonrpc.Error
 		if !unreachable(err) && errors.As(err, &rpcErr) {

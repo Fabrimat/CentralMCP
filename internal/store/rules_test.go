@@ -1,0 +1,198 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func decode(t *testing.T, s string) any {
+	t.Helper()
+	v, err := DecodeArguments(json.RawMessage(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestConditionHolds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		c    Condition
+		args string
+		want bool
+	}{
+		{"in: match", Condition{Path: "operator", Values: []string{"delete"}}, `{"operator":"delete"}`, true},
+		{"in: case and space", Condition{Path: "operator", Values: []string{"Delete"}}, `{"operator":"  DELETE "}`, true},
+		{"in: other value", Condition{Path: "operator", Values: []string{"delete"}}, `{"operator":"get"}`, false},
+		{"in: glob", Condition{Path: "operator", Values: []string{"delete*"}}, `{"operator":"delete_many"}`, true},
+		{"in: missing", Condition{Path: "operator", Values: []string{"delete"}}, `{}`, false},
+		{"in: null is missing", Condition{Path: "operator", Values: []string{"delete"}}, `{"operator":null}`, false},
+		{"in: nested", Condition{Path: "body.type", Values: []string{"x"}}, `{"body":{"type":"x"}}`, true},
+		{"in: array of objects", Condition{Path: "ops.method", Values: []string{"delete"}}, `{"ops":[{"method":"get"},{"method":"DELETE"}]}`, true},
+		{"in: array of values", Condition{Path: "ids", Values: []string{"7"}}, `{"ids":[1,7]}`, true},
+		{"in: number", Condition{Path: "n", Values: []string{"1.50"}}, `{"n":1.50}`, true},
+		{"in: bool", Condition{Path: "force", Values: []string{"true"}}, `{"force":true}`, true},
+		{"in: object cannot be compared", Condition{Path: "body", Values: []string{"x"}}, `{"body":{"a":1}}`, true},
+		{"in: nested array cannot be compared", Condition{Path: "m", Values: []string{"x"}}, `{"m":[[1]]}`, true},
+		{"in: scalar where the path goes on", Condition{Path: "a.b", Values: []string{"x"}}, `{"a":"x"}`, false},
+		{"not in: listed", Condition{Path: "operator", NotIn: true, Values: []string{"get", "list"}}, `{"operator":"get"}`, false},
+		{"not in: other", Condition{Path: "operator", NotIn: true, Values: []string{"get", "list"}}, `{"operator":"delete"}`, true},
+		{"not in: missing", Condition{Path: "operator", NotIn: true, Values: []string{"get"}}, `{}`, true},
+		{"not in: one bad element", Condition{Path: "ops.method", NotIn: true, Values: []string{"get"}}, `{"ops":[{"method":"get"},{"method":"put"}]}`, true},
+		{"not in: all good", Condition{Path: "ops.method", NotIn: true, Values: []string{"get"}}, `{"ops":[{"method":"get"},{"method":"GET"}]}`, false},
+		{"not in: object", Condition{Path: "operator", NotIn: true, Values: []string{"get"}}, `{"operator":{"x":1}}`, true},
+		{"not in: empty array", Condition{Path: "ids", NotIn: true, Values: []string{"1"}}, `{"ids":[]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.c.validate(); err != nil {
+				t.Fatal(err)
+			}
+			if got := tc.c.holds(decode(t, tc.args)); got != tc.want {
+				t.Fatalf("holds = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAccessCheckCall(t *testing.T) {
+	sv := &Server{ToolsDeny: []string{"get_me"}, Rules: []Rule{
+		{ID: 1, Target: RuleTool, Pattern: "delete_*"},
+		{ID: 2, Target: RuleTool, Pattern: "clickup_execute_operator", Conditions: []Condition{
+			{Path: "model", Values: []string{"automation"}}, {Path: "operator", Values: []string{"delete", "delete_many"}}}},
+		{ID: 3, Target: RuleTool, Pattern: "run", Conditions: []Condition{{Path: "action", NotIn: true, Values: []string{"read"}}}},
+	}}
+	a := NewAccess(sv)
+	for _, tc := range []struct {
+		tool, args string
+		want       int64 // 0 allowed, -1 hidden, else the rule
+	}{
+		{"get_me", `{}`, -1},
+		{"delete_task", `{}`, -1},
+		{"list_tasks", `{}`, 0},
+		{"clickup_execute_operator", `{"model":"automation","operator":"delete"}`, 2},
+		{"clickup_execute_operator", `{"model":"task","operator":"delete"}`, 0},
+		{"clickup_execute_operator", `{"model":"automation","operator":"get"}`, 0},
+		{"run", `{"action":"read"}`, 0},
+		{"run", `{"action":"write"}`, 3},
+		{"run", `{}`, 3},
+		{"run", `not json`, 3},
+	} {
+		var args any = json.RawMessage(tc.args)
+		b := a.CheckCall(tc.tool, args)
+		got := int64(0)
+		if b != nil {
+			got = -1
+			if b.Rule != nil {
+				got = b.Rule.ID
+			}
+		}
+		if got != tc.want {
+			t.Errorf("%s %s = %d, want %d", tc.tool, tc.args, got, tc.want)
+		}
+	}
+	if !a.ToolExposed("clickup_execute_operator") || a.ToolExposed("delete_x") {
+		t.Fatal("rules with conditions must not hide a tool; whole rules must")
+	}
+	// Maps work as well as raw JSON.
+	if b := a.CheckCall("run", map[string]any{"action": "write"}); b == nil || b.Rule.ID != 3 {
+		t.Fatalf("map arguments: %+v", b)
+	}
+}
+
+func TestAccessFailsClosed(t *testing.T) {
+	for name, sv := range map[string]*Server{
+		"bad rule pattern": {Rules: []Rule{{Target: RuleTool, Pattern: "a b"}}},
+		"bad condition":    {Rules: []Rule{{Target: RuleTool, Pattern: "x", Conditions: []Condition{{Path: "", Values: []string{"a"}}}}}},
+		"unknown target":   {Rules: []Rule{{Target: "nope", Pattern: "x"}}},
+		"corrupt row":      {Rules: []Rule{{Target: RuleTool, Pattern: "x", corrupt: true}}},
+		"bad filter":       {ToolsDeny: []string{CorruptToolPattern}},
+	} {
+		a := NewAccess(sv)
+		if a.Valid() || a.ToolExposed("anything") || a.CheckCall("anything", nil) == nil {
+			t.Errorf("%s: the policy did not fail closed", name)
+		}
+	}
+	var zero *Access
+	if zero.ToolExposed("x") {
+		t.Fatal("a nil policy allows")
+	}
+}
+
+func TestParseConditions(t *testing.T) {
+	got, err := ParseConditions("model in automation\n\n  operator not in get , list,  \n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].String() != "model in automation" || got[1].String() != "operator not in get, list" || !got[1].NotIn {
+		t.Fatalf("got %+v", got)
+	}
+	for _, bad := range []string{"model", "model is x", "model in", "a..b in x", "model in [x]"} {
+		if _, err := ParseConditions(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestRulesStoredAndRemovedWithTheServer(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	sv := &Server{Name: "tt", URL: "https://t.test/mcp", Transport: TransportStreamableHTTP, AuthMode: AuthNone, Enabled: true}
+	if err := s.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	r := &Rule{ServerID: sv.ID, Target: RuleTool, Pattern: "x", Conditions: []Condition{{Path: "a", Values: []string{"b"}}}, Note: "why"}
+	if err := s.CreateRule(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateRule(ctx, &Rule{ServerID: sv.ID, Target: RuleTool, Pattern: "a b"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid rule: %v", err)
+	}
+	if err := s.CreateRule(ctx, &Rule{ServerID: 999, Target: RuleTool, Pattern: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rule of a missing server: %v", err)
+	}
+	got, err := s.GetServer(ctx, sv.ID)
+	if err != nil || len(got.Rules) != 1 || got.Rules[0].Describe() != "rule 1 (tool x when a in b)" || got.Rules[0].Note != "why" {
+		t.Fatalf("rules = %+v, %v", got.Rules, err)
+	}
+	list, _ := s.ListServers(ctx)
+	if len(list) != 1 || len(list[0].Rules) != 1 {
+		t.Fatalf("list = %+v", list)
+	}
+	// No cascade: a plain delete of the row is refused while rules exist.
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM servers WHERE id = ?", sv.ID); err == nil {
+		t.Fatal("the server row was deleted under its rules")
+	}
+	if err := s.DeleteServer(ctx, sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM access_rules").Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d rules left", n)
+	}
+}
+
+func TestCorruptStoredRuleFailsClosed(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	sv := &Server{Name: "tt", URL: "https://t.test/mcp", Transport: TransportStreamableHTTP, AuthMode: AuthNone, Enabled: true}
+	if err := s.CreateServer(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO access_rules (server_id, target, pattern, conditions, created_at) VALUES (?, 'tool', 'x', '{oops', 0)", sv.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetServer(ctx, sv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Rules[0].Corrupt() || NewAccess(got).ToolExposed("other") {
+		t.Fatal("a corrupt rule did not hide every tool")
+	}
+	if !strings.Contains(got.Rules[0].Describe(), "rule") {
+		t.Fatal("describe")
+	}
+}

@@ -3,6 +3,8 @@ package upstream
 import (
 	"errors"
 	"time"
+
+	"github.com/Fabrimat/CentralMCP/internal/store"
 )
 
 // State is the health of one upstream server.
@@ -74,6 +76,8 @@ var (
 	// ErrToolDisabled is returned for a call to a tool the server's tool
 	// filter hides. The call is never forwarded.
 	ErrToolDisabled = errors.New("upstream: tool is disabled by the gateway's configuration")
+	// ErrActionBlocked is wrapped by BlockedError.
+	ErrActionBlocked = errors.New("upstream: call refused by an access rule")
 	// ErrNeedsAuth is returned for an oauth server that is not connected.
 	ErrNeedsAuth = errors.New("upstream: server needs authorization")
 	// ErrUnavailable wraps the last error of a server that is waiting to
@@ -89,3 +93,15 @@ var (
 	// call is neither a success nor a transport failure.
 	ErrCallTimeout = errors.New("upstream: call timed out")
 )
+
+// BlockedError is returned for a call that an access rule with conditions
+// refuses. The call is never forwarded. It matches ErrActionBlocked.
+type BlockedError struct {
+	Rule store.Rule
+}
+
+func (e *BlockedError) Error() string {
+	return "upstream: call refused by the gateway's " + e.Rule.Describe()
+}
+
+func (e *BlockedError) Unwrap() error { return ErrActionBlocked }

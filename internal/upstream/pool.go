@@ -94,12 +94,12 @@ type Pool struct {
 // called and which keys of the results are redacted. It is kept apart from
 // the upstream's config because changing it must not restart the session.
 type policy struct {
-	allow, deny []string
-	redactor    *resultRedactor // nil: results are returned as they are
+	access   *store.Access
+	redactor *resultRedactor // nil: results are returned as they are
 }
 
 func (p *Pool) newPolicy(sv *store.Server) *policy {
-	pol := &policy{allow: append([]string(nil), sv.ToolsAllow...), deny: append([]string(nil), sv.ToolsDeny...)}
+	pol := &policy{access: store.NewAccess(sv)}
 	if sv.RedactResults {
 		pol.redactor = newResultRedactor(sv.RedactKeys)
 		pol.redactor.log, pol.redactor.server = p.log, sv.Name
@@ -309,8 +309,8 @@ func (p *Pool) Sync(servers []*store.Server) {
 	for _, sv := range servers {
 		seen[sv.ID] = true
 		p.policy[sv.ID] = p.newPolicy(sv)
-		if store.ToolFilterValid(sv.ToolsAllow, sv.ToolsDeny) != nil {
-			p.log.Warn("invalid tool filter: every tool of this server is hidden", "server", sv.Name)
+		if !p.policy[sv.ID].access.Valid() {
+			p.log.Warn("invalid tool filter or access rule: every tool of this server is hidden", "server", sv.Name)
 		}
 		var old *upstream
 		if o, ok := p.ups[sv.ID]; ok {
@@ -489,8 +489,11 @@ func (p *Pool) CallToolProgress(ctx context.Context, serverID int64, params *mcp
 	}
 	// The last line of defence of the tool filter: whatever registered the
 	// call, a tool the server's configuration hides is never forwarded.
-	if !store.ToolAllowed(pol.allow, pol.deny, params.Name) {
-		return nil, ErrToolDisabled
+	if b := pol.access.CheckCall(params.Name, params.Arguments); b != nil {
+		if b.Rule == nil {
+			return nil, ErrToolDisabled
+		}
+		return nil, &BlockedError{Rule: *b.Rule}
 	}
 	if pol.redactor != nil && onProgress != nil {
 		// The message of a progress notification is upstream text that
@@ -574,6 +577,7 @@ func (p *Pool) Summary() map[State]int {
 
 func cloneServer(sv *store.Server) *store.Server {
 	c := *sv
+	c.Rules = append([]store.Rule(nil), sv.Rules...)
 	if sv.StaticHeaders != nil {
 		c.StaticHeaders = make(map[string]string, len(sv.StaticHeaders))
 		for k, v := range sv.StaticHeaders {
@@ -596,6 +600,7 @@ func sameConfig(a, b *store.Server) bool {
 	// pool's policy, read per call, for the same reason.
 	ca.ToolsAllow, cb.ToolsAllow = nil, nil
 	ca.ToolsDeny, cb.ToolsDeny = nil, nil
+	ca.Rules, cb.Rules = nil, nil
 	ca.RedactResults, cb.RedactResults = false, false
 	ca.RedactKeys, cb.RedactKeys = nil, nil
 	if len(ca.StaticHeaders) == 0 {

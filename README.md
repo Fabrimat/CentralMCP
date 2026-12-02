@@ -79,12 +79,29 @@ See `docs/design.md`.
 Each server has a tool filter and a result redaction, both set on the server page (or with `create_server` / `update_server` of the admin MCP) and applied on save, without restarting the upstream session.
 
 - `Allowed tools` (`tools_allow`) and `Denied tools` (`tools_deny`) are lists of patterns over the upstream tool name (not the `<server>__<tool>` one). A tool is exposed when the allowed list is empty or has a pattern that matches it, and no denied pattern matches it. `*` matches any run of characters (a `/` included), `?` any one character, everything else is literal; brackets and backslashes are refused. At most 100 patterns of 128 bytes, no whitespace.
-- A hidden tool is absent from `tools/list` and from `search_tools`, and a call to it fails with a tool error ("disabled by the gateway's configuration"): by direct call, by `call_tool`, and in the upstream pool itself, so a stale registration can never forward it. The server page lists the tools it last saw and marks the hidden ones.
+- A hidden tool is absent from `tools/list` and from `search_tools`, and a call to it fails with a tool error ("disabled by the gateway's configuration"): by direct call, by `call_tool`, and in the upstream pool itself, so a stale registration can never forward it. The server page lists the tools and marks the hidden ones, see Blocking single tools and single actions.
 - Example for TrackingTime, read-mostly: allow `list_*`, `get_*`, `track_task`, `stop_task`, `create_event`; deny `get_me`. That tool returns plaintext OAuth tokens of the account.
 - `Redact secrets in tool results, resources and prompts` (`redact_results`, on by default, also for existing servers) replaces with `"[redacted]"` the value of the keys `access_token`, `refresh_token`, `id_token`, `token`, `account_token`, `api_key`, `apikey`, `secret`, `client_secret`, `password`, `authorization`, `icalendar_feed`, `auth_token`, `oauth_token`, `session_token`, `bearer_token`, `private_key`, `x_api_key`, `access_key`, `secret_key` and `secret_access_key` at any depth, plus the server's extra keys (`redact_keys`). Case, `-` and `_` do not matter (`accessToken` is `access_token`); the whole key must match, so `max_tokens` is left alone. It covers structured content, text that is a JSON document, the text of embedded resources, and (with a conservative pattern) `"key": "value"` pairs inside other text. Values that are null or boolean are kept.
 - Nothing is denied by default: the deny rule (for example `get_me`) must be saved on each server that needs it. Redaction is the safety net behind it, not a substitute.
 - False positives: a tool whose purpose is to return a token or a password gets `"[redacted]"` until redaction is turned off for that server; a `token` key used as a pagination cursor is redacted too; and a non-string value under a sensitive key becomes a string, which can break a tool's output schema.
 - Limits: this is a safety net, not a guarantee (a secret under another key name, or not quoted as a JSON string, is not found). Resource texts and prompt messages are redacted the same way (resource blobs are not checked); the tool filter applies to tools only.
+
+## Blocking single tools and single actions
+
+The server page has a **Tools and access rules** section, below the status. It lists every tool of the server (live, or the last-known-good list when the server is not connected), the hidden ones included, each with a **Block** / **Unblock** button. A blocked tool disappears from tool lists and search in every namespace, and calls to it fail. The admin MCP has the same with `set_tool_blocked`, `add_rule`, `list_rules` and `remove_rule`.
+
+Rules can also block single actions of a tool that runs many operations through its arguments (ClickUp's `clickup_execute_operator`, a generic `action` or `method` parameter). In the add-rule form, write one condition per line; all of them must hold for a call to be refused:
+
+```
+model in automation
+operator in delete, delete_many
+```
+
+- `argument in v1, v2` refuses calls where the argument is one of the values. `argument not in v1, v2` allows only those values: any other value, and a missing argument, is refused.
+- Nested arguments are written with dots (`body.type`). Arrays met on the way are looked into element by element, so a batch with one forbidden element is refused.
+- Values ignore case and surrounding spaces and accept `*` and `?`. A value that is an object cannot be compared, and the call is refused.
+- The tool stays listed; a refused call returns a tool error naming the rule (`blocked by the gateway's rule 3 (tool clickup_execute_operator when operator in delete)`). It is reported as `blocked` in the metrics and the call log.
+- Rules are enforced in the upstream pool, so they cover direct calls, lazy `call_tool` and the admin `test_tool`. A rule that cannot be read back (a hand-edited row) hides every tool of its server until it is removed.
 
 ## Admin MCP endpoint
 

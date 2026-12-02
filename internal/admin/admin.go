@@ -149,6 +149,9 @@ func (a *Admin) routes() http.Handler {
 	mux.HandleFunc("POST /admin/servers/{id}", a.updateServer)
 	mux.HandleFunc("POST /admin/servers/{id}/delete", a.deleteServer)
 	mux.HandleFunc("POST /admin/servers/{id}/check", a.checkServer)
+	mux.HandleFunc("POST /admin/servers/{id}/tools/block", a.setToolBlocked)
+	mux.HandleFunc("POST /admin/servers/{id}/rules", a.addRule)
+	mux.HandleFunc("POST /admin/servers/{id}/rules/{rid}/delete", a.deleteRule)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/connect", a.oauthConnect)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/complete", a.oauthComplete)
 	mux.HandleFunc("POST /admin/servers/{id}/oauth/disconnect", a.oauthDisconnect)
@@ -316,6 +319,7 @@ func (a *Admin) parseTemplates() error {
 		"until":     until,
 		"stateText": stateText,
 		"stamp":     stamp,
+		"deref":     func(b *bool) bool { return b != nil && *b },
 	}
 	pages := map[string][]string{
 		"login":           {"templates/layout.html", "templates/login.html"},

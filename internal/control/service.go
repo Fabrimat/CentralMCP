@@ -26,6 +26,11 @@ type Store interface {
 	GetServerByName(ctx context.Context, name string) (*store.Server, error)
 	ListServers(ctx context.Context) ([]*store.Server, error)
 
+	CreateRule(ctx context.Context, r *store.Rule) error
+	GetRule(ctx context.Context, id int64) (*store.Rule, error)
+	DeleteRule(ctx context.Context, id int64) error
+	ListRules(ctx context.Context, serverID int64) ([]store.Rule, error)
+
 	CreateNamespace(ctx context.Context, ns *store.Namespace) error
 	UpdateNamespace(ctx context.Context, ns *store.Namespace) error
 	DeleteNamespace(ctx context.Context, id int64) error
