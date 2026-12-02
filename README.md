@@ -26,7 +26,7 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | --- | --- | --- |
 | `CENTRALMCP_ADDR` | `:8080` | Listen address |
 | `CENTRALMCP_DATA_DIR` | `/data` | SQLite database directory |
-| `CENTRALMCP_PUBLIC_URL` | `http://localhost:8080` | External base URL; OAuth providers redirect to `<PUBLIC_URL>/oauth/callback` |
+| `CENTRALMCP_PUBLIC_URL` | `http://localhost:8080` | External base URL; OAuth providers redirect to `<PUBLIC_URL>/oauth/callback`. A path is allowed; a query or a fragment breaks OAuth redirects and is warned about at start; a user name or password is dropped, with a warning |
 | `CENTRALMCP_LAZY_CONNECT` | `false` | `true` opens upstream sessions on first use instead of when a server is added or changed |
 | `CENTRALMCP_WEBHOOK_URL` | unset | Optional. Receives a JSON POST when a server has been down for `CENTRALMCP_WEBHOOK_AFTER` and when it recovers. Treated as a secret: never logged or shown |
 | `CENTRALMCP_WEBHOOK_AFTER` | `5m` | How long a server must stay down before the webhook is called |
@@ -38,8 +38,10 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | `CENTRALMCP_TS_CONTROL_URL` | unset | Coordination server of a self-hosted control plane. Unset: Tailscale's own |
 | `CENTRALMCP_TS_LOG_UPLOAD` | `false` | `true` lets the Tailscale node upload its logs to Tailscale's log service. Off by default; a tailnet with network flow logs enabled refuses a node that does not upload, so set it to `true` there |
 | `CENTRALMCP_TS_FUNNEL` | `false` | `true` exposes only `/oauth/callback` and `/oauth/client-metadata.json` to the internet through Tailscale Funnel. Needs `CENTRALMCP_TS_ENABLE=true` |
-| `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
+| `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64 (surrounding whitespace, such as the newline of a secret file, is ignored). Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
+
+Settings that are accepted but have no effect or look like a mistake (`CENTRALMCP_OAUTH_CIMD` with an http public URL, `CENTRALMCP_TS_*` without `CENTRALMCP_TS_ENABLE=true`, a public URL with a query, fragment or user name) are logged as warnings at start, by name only.
 
 ## Use
 

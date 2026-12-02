@@ -61,6 +61,11 @@ type Config struct {
 	// TSControlURL is the coordination server of a self-hosted control
 	// plane. Empty: Tailscale's own.
 	TSControlURL string
+
+	// Warnings are settings that are accepted but have no effect or look
+	// like a mistake. They name variables only, never values, so they can
+	// be logged as they are.
+	Warnings []string
 }
 
 var hostLabelRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -139,11 +144,41 @@ func load(getenv func(string) string) (*Config, error) {
 		errs = append(errs, fmt.Errorf("CENTRALMCP_PUBLIC_URL must be an absolute http(s) URL, got %q", rawURL))
 	} else {
 		cfg.PublicURL = publicURL
+		// Warnings, not errors: a gateway without OAuth servers works with
+		// such a URL, and must keep starting. The URL is not quoted, since
+		// user info may hold a password.
+		if publicURL.User != nil {
+			// Dropped, so it is never logged, sent in a webhook or put in a
+			// redirect URI.
+			publicURL.User = nil
+			cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_PUBLIC_URL contains a user name or password: it is ignored; remove it")
+		}
+		if publicURL.RawQuery != "" || publicURL.ForceQuery || publicURL.Fragment != "" {
+			// Paths are appended to it (/oauth/callback), which a query or
+			// a fragment swallows.
+			cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_PUBLIC_URL has a query or a fragment: OAuth redirect URIs built from it are broken; remove it")
+		}
+	}
+	if cfg.OAuthCIMD && cfg.PublicURL != nil && cfg.PublicURL.Scheme != "https" {
+		cfg.Warnings = append(cfg.Warnings, "CENTRALMCP_OAUTH_CIMD is ignored: client ID metadata documents need an https CENTRALMCP_PUBLIC_URL")
+	}
+	if !cfg.TSEnable {
+		var unused []string
+		for _, k := range []string{"CENTRALMCP_TS_HOSTNAME", "CENTRALMCP_TS_AUTHKEY", "CENTRALMCP_TS_CONTROL_URL", "CENTRALMCP_TS_LOG_UPLOAD"} {
+			if strings.TrimSpace(getenv(k)) != "" {
+				unused = append(unused, k)
+			}
+		}
+		if len(unused) > 0 {
+			cfg.Warnings = append(cfg.Warnings, strings.Join(unused, ", ")+" ignored: CENTRALMCP_TS_ENABLE is not true")
+		}
 	}
 
-	key, err := base64.StdEncoding.DecodeString(getenv("CENTRALMCP_SECRET_KEY"))
+	// Trimmed: a key read from a file often ends with a newline.
+	rawKey := strings.TrimSpace(getenv("CENTRALMCP_SECRET_KEY"))
+	key, err := base64.StdEncoding.DecodeString(rawKey)
 	switch {
-	case getenv("CENTRALMCP_SECRET_KEY") == "":
+	case rawKey == "":
 		errs = append(errs, errors.New("CENTRALMCP_SECRET_KEY is required (32 random bytes, base64)"))
 	case err != nil || len(key) != 32:
 		errs = append(errs, errors.New("CENTRALMCP_SECRET_KEY must be 32 bytes encoded as base64"))

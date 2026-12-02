@@ -233,3 +233,78 @@ func TestLoadTailscaleControlURL(t *testing.T) {
 		t.Fatal("relative URL accepted")
 	}
 }
+
+// A public URL that breaks OAuth redirects is warned about, not refused:
+// a gateway without OAuth servers works with it and must keep starting.
+func TestLoadPublicURLShape(t *testing.T) {
+	for raw, warn := range map[string]string{
+		"https://mcp.example.test":              "",
+		"https://mcp.example.test/gw":           "",
+		"https://mcp.example.test/?a=b":         "query or a fragment",
+		"https://mcp.example.test/?":            "query or a fragment",
+		"https://mcp.example.test/#top":         "query or a fragment",
+		"https://user:hunter2@mcp.example.test": "user name or password",
+	} {
+		cfg, err := load(env(map[string]string{"CENTRALMCP_PUBLIC_URL": raw, "CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw"}))
+		if err != nil {
+			t.Fatalf("%q refused: %v", raw, err)
+		}
+		got := strings.Join(cfg.Warnings, "\n")
+		if (warn == "") != (got == "") || !strings.Contains(got, warn) {
+			t.Errorf("%q: warnings %q, want %q", raw, got, warn)
+		}
+		if strings.Contains(got, "hunter2") {
+			t.Errorf("a warning shows the password: %q", got)
+		}
+		if cfg.PublicURL.User != nil || strings.Contains(cfg.OAuthRedirectURI(), "hunter2") {
+			t.Errorf("%q: user info kept in %q", raw, cfg.PublicURL)
+		}
+	}
+}
+
+func TestLoadTrimsTheSecretKey(t *testing.T) {
+	cfg, err := load(env(map[string]string{"CENTRALMCP_SECRET_KEY": validKey + "\n", "CENTRALMCP_ADMIN_PASSWORD": "pw"}))
+	if err != nil || len(cfg.SecretKey) != 32 {
+		t.Fatalf("key with a trailing newline: %v", err)
+	}
+	if _, err := load(env(map[string]string{"CENTRALMCP_SECRET_KEY": " \n", "CENTRALMCP_ADMIN_PASSWORD": "pw"})); err == nil || !strings.Contains(err.Error(), "is required") {
+		t.Fatalf("blank key: %v", err)
+	}
+}
+
+func TestLoadWarnings(t *testing.T) {
+	base := func(extra map[string]string) map[string]string {
+		m := map[string]string{"CENTRALMCP_SECRET_KEY": validKey, "CENTRALMCP_ADMIN_PASSWORD": "pw"}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want []string
+	}{
+		"none":          {base(nil), nil},
+		"cimd on https": {base(map[string]string{"CENTRALMCP_OAUTH_CIMD": "true", "CENTRALMCP_PUBLIC_URL": "https://x.test"}), nil},
+		"cimd on http":  {base(map[string]string{"CENTRALMCP_OAUTH_CIMD": "true"}), []string{"CENTRALMCP_OAUTH_CIMD is ignored"}},
+		"ts settings without ts": {base(map[string]string{"CENTRALMCP_TS_AUTHKEY": "tskey-secret-1", "CENTRALMCP_TS_HOSTNAME": "gw"}),
+			[]string{"CENTRALMCP_TS_HOSTNAME, CENTRALMCP_TS_AUTHKEY ignored"}},
+		"ts settings with ts": {base(map[string]string{"CENTRALMCP_TS_ENABLE": "true", "CENTRALMCP_TS_HOSTNAME": "gw"}), nil},
+	} {
+		cfg, err := load(env(tc.env))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(cfg.Warnings) != len(tc.want) {
+			t.Fatalf("%s: warnings = %q", name, cfg.Warnings)
+		}
+		for i, w := range tc.want {
+			if !strings.HasPrefix(cfg.Warnings[i], w) {
+				t.Errorf("%s: warning %q, want prefix %q", name, cfg.Warnings[i], w)
+			}
+			if strings.Contains(cfg.Warnings[i], "tskey-secret-1") {
+				t.Errorf("%s: a warning shows a value", name)
+			}
+		}
+	}
+}
