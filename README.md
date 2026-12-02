@@ -32,16 +32,16 @@ Upstream servers that listen only on the host's loopback need host networking: s
 | `CENTRALMCP_WEBHOOK_AFTER` | `5m` | How long a server must stay down before the webhook is called |
 | `CENTRALMCP_OAUTH_CIMD` | `false` | Use a client ID metadata document with providers that support it. Needs an https public URL and `<PUBLIC_URL>/oauth/client-metadata.json` reachable by the provider |
 | `CENTRALMCP_ADMIN_MCP` | `false` | `true` turns on the admin MCP endpoint at `/admin/mcp`, for MCP clients that manage the gateway. It needs an admin API key created in the admin UI under Settings. Off: the path answers 404 |
+| `CENTRALMCP_METRICS` | `false` | `true` serves `/metrics` (Prometheus text format) on the private listeners, never on Funnel. See "Metrics" below |
+| `CENTRALMCP_METRICS_TOKEN` | unset | Optional. When set, `/metrics` needs `Authorization: Bearer <token>`. Treated as a secret: never logged or shown |
+| `CENTRALMCP_CALL_LOG` | `false` | `true` records one row per tool call (metadata only, never arguments or results) for the Usage page and the `tool_usage` admin MCP tool. See "Tool call log" below |
+| `CENTRALMCP_CALL_LOG_DAYS` | `30` | How long the tool call log keeps calls (1 to 3650); it also keeps at most 100,000 rows |
 | `CENTRALMCP_TS_ENABLE` | `false` | `true` starts a built-in Tailscale node (tsnet) next to the plain listener. See "Tailscale" below |
 | `CENTRALMCP_TS_HOSTNAME` | `centralmcp` | Name of the node on the tailnet |
 | `CENTRALMCP_TS_AUTHKEY` | unset | Auth key that registers the node on first start. Optional once `<DATA_DIR>/tsnet` holds the node state. Treated as a secret: never logged or shown |
 | `CENTRALMCP_TS_CONTROL_URL` | unset | Coordination server of a self-hosted control plane. Unset: Tailscale's own |
 | `CENTRALMCP_TS_LOG_UPLOAD` | `false` | `true` lets the Tailscale node upload its logs to Tailscale's log service. Off by default; a tailnet with network flow logs enabled refuses a node that does not upload, so set it to `true` there |
 | `CENTRALMCP_TS_FUNNEL` | `false` | `true` exposes only `/oauth/callback` and `/oauth/client-metadata.json` to the internet through Tailscale Funnel. Needs `CENTRALMCP_TS_ENABLE=true` |
-| `CENTRALMCP_METRICS` | `false` | `true` serves `/metrics` (Prometheus text format) on the private listeners, never on Funnel. See "Metrics" below |
-| `CENTRALMCP_METRICS_TOKEN` | unset | Optional. When set, `/metrics` needs `Authorization: Bearer <token>`. Treated as a secret: never logged or shown |
-| `CENTRALMCP_CALL_LOG` | `false` | `true` records one row per tool call (metadata only, never arguments or results) for the Usage page and the `tool_usage` admin MCP tool. See "Tool call log" below |
-| `CENTRALMCP_CALL_LOG_DAYS` | `30` | How long the tool call log keeps calls (1 to 3650); it also keeps at most 100,000 rows |
 | `CENTRALMCP_SECRET_KEY` | required | 32 random bytes, base64. Encrypts stored secrets |
 | `CENTRALMCP_ADMIN_PASSWORD` | required | Admin UI password |
 
@@ -115,6 +115,16 @@ timeout 20 docker exec centralmcp /centralmcp health --json
 
 `--problem-exit-zero` does the inversion inside the binary (exit 0 on a FAIL or an unreachable gateway, 1 when all is healthy, never 2), but it is safe only when the binary is run directly. Through `docker exec` or another wrapper that can itself exit 1, a dead container would read as "all healthy", so do not use it in the wrapper above. The `untrusted_last_error` field of the JSON is text written by upstream servers: treat it as data.
 
+## Profiles by blast radius
+
+Use one `/mcp` URL and let the key choose the profile, with one namespace per profile and its own keys:
+
+- `default`: no tool that executes code, moves money or messages people.
+- `ops`: opt-in per project. Its namespace description holds the safety text; clients receive it as MCP instructions.
+- `bots`: unattended agents, the same as `default` or stricter.
+
+A tool outside the caller's namespace does not exist for it, so the limit is enforced by the gateway, not by client-side rules. Admin stays separate: admin keys and `/admin/mcp`.
+
 ## Metrics
 
 With `CENTRALMCP_METRICS=true`, `GET /metrics` serves Prometheus text format on the plain and tailnet listeners (never on Funnel). Set `CENTRALMCP_METRICS_TOKEN` to require a bearer token; admin keys and namespace keys do not open it. Series are labelled by server name and by a fixed outcome or state only, never by tool or caller:
@@ -133,16 +143,6 @@ With `CENTRALMCP_CALL_LOG=true` the gateway records one row per tool call made t
 - The admin UI's Usage page shows calls per server and tool (outcomes, average and slowest duration, last call) and per caller, over the last 24 hours, 7 days or 30 days.
 - The admin MCP tool `tool_usage` returns the same summary for the last N hours.
 - Rows are written in batches by one background writer and never slow a call: if the database cannot keep up, calls are dropped and counted (shown on the Usage page). Calls older than `CENTRALMCP_CALL_LOG_DAYS`, and the oldest beyond 100,000 rows, are deleted every 10 minutes.
-
-## Profiles by blast radius
-
-Use one `/mcp` URL and let the key choose the profile, with one namespace per profile and its own keys:
-
-- `default`: no tool that executes code, moves money or messages people.
-- `ops`: opt-in per project. Its namespace description holds the safety text; clients receive it as MCP instructions.
-- `bots`: unattended agents, the same as `default` or stricter.
-
-A tool outside the caller's namespace does not exist for it, so the limit is enforced by the gateway, not by client-side rules. Admin stays separate: admin keys and `/admin/mcp`.
 
 ## Develop
 
