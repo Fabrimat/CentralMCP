@@ -314,7 +314,9 @@ func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *sessio
 	var out error
 	switch {
 	case f.immediate:
-		rq.parked = !s.parked
+		// Also when a probe of a soft-parked grant gets a terminal code: the
+		// pool's error must stop promising a retry.
+		rq.parked = !s.parked || wasDead
 		s.parked = true
 		m.log.Error("oauth refresh rejected: authorize the server again", "server", sv.Name, "code", f.code, "err", st.LastRefreshResult)
 		out = fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, st.LastRefreshResult)

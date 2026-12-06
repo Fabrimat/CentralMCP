@@ -208,3 +208,35 @@ func TestTerminalGrantIsNotProbed(t *testing.T) {
 		t.Fatalf("%d probes of a rejected grant", n-calls)
 	}
 }
+
+// A probe answered with a terminal code ends the grant for good and the
+// pool's error stops promising a retry.
+func TestProbeTurnsTerminal(t *testing.T) {
+	e := newCIMDEnv(t, true)
+	e.connect()
+	ctx := context.Background()
+	e.mgr.probeEvery = 10 * time.Millisecond // the next probe is scheduled when a strike fails
+	e.as.refreshBody400.Store(elevenLabsMetadataFailure)
+	for i := 0; i < strikes; i++ {
+		_, _ = e.mgr.Token(ctx, e.sv, true)
+	}
+	pool := upstream.New(upstream.Options{Logger: quiet(), Tokens: e.mgr, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
+	defer pool.Close()
+	e.mgr.SetOnChange(pool.Restart)
+	servers, _ := e.st.ListServers(ctx)
+	pool.Sync(servers)
+	lastErr := func() string { h, _ := pool.Health(e.sv.ID); return h.LastError }
+	waitFor(t, "the soft park", 5*time.Second, func() bool { return strings.Contains(lastErr(), "retrying every") })
+
+	e.as.refreshBody400.Store("")
+	e.as.rejectRefresh.Store(true)
+	e.mgr.kaScan, e.mgr.kaBackoff = 10*time.Millisecond, 10*time.Millisecond
+	e.mgr.StartKeepAlive()
+	defer e.mgr.Close()
+	waitFor(t, "the terminal error in the pool", 5*time.Second, func() bool { return strings.Contains(lastErr(), "refresh rejected") })
+	calls := e.as.refreshCalls.Load()
+	time.Sleep(200 * time.Millisecond)
+	if n := e.as.refreshCalls.Load(); n != calls {
+		t.Fatalf("%d probes after the terminal code", n-calls)
+	}
+}
