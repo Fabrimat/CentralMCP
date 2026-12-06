@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/Fabrimat/CentralMCP/internal/store"
@@ -29,8 +30,14 @@ const (
 	keepAliveBackoffMax = 10 * time.Minute
 	// strikeGap is the least time between two counted soft failures
 	// (answers without a usable error code), so a short blip of the
-	// provider cannot kill a grant.
-	strikeGap = time.Minute
+	// provider cannot park a grant: three strikes take at least 20 minutes.
+	// It was one minute until a four-minute failure of ElevenLabs to fetch
+	// the client metadata document parked a healthy grant (2026-12-04).
+	strikeGap = 10 * time.Minute
+	// probeEvery is how often the refresher tries a grant parked by soft
+	// strikes again; a success brings the server back without a new
+	// authorization.
+	probeEvery = 30 * time.Minute
 )
 
 // issued records that the session's tokens were issued at t and schedules
@@ -52,30 +59,44 @@ func (s *session) issued(m *Manager, t time.Time) {
 	s.due = t.Add(wait)
 }
 
-// dead reports whether the grant is known to be gone, so the refresher
-// must leave it alone until the admin reconnects.
+// dead reports whether the grant is parked: calls answer needs_auth without
+// a request. A terminal code is final until the admin reconnects; a grant
+// parked by soft strikes is still probed by the refresher (softDead).
 func (s *session) dead() bool {
+	return terminalCodes[s.creds.Status.LastErrorCode] || s.softDead()
+}
+
+// softDead reports whether the grant is parked by strikes of a soft code.
+func (s *session) softDead() bool {
 	st := s.creds.Status
-	if terminalCodes[st.LastErrorCode] {
-		return true
-	}
 	return isSoftCode(st.LastErrorCode) && st.ConsecutiveFailures >= strikes
 }
 
-// deadError is the error for a grant known to be gone, from its stored
-// status.
-func (s *session) deadError() error {
-	st := s.creds.Status
-	if terminalCodes[st.LastErrorCode] {
+// deadError is the error for a parked grant, from its stored status.
+func (s *session) deadError() error { return s.deadErrorFor(s.creds.Status) }
+
+func (s *session) deadErrorFor(st store.OAuthStatus) error {
+	switch {
+	case terminalCodes[st.LastErrorCode]:
 		return fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, st.LastRefreshResult)
+	case strings.HasPrefix(st.LastErrorCode, clientMetadataPrefix):
+		return fmt.Errorf("%w: the provider could not use the client metadata document %d times (%s): check that it is served on the public URL; retrying every %s",
+			upstream.ErrNeedsAuth, st.ConsecutiveFailures, st.LastErrorCode, probeEvery)
 	}
-	return fmt.Errorf("%w: the provider refused the refresh %d times: reconnect", upstream.ErrNeedsAuth, st.ConsecutiveFailures)
+	return fmt.Errorf("%w: the provider refused the refresh %d times: reconnect (retrying every %s)", upstream.ErrNeedsAuth, st.ConsecutiveFailures, probeEvery)
 }
 
 // keepAliveDue reports whether the background refresher should refresh the
-// session now. The caller holds the server's lock.
+// session now. The caller holds the server's lock. A grant parked by soft
+// strikes is due at kaNext (at once after a restart), whatever its expiry.
 func (m *Manager) keepAliveDue(s *session, now time.Time) bool {
-	if s.creds.RefreshToken == "" || s.creds.ExpiresAt.IsZero() || s.due.IsZero() || s.dead() {
+	if s.creds.RefreshToken == "" || terminalCodes[s.creds.Status.LastErrorCode] {
+		return false
+	}
+	if s.softDead() {
+		return !now.Before(s.kaNext)
+	}
+	if s.creds.ExpiresAt.IsZero() || s.due.IsZero() {
 		return false
 	}
 	return !now.Before(s.due) && !now.Before(s.kaNext)

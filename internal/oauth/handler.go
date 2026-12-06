@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // The callback is often the only route exposed to the internet, and the
@@ -79,6 +80,10 @@ func ClientMetadataURL(publicURL string) string {
 	return u
 }
 
+// metadataLogEvery is the least time between two log lines for fetches of
+// the client metadata document.
+const metadataLogEvery = 10 * time.Second
+
 // ClientMetadataHandler serves GET /oauth/client-metadata.json, the client
 // ID metadata document. It answers 404 when no document URL is configured.
 func (m *Manager) ClientMetadataHandler() http.Handler {
@@ -104,5 +109,12 @@ func (m *Manager) ClientMetadataHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		_, _ = w.Write(body)
+		// Providers fetch the document to validate refreshes too; a line
+		// per fetch (at most one per metadataLogEvery, the path is public)
+		// shows whether a provider's "could not fetch" ever reached us.
+		now := time.Now().UnixNano()
+		if last := m.metaLogged.Load(); now-last >= int64(metadataLogEvery) && m.metaLogged.CompareAndSwap(last, now) {
+			m.log.Info("client metadata document served", "user_agent", sanitizeText(r.UserAgent(), 80))
+		}
 	})
 }

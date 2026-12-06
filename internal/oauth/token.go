@@ -93,6 +93,9 @@ type tokenRequest struct {
 	parked bool
 	// keepAlive: the background refresher; refreshes only when due.
 	keepAlive bool
+	// revived is set by token when this call's refresh brought back a grant
+	// that was parked by soft failures.
+	revived bool
 }
 
 // Token implements upstream.TokenProvider. One refresh at a time runs per
@@ -111,8 +114,12 @@ func (m *Manager) Token(ctx context.Context, sv *store.Server, force bool) (stri
 // expires. A refresh made for the pool's own call needs no announcement:
 // the error already parks the server. It runs outside the server's lock and
 // on its own goroutine.
+//
+// It does the same when the refresher's probe revived a grant parked by soft
+// failures: the pool stopped trying when it parked, so only a restart brings
+// the server back.
 func (m *Manager) announceParked(sv *store.Server, rq *tokenRequest) {
-	if rq.parked && rq.keepAlive {
+	if (rq.parked || rq.revived) && rq.keepAlive {
 		go m.changed(sv.ID)
 	}
 }
@@ -141,6 +148,9 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest)
 		ac.ClientSecret = c.ClientSecret
 		s = &session{creds: c, ctx: *ac}
 		s.issued(m, c.UpdatedAt)
+		// A grant stored as dead parks the pool: a probe that revives it
+		// must restart the server.
+		s.parked = s.dead()
 		m.mu.Lock()
 		m.cached[sv.ID] = s
 		m.mu.Unlock()
@@ -162,14 +172,20 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest)
 	// A grant known to be gone (rejected earlier, by this process or one
 	// before it) is never used or sent again, even while the cached access
 	// token has not expired: the server answers needs_auth at once, also
-	// after a restart of its session. Only a new authorization helps.
-	if s.dead() {
+	// after a restart of its session. A terminal code needs a new
+	// authorization. A grant parked by soft strikes was never refused as
+	// such (its refresh token was not rotated, since no answer carried a new
+	// one), so only the background refresher probes it, at most every
+	// m.probeEvery, and a success brings it back.
+	probe := rq.keepAlive && s.softDead() && m.keepAliveDue(s, time.Now())
+	if s.dead() && !probe {
+		s.parked = true
 		return "", s.deadError()
 	}
 
 	force := rq.force
 	if rq.keepAlive {
-		if !m.keepAliveDue(s, time.Now()) {
+		if !probe && !m.keepAliveDue(s, time.Now()) {
 			return "", nil
 		}
 		force = true
@@ -202,6 +218,10 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest)
 	tok, err := m.refresh(ctx, &s.ctx, oldRefresh)
 	if err != nil {
 		return "", m.refreshFailed(ctx, sv, s, err, rq)
+	}
+	if s.parked {
+		rq.revived, s.parked = true, false
+		m.log.Info("oauth grant works again: the server reconnects without a new authorization", "server", sv.Name)
 	}
 	refresh := tok.RefreshToken
 	if refresh == "" {
@@ -245,7 +265,8 @@ func (m *Manager) token(ctx context.Context, sv *store.Server, rq *tokenRequest)
 // same kind at least m.strikeGap apart; a different soft code starts it again
 // at one, and transient failures leave it alone.
 func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *session, err error, rq *tokenRequest) error {
-	f := classify(err)
+	f := classifyFor(err, isMetadataClient(s.ctx.ClientID))
+	wasDead := s.dead()
 	var de *detailError
 	if errors.As(err, &de) && len(de.fields) > 0 {
 		m.log.Warn("oauth token endpoint answered without an error code", "server", sv.Name,
@@ -268,6 +289,11 @@ func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *sessio
 	}
 	st.LastRefreshAt, st.LastRefreshResult = now, sanitizeText(upstream.RedactURLs(oauthErrorText(err)), 200)
 	transient := !f.soft && !f.immediate
+	if wasDead && f.soft && n < strikes {
+		// A probe of a parked grant that fails with another soft code
+		// keeps it parked: it has not worked since.
+		n = strikes
+	}
 	switch {
 	case tooSoon:
 		// Only the result text and time changed.
@@ -288,23 +314,43 @@ func (m *Manager) refreshFailed(ctx context.Context, sv *store.Server, s *sessio
 	var out error
 	switch {
 	case f.immediate:
-		rq.parked = true
-		m.log.Warn("oauth refresh rejected", "server", sv.Name, "code", f.code, "err", st.LastRefreshResult)
+		// Also when a probe of a soft-parked grant gets a terminal code: the
+		// pool's error must stop promising a retry.
+		rq.parked = !s.parked || wasDead
+		s.parked = true
+		m.log.Error("oauth refresh rejected: authorize the server again", "server", sv.Name, "code", f.code, "err", st.LastRefreshResult)
 		out = fmt.Errorf("%w: refresh rejected: %s", upstream.ErrNeedsAuth, st.LastRefreshResult)
+	case wasDead && s.dead():
+		// A failed probe: still parked, nothing new to announce.
+		m.log.Warn("oauth refresh still failing", "server", sv.Name, "code", f.code, "retry_in", m.probeEvery)
+		out = s.deadError()
 	case f.soft && !tooSoon && n >= strikes:
-		rq.parked = true
-		m.log.Warn("oauth refresh refused repeatedly", "server", sv.Name, "code", f.code, "failures", n)
-		out = fmt.Errorf("%w: the provider refused the refresh %d times: reconnect", upstream.ErrNeedsAuth, n)
+		rq.parked = !s.parked
+		s.parked = true
+		m.log.Error("oauth refresh refused repeatedly: the server needs authorization", "server", sv.Name,
+			"code", f.code, "failures", n, "retry_in", m.probeEvery)
+		out = s.deadErrorFor(st)
 	default:
 		m.log.Warn("oauth refresh failed", "server", sv.Name, "code", f.code, "failures", n)
 		out = fmt.Errorf("token refresh: %s", st.LastRefreshResult)
 	}
 	s.failure, s.failedAt = out, now
 	// The background refresher backs off with every failed attempt, of any
-	// kind: doubling from kaBackoff, at most keepAliveBackoffMax.
+	// kind: doubling from kaBackoff, at most keepAliveBackoffMax. A grant
+	// parked by soft strikes is probed every m.probeEvery instead.
 	s.kaFails++
 	s.kaNext = now.Add(min(m.kaBackoff<<min(s.kaFails-1, 10), keepAliveBackoffMax))
+	if s.softDead() {
+		s.kaNext = now.Add(m.probeEvery)
+	}
 	return out
+}
+
+// isMetadataClient reports whether a client ID is a client ID metadata
+// document URL rather than an opaque registered ID.
+func isMetadataClient(clientID string) bool {
+	u, err := url.Parse(clientID)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != ""
 }
 
 // writeStatus stores the status, best effort: it never fails a token call.
@@ -349,10 +395,24 @@ func TerminalCode(code string) bool { return terminalCodes[code] }
 // without an error code (blank, not JSON, or JSON without an "error" field)
 // is soft. Anything else (429, 5xx, network errors, other codes) is
 // transient.
-func classify(err error) failure {
+func classify(err error) failure { return classifyFor(err, false) }
+
+// classifyFor is classify for a client that is or is not a client ID
+// metadata document (cimd). For such a client the provider fetches the
+// document, at least whenever its cached copy is older than our
+// Cache-Control allows, and answers invalid_client when that fetch fails:
+// that says nothing about the grant, so it is soft (counted, retried) and
+// stored as "client_metadata:invalid_client", never as the terminal code.
+// An error code wrapped in a "detail" field is soft too, as
+// "detail:<code>": the answer is malformed, so it is not trusted to end a
+// grant at once.
+func classifyFor(err error, cimd bool) failure {
 	var re *oauth2.RetrieveError
 	if !errors.As(err, &re) {
 		return failure{code: "network"}
+	}
+	if cimd && re.ErrorCode == "invalid_client" {
+		return failure{code: clientMetadataPrefix + "invalid_client", soft: true}
 	}
 	if terminalCodes[re.ErrorCode] {
 		return failure{code: re.ErrorCode, immediate: true}
@@ -369,18 +429,29 @@ func classify(err error) failure {
 		return failure{code: code}
 	}
 	var de *detailError
-	if errors.As(err, &de) && de.code != "" {
+	switch {
+	case !errors.As(err, &de):
+	case cimd && de.inner == "invalid_client":
+		code = clientMetadataPrefix + "invalid_client"
+	case de.inner != "":
+		code = "detail:" + de.inner
+	case de.code != "":
 		code = "detail:" + de.code
 	}
 	return failure{code: code, soft: true}
 }
+
+// clientMetadataPrefix marks a soft code that blames the client metadata
+// document rather than the grant.
+const clientMetadataPrefix = "client_metadata:"
 
 // terminal reports whether a token endpoint error means the grant or client
 // is gone for good at once, as opposed to a failure worth retrying.
 func terminal(err error) bool { return classify(err).immediate }
 
 func isSoftCode(code string) bool {
-	return code == "http_400" || code == "http_401" || strings.HasPrefix(code, "detail:")
+	return code == "http_400" || code == "http_401" || strings.HasPrefix(code, "detail:") ||
+		strings.HasPrefix(code, clientMetadataPrefix)
 }
 
 // detailError is a token endpoint answer that is JSON without a standard
@@ -390,6 +461,10 @@ type detailError struct {
 	fields []string // top-level field names
 	detail string   // sanitized text of the "detail" field
 	code   string   // detail as a short code, when it looks like one
+	// inner is the "error" code of an OAuth error object sent as the JSON
+	// text of "detail" (ElevenLabs answers
+	// {"detail": "{\"error\":\"invalid_client\",...}"}), sanitized.
+	inner string
 }
 
 func (e *detailError) Unwrap() error { return e.RetrieveError }
@@ -552,10 +627,10 @@ func sanitizeCode(s string) string {
 // describeBody extracts what is safe to log from a JSON token endpoint
 // answer without an "error" field: its top-level field names and a
 // sanitized "detail".
-func describeBody(body []byte) (fields []string, detail, code string) {
+func describeBody(body []byte) (fields []string, detail, code, inner string) {
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(body, &obj) != nil {
-		return nil, "", ""
+		return nil, "", "", ""
 	}
 	for k := range obj {
 		fields = append(fields, sanitizeText(k, 40))
@@ -563,17 +638,27 @@ func describeBody(body []byte) (fields []string, detail, code string) {
 	sort.Strings(fields)
 	raw, ok := obj["detail"]
 	if !ok {
-		return fields, "", ""
+		return fields, "", "", ""
 	}
 	var text string
 	if json.Unmarshal(raw, &text) != nil {
 		text = string(raw) // a list or object: keep its JSON, sanitized
 	}
+	// An OAuth error object wrapped in "detail", as a JSON string or as an
+	// object: its "error" is the real code.
+	var wrapped struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal([]byte(text), &wrapped) == nil && wrapped.Error != "" {
+		if c := sanitizeCode(wrapped.Error); c != "error" {
+			inner = c
+		}
+	}
 	detail = sanitizeText(upstream.RedactURLs(text), 120)
 	if codeLike.MatchString(detail) && !strings.Contains(detail, "[redacted]") {
 		code = detail
 	}
-	return fields, detail, code
+	return fields, detail, code, inner
 }
 
 func oauthErrorText(err error) string {
@@ -682,8 +767,8 @@ func (m *Manager) refresh(ctx context.Context, ac *attemptContext, refreshToken 
 		if out.Error != "" {
 			return nil, re
 		}
-		fields, detail, code := describeBody(body)
-		return nil, &detailError{RetrieveError: re, fields: fields, detail: detail, code: code}
+		fields, detail, code, inner := describeBody(body)
+		return nil, &detailError{RetrieveError: re, fields: fields, detail: detail, code: code, inner: inner}
 	}
 	tok := &oauth2.Token{AccessToken: out.AccessToken, TokenType: out.TokenType, RefreshToken: out.RefreshToken}
 	if out.ExpiresIn > 0 {
