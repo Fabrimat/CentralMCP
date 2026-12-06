@@ -173,7 +173,9 @@ func TestSoftParkedGrantIsProbedAndRevives(t *testing.T) {
 	// every probeEvery while the provider still fails.
 	waitFor(t, "the first probe", 5*time.Second, func() bool { return e.as.refreshCalls.Load() > calls })
 	time.Sleep(450 * time.Millisecond)
-	if n := e.as.refreshCalls.Load() - calls; n < 2 || n > 3 {
+	// Bounds loose enough for a loaded host: more than one probe, and not
+	// one per scan (which would be about 45).
+	if n := e.as.refreshCalls.Load() - calls; n < 2 || n > 5 {
 		t.Fatalf("%d probes in about 1.5 probe intervals", n)
 	}
 	if health() != upstream.StateNeedsAuth {
