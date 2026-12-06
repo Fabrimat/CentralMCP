@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -107,9 +108,14 @@ type Manager struct {
 	kaMin, kaScan, kaBackoff time.Duration
 	// strikeGap is the least time between two counted soft failures.
 	strikeGap time.Duration
-	kaMu      sync.Mutex
-	kaCancel  context.CancelFunc
-	kaWG      sync.WaitGroup
+	// probeEvery is how often a grant parked by soft strikes is tried again.
+	probeEvery time.Duration
+	// metaLogged is when a fetch of the client metadata document was last
+	// logged, in Unix nanoseconds.
+	metaLogged atomic.Int64
+	kaMu       sync.Mutex
+	kaCancel   context.CancelFunc
+	kaWG       sync.WaitGroup
 
 	mu     sync.Mutex
 	locks  map[int64]*sync.Mutex
@@ -140,6 +146,9 @@ type session struct {
 	kaFails  int // failed background attempts since the last success
 	// strikeAt is when the last soft failure was counted as a strike.
 	strikeAt time.Time
+	// parked: the pool was told this grant needs authorization (or loaded
+	// it that way), so a probe that revives it must restart the server.
+	parked bool
 }
 
 // New returns a manager. Call LoadIndex before the pool's first Sync so
@@ -160,6 +169,7 @@ func New(st Store, opts Options) *Manager {
 		pending: map[int64]bool{}, kaMin: keepAliveMin, kaScan: keepAliveScan, kaBackoff: keepAliveBackoff,
 		persistBackoff: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond},
 		strikeGap:      strikeGap,
+		probeEvery:     probeEvery,
 	}
 }
 

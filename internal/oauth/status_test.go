@@ -214,13 +214,13 @@ func TestSanitize(t *testing.T) {
 	if strings.Contains(got, "eyJ") || strings.ContainsAny(got, "\n") || len([]rune(got)) > 124 {
 		t.Fatalf("got %q", got)
 	}
-	if _, detail, code := describeBody([]byte(`{"detail":"Not a code!"}`)); detail != "Not a code!" || code != "" {
+	if _, detail, code, _ := describeBody([]byte(`{"detail":"Not a code!"}`)); detail != "Not a code!" || code != "" {
 		t.Fatalf("detail %q code %q", detail, code)
 	}
-	if _, _, code := describeBody([]byte(`{"detail":"abcdefghijklmnopqrstuvwxyz0123456789"}`)); code != "" {
+	if _, _, code, _ := describeBody([]byte(`{"detail":"abcdefghijklmnopqrstuvwxyz0123456789"}`)); code != "" {
 		t.Fatalf("token-like detail became a code: %q", code)
 	}
-	if f, _, _ := describeBody([]byte(`not json`)); f != nil {
+	if f, _, _, _ := describeBody([]byte(`not json`)); f != nil {
 		t.Fatal("fields of a non-JSON body")
 	}
 }
@@ -376,7 +376,7 @@ func TestRedactionOfSegmentedCredentials(t *testing.T) {
 		}
 	}
 	// URLs in provider detail are reduced before they are logged or stored.
-	_, detail, _ := describeBody([]byte(`{"detail":"see https://p.example/path?code=abc123def"}`))
+	_, detail, _, _ := describeBody([]byte(`{"detail":"see https://p.example/path?code=abc123def"}`))
 	if strings.Contains(detail, "abc123def") || strings.Contains(detail, "/path") {
 		t.Errorf("detail %q", detail)
 	}

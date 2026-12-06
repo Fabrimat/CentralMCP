@@ -608,7 +608,9 @@ func (u *upstream) park(err error) {
 	close(u.attempt)
 	u.attempt = make(chan struct{})
 	u.mu.Unlock()
-	u.pool.log.Warn("upstream needs authorization", "server", u.cfg.Name, "err", u.lastErr)
+	// Error level: tool calls fail until the server is authorized again or
+	// the token manager revives the grant.
+	u.pool.log.Error("upstream needs authorization", "server", u.cfg.Name, "err", u.lastErr)
 	u.pool.changed(u.cfg.ID)
 }
 
